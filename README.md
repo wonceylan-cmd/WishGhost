@@ -143,8 +143,10 @@ flowchart LR
 - **Will it touch my banking apps?** No. Payment/banking/wallet are hard
   refusals enforced in the phone; the brain cannot override them.
 
-## Release notes (v0.4.18)
+## Release notes (v0.4.19)
 
+- User-facing naming cleanup: accessibility service, notifications and
+  console now consistently say WishGhost (no internal stage labels).
 - Virtual-display app launches default to `focus_mode=launch_behind_restore`,
   so opening an app on a virtual display no longer knocks away the
   main-screen keyboard (verified on device: launch + close while typing,
@@ -152,7 +154,7 @@ flowchart LR
 - Virtual displays set `DISPLAY_IME_POLICY_HIDE`; `display.destroy`
   destroys temporary tasks (`keep_task_on_destroy=false`) without
   flashing/migrating them to the main display, while kept tasks still
-  migrate back. See [CHANGELOG.md](CHANGELOG.md) for v0.4.16-v0.4.18.
+  migrate back. See [CHANGELOG.md](CHANGELOG.md) for v0.4.16-v0.4.19.
 
 ## License
 

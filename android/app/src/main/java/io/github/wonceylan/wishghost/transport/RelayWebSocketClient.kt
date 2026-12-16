@@ -143,7 +143,7 @@ class RelayWebSocketClient(
             }
             val detail = when {
                 nextState == ConnectionState.USER_PAUSED -> "已一键停用（已立即断开连接，不自动重连）"
-                reason == "follow_sleep" -> "跟随休眠中（超过 30 分钟未见 Muse，等待 Muse 回到前台）"
+                reason == "follow_sleep" -> "跟随休眠中（超过 30 分钟未见目标应用，等待目标应用回到前台）"
                 else -> "连接已停止（$reason）"
             }
             updateStateLocked(nextState, detail)
@@ -193,7 +193,7 @@ class RelayWebSocketClient(
         }
         if (ExecutorRuntimeState.followModeState.value != FollowModeState.STANDBY) {
             val detail = if (ExecutorRuntimeState.followModeState.value == FollowModeState.SLEEPING) {
-                "跟随休眠中，等待 Muse 回到前台"
+                "跟随休眠中，等待目标应用回到前台"
             } else {
                 "非跟随待命状态，暂停连接"
             }

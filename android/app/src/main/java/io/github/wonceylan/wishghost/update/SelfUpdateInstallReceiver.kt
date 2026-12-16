@@ -114,7 +114,7 @@ class SelfUpdateInstallReceiver : BroadcastReceiver() {
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
                 UPDATE_CHANNEL_ID,
-                "Muse 执行器版本更新",
+                "WishGhost 执行器版本更新",
                 NotificationManager.IMPORTANCE_HIGH,
             ).apply {
                 description = "提示用户确认安装已校验签名的应用更新"
@@ -130,7 +130,7 @@ class SelfUpdateInstallReceiver : BroadcastReceiver() {
 
             val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("Muse 执行器更新已就绪 ($versionName)")
+                .setContentTitle("WishGhost 执行器更新已就绪 ($versionName)")
                 .setContentText("点击打开系统安装确认弹窗")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setAutoCancel(true)

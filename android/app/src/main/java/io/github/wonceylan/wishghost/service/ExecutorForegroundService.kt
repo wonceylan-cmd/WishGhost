@@ -343,7 +343,7 @@ class ExecutorForegroundService : Service() {
                             action = "follow.wake",
                             resultCode = ErrorCodes.OK,
                             localRequiresApproval = false,
-                            summary = "检测到 Muse 进入前台，退出跟随休眠并恢复常驻连接服务",
+                            summary = "检测到目标应用进入前台，退出跟随休眠并恢复常驻连接服务",
                         )
                     }
                 }
@@ -588,7 +588,7 @@ class ExecutorForegroundService : Service() {
             action = "follow.sleep",
             resultCode = ErrorCodes.OK,
             localRequiresApproval = false,
-            summary = "距上次见到 Muse 已超过 30 分钟且无任务执行，断开 WSS 并停止前台服务进入跟随休眠",
+            summary = "距上次见到目标应用已超过 30 分钟且无任务执行，断开 WSS 并停止前台服务进入跟随休眠",
         )
 
         ExecutorRuntimeState.setForegroundServiceRunning(false)
@@ -713,10 +713,10 @@ class ExecutorForegroundService : Service() {
         )
 
         val title = when {
-            paused -> "Muse 执行器已停用"
-            state == ConnectionState.CONNECTED -> "Muse 执行器已连接（第一阶段只读）"
-            state == ConnectionState.HIBERNATING_SCREEN_OFF -> "Muse 执行器息屏休眠中"
-            else -> "Muse 执行器：${state.displayNameZh}"
+            paused -> "WishGhost 执行器已停用"
+            state == ConnectionState.CONNECTED -> "WishGhost 执行器已连接"
+            state == ConnectionState.HIBERNATING_SCREEN_OFF -> "WishGhost 执行器息屏休眠中"
+            else -> "WishGhost 执行器：${state.displayNameZh}"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)

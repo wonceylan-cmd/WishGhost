@@ -2,6 +2,11 @@
 
 All notable changes to WishGhost are documented in this file.
 
+## [0.4.19]
+
+### Changed
+- **User-facing naming cleanup (`versionCode = 32`)**: replaced remaining internal `"Muse"` and stage (`"第一阶段"` / `"第二阶段"`) labels in Android `strings.xml`, console UI, notifications, Shizuku prompt, and follow-mode status strings with user-facing `WishGhost` wording (no functional logic changes).
+
 ## [0.4.18]
 
 ### Changed

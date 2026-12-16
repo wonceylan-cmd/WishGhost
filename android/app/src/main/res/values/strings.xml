@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">WishGhost</string>
-    <string name="accessibility_service_label">Muse 界面采集与操作（第二阶段）</string>
-    <string name="accessibility_service_description">第二阶段界面采集与操作模式：支持非敏感界面的节点采集及点击、长按、滑动、输入、返回、桌面与应用启动；付款、银行、钱包、密码、验证码与账号安全场景本地硬拒绝，不开启无障碍截屏。</string>
-    <string name="notification_channel_name">Muse 执行器状态</string>
+    <string name="accessibility_service_label">WishGhost 界面采集与操作</string>
+    <string name="accessibility_service_description">读取界面并执行点击/滑动/输入等操作；付款、银行、钱包、密码、验证码与账号安全场景本地硬拒绝。</string>
+    <string name="notification_channel_name">WishGhost 执行器状态</string>
     <string name="notification_channel_desc">显示执行器运行状态并提供一键停用快捷入口</string>
-    <string name="notification_listener_label">Muse 通知监听（仅白名单）</string>
+    <string name="notification_listener_label">WishGhost 通知监听（仅白名单）</string>
 </resources>

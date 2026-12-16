@@ -1459,7 +1459,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 val shouldRationale = runCatching { Shizuku.shouldShowRequestPermissionRationale() }
                     .getOrDefault(false)
                 if (shouldRationale) {
-                    val msg = "此前已拒绝 Shizuku 授权，请前往 Shizuku 应用手动允许 Muse 执行器"
+                    val msg = "此前已拒绝 Shizuku 授权，请前往 Shizuku 应用手动允许 WishGhost"
                     updateError(ErrorCodes.ERR_SHIZUKU_INACTIVE, msg, status)
                     ShizukuPermissionRequestResult.ShouldOpenManager(msg)
                 } else {

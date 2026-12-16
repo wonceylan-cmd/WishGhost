@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
         // 标题栏
         root.addView(
             TextView(this).apply {
-                text = "Muse 执行器控制台（第一阶段·只读安全基线）"
+                text = "WishGhost 执行器控制台"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#111827"))
@@ -814,7 +814,7 @@ class MainActivity : ComponentActivity() {
         }.onFailure {
             runCatching {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
-                showToast("请手动在系统设置中找到「通知使用权 / 通知访问权限」开启 Muse 执行器")
+                showToast("请手动在系统设置中找到「通知使用权 / 通知访问权限」开启 WishGhost")
             }.onFailure { fallbackErr ->
                 showToast("无法打开通知访问设置页：${fallbackErr.message}")
             }
@@ -1154,7 +1154,7 @@ class MainActivity : ComponentActivity() {
                 FollowModeState.PAUSED -> Color.parseColor("#B91C1C")
             },
         )
-        lastMuseSeenView.text = "上次见到 Muse：${formatLastMuseSeen(ExecutorRuntimeState.lastMuseSeenMs.value)}"
+        lastMuseSeenView.text = "上次见到跟随应用：${formatLastMuseSeen(ExecutorRuntimeState.lastMuseSeenMs.value)}"
 
         val a11yEnabled = isAccessibilityServiceEnabled()
         val a11yBound = ExecutorRuntimeState.accessibilityConnected.value
