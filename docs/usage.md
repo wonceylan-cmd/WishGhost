@@ -6,11 +6,19 @@ This page is the checklist. / 装好配对完了，不知道设什么、派什�
 
 ## 1. Phone settings checklist / 手机设置清单
 
+![Settings checklist](assets/usage-settings.png)
+
 Open WishGhost and look at the checkup screen first — it shows
 exactly what is missing. / 先打开 WishGhost 看自检页，缺什么它会
 直接显示。
 
 - [ ] **Accessibility service** on for WishGhost / 无障碍服务已开启
+
+  Path: Settings → Accessibility → Downloaded apps → WishGhost
+  service shows **On**. / 路径：设置 → 辅助功能 → 无障碍 →
+  已下载的应用 → WishGhost 服务显示**已开启**（真机截图，已裁剪）：
+
+  ![Accessibility service enabled](assets/usage-a11y-real.png)
 - [ ] **Shizuku** running, and WishGhost granted in Shizuku /
       Shizuku 已运行，且已授权 WishGhost
 - [ ] **Notification access** on for WishGhost / 通知使用权已开启
@@ -40,6 +48,8 @@ don't reinstall everything.
 
 ## 3. Give your first tasks / 派第一批活
 
+![First tasks](assets/usage-first-tasks.png)
+
 You talk to your AI agent in plain words; the agent calls the
 32 MCP tools. Good first tasks, safest first:
 
@@ -56,6 +66,8 @@ You talk to your AI agent in plain words; the agent calls the
 关屏后任务会迁回主屏后台，不丢现场。
 
 ## 4. Safety settings you control / 你能控制的安全设置
+
+![Four safety tiers](assets/usage-safety.png)
 
 - **Confirm popups**: send / delete / install / uninstall pop a
   confirmation on the phone. Read it before tapping allow.
