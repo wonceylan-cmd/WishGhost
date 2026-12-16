@@ -1,0 +1,26 @@
+package io.github.wonceylan.wishghost.shizuku;
+
+/**
+ * 第三阶段 Shizuku UserService 跨进程 AIDL 接口骨架。
+ * 事务码 16777114 为 Shizuku 约定的 destroy() 销毁钩子。
+ */
+interface IMuseShizukuService {
+    void destroy() = 16777114;
+
+    String ping() = 1;
+    int createVirtualDisplay(String name, int width, int height, int densityDpi) = 2;
+    boolean destroyVirtualDisplay(int displayId) = 3;
+    boolean launchAppOnDisplay(String packageName, String activityName, int displayId) = 4;
+    boolean injectTap(int displayId, float x, float y) = 5;
+    boolean injectSwipe(int displayId, float x1, float y1, float x2, float y2, long durationMs) = 6;
+    boolean injectKey(int displayId, int keyCode) = 7;
+    byte[] captureFrame(int displayId, int maxWidth, int quality) = 8;
+    String queryAppOps(String packageName, int hours) = 9;
+    boolean injectLongPress(int displayId, float x, float y, long durationMs) = 10;
+    String listDisplayTasks(int displayId) = 11;
+    String switchTaskOnDisplay(int displayId, int taskId, String packageName) = 12;
+    String wakeVirtualDisplayIfNeeded(int displayId) = 13;
+    String destroyVirtualDisplayWithMigration(int displayId) = 14;
+    String getDisplayPowerState(int displayId) = 15;
+    String queryBatteryStats(String packageName, int topN) = 16;
+}

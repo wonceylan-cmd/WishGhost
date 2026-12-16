@@ -1,0 +1,10 @@
+{
+  "_comment": "Template for Android app pairing import. Copy to a local gitignored file, fill real values, and paste into the app. Never commit real tokens.",
+  "relay_url": "wss://relay.example.com:8443/v1/ws",
+  "device_id": "YOUR_DEVICE_ID",
+  "device_token": "REPLACE_WITH_DEVICE_TOKEN_MIN_24_CHARS",
+  "brain_id": "brain-main",
+  "brain_sign_pubkey": "REPLACE_WITH_BRAIN_SIGN_PUBKEY_SPKI_B64",
+  "brain_ecdh_pubkey": "REPLACE_WITH_BRAIN_ECDH_PUBKEY_SPKI_B64",
+  "tls_ca_pem": ""
+}

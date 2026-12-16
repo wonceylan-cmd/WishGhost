@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phone-executor-mcp"
+version = "0.1.0"
+description = "MCP stdio adapter for WishGhost / phone-executor reusing brain-client E2EE protocol"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=42.0.0",
+]
+
+[project.scripts]
+phone-executor-mcp = "phone_executor_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["phone_executor_mcp*"]

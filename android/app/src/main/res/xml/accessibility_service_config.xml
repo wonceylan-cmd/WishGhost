@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    第二阶段无障碍配置：
+    - canRetrieveWindowContent="true"：允许读取活动窗口界面节点树
+    - canPerformGestures="true"：允许在非黑名单/非敏感界面执行点击、长按、滑动手势
+    - canTakeScreenshot="true"：仅用于本地端侧 ML Kit OCR 兜底（内存单帧用完即销毁，绝不落盘、绝不上传、黑名单/敏感页硬拦截）
+    - flagRetrieveInteractiveWindows：读取交互式窗口以便准确识别当前前台窗口
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="150" />

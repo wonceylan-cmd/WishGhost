@@ -1,0 +1,30 @@
+[Unit]
+Description=Muse Blind Ciphertext Relay for Phone Executor (Phase 1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phone-relay
+Group=phone-relay
+WorkingDirectory=/opt/phone-relay
+ExecStart=/opt/phone-relay/phone-relay -config /etc/phone-relay/config.json
+Restart=on-failure
+RestartSec=3s
+
+# 盲中继安全硬化：禁止 Swap 换出内存队列中的密文，禁止特权提升，严格只读文件系统
+MemorySwapMax=0
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+ReadOnlyPaths=/etc/phone-relay
+StateDirectory=phone-relay
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+{
+  "relay_url": "https://relay.example.com:8443",
+  "brain_token": "REPLACE_WITH_BRAIN_TOKEN_MIN_24_CHARS",
+  "sender_id": "brain-main",
+  "device_id": "YOUR_DEVICE_ID",
+  "brain_sign_key_path": "/etc/phone-brain/keys/brain_sign.pem",
+  "brain_ecdh_key_path": "/etc/phone-brain/keys/brain_ecdh.pem",
+  "phone_sign_pubkey": "REPLACE_WITH_PHONE_SIGN_PUBKEY_SPKI_B64",
+  "phone_ecdh_pubkey": "REPLACE_WITH_PHONE_ECDH_PUBKEY_SPKI_B64",
+  "tls_ca_file": null,
+  "tls_client_cert_file": null,
+  "tls_client_key_file": null,
+  "allow_insecure_http": false,
+  "seq_state_path": "/var/lib/phone-brain/seq_state.json",
+  "default_ttl_seconds": 60,
+  "default_wait_ms": 15000
+}

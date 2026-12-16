@@ -1,0 +1,13 @@
+# Local SDK path & machine-specific config (never commit real paths or secrets)
+local.properties
+.gradle/
+build/
+app/build/
+.idea/
+*.iml
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+pairing.local.json

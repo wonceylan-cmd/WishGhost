@@ -1,0 +1,70 @@
+Battery History (1% used, 2048 used of 256KB):
+  0 (9) RESET:TIME: 2026-12-16-08-00-00
+  +1m00s000ms (2) 095 status=discharging
+
+Statistics since last charge:
+  System starts: 0, currently on battery: true
+  Time on battery: 6h 12m 30s 0ms (100.0%) realtime, 2h 05m 10s 0ms (33.5%) uptime
+  Estimated power use (mAh):
+    Capacity: 5000 mAh, Computed drain: 620.5 mAh, actual drain: 590-650 mAh
+    Global
+      screen: 185.0 (measured)
+      cpu: 142.3 (measured)
+      wifi: 38.2 (measured)
+    All applications: 380.4
+      UID u0a201: 124.5 mAh ( screen=42.0 cpu=60.5 wifi=22.0 )
+      UID u0a202 (com.example.reader): 86.25 ( screen=30.0 cpu=46.25 wifi=10.0 )
+      UID u0a210: 54.0 ( cpu=40.0 radio=14.0 )
+      UID 1000: 31.2 ( cpu=25.0 wifi=6.2 )
+      UID u999a201: 18.75 ( cpu=12.75 wifi=6.0 )
+      UID u0a205: <0.01 ( cpu=0.002 )
+      UID u0a206: 4.5e-1 ( cpu=0.45 )
+
+  1000:
+    Proc state:
+      Top: 0ms
+      Foreground service: 1h 0m 0s 0ms
+      Background: 2h 30m 0s 0ms
+      Cached: 1h 0m 0s 0ms
+    Package android:
+    Package com.android.settings:
+
+  u0a201:
+    Foreground activities: 1h 20m 0s 0ms realtime (14 times)
+    Proc state:
+      Top: 1h 20m 0s 0ms
+      Top sleeping: 5m 0s 0ms
+      Foreground service: 10m 0s 0ms
+      Foreground: 5m 0s 0ms
+      Background: 35m 15s 500ms
+      Cached: 2h 10m 0s 0ms
+    Package com.tencent.mm:
+    Process com.tencent.mm:
+      User time: 4m 10s 0ms
+      System time: 1m 5s 0ms
+      Foreground: 1h 20m 0s 0ms
+
+  u0a202:
+    Foreground activities: 45m 0s 0ms realtime (6 times)
+    Background: 12m30s500ms
+    Foreground service: 2m 0s 0ms realtime (2 times)
+    Package com.example.reader:
+
+  u0a210:
+    Foreground for: 25m 0s 0ms
+    Active for: 40m 0s 0ms
+    Package com.example.suite.core:
+
+  u999a201:
+    Foreground activities: 15m 0s 0ms realtime (3 times)
+    Background for: 8m 0s 0ms
+    Package com.tencent.mm:
+
+  u0a205:
+    Package com.example.tiny:
+    Process com.example.tiny:
+      Foreground: 30s 0ms
+
+  u0a206:
+    Package com.example.sci:
+    Background for: 1m 0s 0ms

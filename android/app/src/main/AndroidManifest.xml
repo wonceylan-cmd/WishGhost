@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 第一阶段严格最小权限集合：不申请短信、联系人、定位、相机、录音、悬浮窗、安装应用或 VPN 权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 第三阶段签名自更新：提交 PackageInstaller 会话（始终弹系统确认由用户点击） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
+    <!--
+        安全基线说明：
+        1. usesCleartextTraffic="false"：禁止任何明文 HTTP/WS 流量，强制 WSS/TLS 出站。
+        2. allowBackup="false"：禁止系统云备份导出本地配置与审计数据库。
+        3. 组件导出策略：仅主控制台 Activity 设为 exported="true" 供系统启动器唤起；
+           前景服务与无障碍服务均设为 exported="false"，防止第三方应用直接绑定或发送伪造 Intent。
+    -->
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.MuseExecutor"
+        android:usesCleartextTraffic="false">
+
+        <!-- 唯一导出组件：供桌面启动器打开本地控制台与一键停用开关 -->
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 非导出组件：敏感操作本地确认降级弹窗（仅当无障碍悬浮卡不可用时使用，强制主屏显示） -->
+        <activity
+            android:name=".ui.SensitiveConfirmActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.MuseExecutor.TranslucentConfirm" />
+
+        <!-- 非导出组件：本地常驻控制服务，仅由本应用与自身通知 PendingIntent 启停 -->
+        <service
+            android:name=".service.ExecutorForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Outbound encrypted device UI telemetry, guarded accessibility operations, and emergency kill-switch notification" />
+        </service>
+
+        <!-- 非导出组件：第二阶段界面采集与受控操作无障碍服务，仅由系统无障碍框架凭 BIND_ACCESSIBILITY_SERVICE 绑定 -->
+        <service
+            android:name=".service.MuseAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+        <!-- 通知监听服务：白名单过滤与黑名单硬拒绝，受 BIND_NOTIFICATION_LISTENER_SERVICE 系统签名权限保护，仅系统框架可绑定 -->
+        <service
+            android:name=".service.MuseNotificationListenerService"
+            android:exported="true"
+            android:label="@string/notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 系统受保护广播接收器：仅处理 MY_PACKAGE_REPLACED 与 BOOT_COMPLETED 以在更新或重启后恢复待命并重连 -->
+        <receiver
+            android:name=".service.ExecutorStartupReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 第三阶段签名自更新 PackageInstaller 会话回调接收器（非导出，仅接收本应用 PendingIntent） -->
+        <receiver
+            android:name=".update.SelfUpdateInstallReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- 第三阶段 Shizuku 跨进程 Binder 桥接 Provider -->
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+</manifest>

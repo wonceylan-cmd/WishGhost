@@ -1,0 +1,606 @@
+"""Unit tests for phone-executor MCP stdio adapter (mock BrainClient, no real device)."""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from phone_executor_mcp.bridge import (
+    BrainClient,
+    ClientConfig,
+    ConfigError,
+    ERR_INVALID_PARAMS,
+    ProtocolError,
+    load_brain_client,
+)
+from phone_executor_mcp.server import (
+    JSONRPC_INVALID_PARAMS,
+    JSONRPC_METHOD_NOT_FOUND,
+    JSONRPC_PARSE_ERROR,
+    McpStdioServer,
+    SERVER_NAME,
+)
+from phone_executor_mcp.tools import TOOL_DEFINITIONS, ToolRegistry
+
+from brain_client.client import DeviceEvent, TaskResult
+from brain_client.crypto import generate_brain_keyset
+from brain_client.errors import ActionNotAllowedError, RelayHTTPError
+from brain_client.policy import evaluate_phase1_action
+
+
+class FakeBrainClient:
+    """In-memory mock of BrainClient recording submit() and poll_events() calls."""
+
+    def __init__(self, *, token: str = "super-secret-mock-token-9876543210") -> None:
+        self.config = ClientConfig(
+            relay_url="https://relay.example.com:8443",
+            brain_token=token,
+            sender_id="brain-test",
+            device_id="device-test",
+        )
+        self.submit_calls: list[dict[str, Any]] = []
+        self.poll_events_calls: list[dict[str, Any]] = []
+        self.next_response: dict[str, Any] = {
+            "ok": True,
+            "code": "OK",
+            "message": "success",
+            "data": {"mock": True},
+        }
+        self.next_status: str = "completed"
+        self.next_events: list[DeviceEvent] = []
+        self.raise_on_submit: Exception | None = None
+
+    def submit(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        wait_ms: int | None = None,
+        ttl_seconds: int | None = None,
+        allow_program: bool = False,
+        allow_handoff: bool = False,
+        allow_operations: bool = False,
+        allow_virtual_display: bool = False,
+    ) -> TaskResult:
+        self.submit_calls.append(
+            {
+                "action": action,
+                "params": params,
+                "wait_ms": wait_ms,
+                "ttl_seconds": ttl_seconds,
+                "allow_program": allow_program,
+                "allow_handoff": allow_handoff,
+                "allow_operations": allow_operations,
+                "allow_virtual_display": allow_virtual_display,
+            }
+        )
+        if self.raise_on_submit is not None:
+            raise self.raise_on_submit
+        return TaskResult(
+            status=self.next_status,
+            task_id="task-mock-001",
+            seq=len(self.submit_calls),
+            action=action,
+            requires_approval=False,
+            response=self.next_response if self.next_status == "completed" else None,
+            relay_status={"queued": True} if self.next_status == "pending" else None,
+        )
+
+    def poll_events(
+        self,
+        *,
+        wait_ms: int = 0,
+        event_types: list[str] | None = None,
+        timeout: float | None = None,
+    ) -> list[DeviceEvent]:
+        self.poll_events_calls.append(
+            {"wait_ms": wait_ms, "event_types": event_types, "timeout": timeout}
+        )
+        return list(self.next_events)
+
+
+class ToolRegistrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = ToolRegistry()
+
+    def test_all_requested_tools_registered_with_underscore_names(self) -> None:
+        requested = {
+            "device_status",
+            "app_foreground",
+            "apps_list",
+            "ui_tree",
+            "ui_tap",
+            "ui_long_press",
+            "ui_swipe",
+            "ui_input",
+            "ui_back",
+            "ui_home",
+            "app_launch",
+            "display_create",
+            "display_destroy",
+            "display_tree",
+            "display_tap",
+            "display_screenshot",
+            "program_save",
+            "program_list",
+            "program_run",
+            "program_delete",
+            "events_poll",
+            "appops_query",
+        }
+        registered = set(self.registry.names)
+        self.assertTrue(requested.issubset(registered))
+        self.assertEqual(len(self.registry.names), len(TOOL_DEFINITIONS))
+        self.assertEqual(len(self.registry.names), 33)
+
+        for name in self.registry.names:
+            self.assertRegex(name, r"^[a-z0-9_]+$")
+
+    def test_admin_maintenance_actions_not_exposed(self) -> None:
+        registered = set(self.registry.names)
+        self.assertNotIn("update_install", registered)
+        self.assertNotIn("token_rotate", registered)
+
+    def test_tool_schemas_and_security_descriptions(self) -> None:
+        tools = self.registry.list_tools()
+        self.assertEqual(len(tools), 33)
+        for tool in tools:
+            self.assertIn("name", tool)
+            self.assertIn("description", tool)
+            self.assertIn("inputSchema", tool)
+            schema = tool["inputSchema"]
+            self.assertEqual(schema["type"], "object")
+            self.assertIs(schema.get("additionalProperties"), False)
+            desc_lower = tool["description"].lower()
+            self.assertTrue(
+                any(
+                    kw in desc_lower
+                    for kw in ("blacklist", "security", "guard", "redacted", "blocked", "sensitive")
+                ),
+                f"Tool {tool['name']} description must mention security restrictions",
+            )
+
+
+class ActionMappingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = ToolRegistry()
+        self.client = FakeBrainClient()
+
+    def test_readonly_tools_mapping(self) -> None:
+        self.registry.call("device_status", {}, self.client)
+        self.registry.call("app_foreground", {"wait_ms": 5000, "ttl_seconds": 30}, self.client)
+        self.registry.call("apps_list", {"include_system": True}, self.client)
+        self.registry.call(
+            "ui_tree",
+            {"max_nodes": 200, "since_fingerprint": "fp-1", "diff": True, "force_ocr": True},
+            self.client,
+        )
+        self.registry.call("appops_query", {"package_name": "com.example.app", "hours": 48}, self.client)
+
+        self.assertEqual(len(self.client.submit_calls), 5)
+        self.assertEqual(self.client.submit_calls[0]["action"], "device.status")
+        self.assertEqual(self.client.submit_calls[0]["params"], {})
+        self.assertFalse(self.client.submit_calls[0]["allow_operations"])
+
+        self.assertEqual(self.client.submit_calls[1]["action"], "app.foreground")
+        self.assertEqual(self.client.submit_calls[1]["wait_ms"], 5000)
+        self.assertEqual(self.client.submit_calls[1]["ttl_seconds"], 30)
+
+        self.assertEqual(self.client.submit_calls[2]["action"], "apps.list")
+        self.assertEqual(self.client.submit_calls[2]["params"], {"include_system": True})
+
+        self.assertEqual(self.client.submit_calls[3]["action"], "ui.tree")
+        self.assertEqual(
+            self.client.submit_calls[3]["params"],
+            {"max_nodes": 200, "since_fingerprint": "fp-1", "diff": True, "force_ocr": True},
+        )
+
+        self.assertEqual(self.client.submit_calls[4]["action"], "appops.query")
+        self.assertEqual(
+            self.client.submit_calls[4]["params"],
+            {"package_name": "com.example.app", "hours": 48},
+        )
+
+    def test_main_screen_operation_tools_mapping(self) -> None:
+        self.registry.call("ui_tap", {"x": 120, "y": 340}, self.client)
+        self.registry.call("ui_tap", {"ref": "n_12", "fingerprint": "fp-9"}, self.client)
+        self.registry.call("ui_tap", {"text": "Search", "source": "ocr"}, self.client)
+        self.registry.call("ui_tap", {"view_id": "com.demo:id/btn"}, self.client)
+        self.registry.call("ui_tap_text_ocr", {"text": "Confirm"}, self.client)
+        self.registry.call("ui_long_press", {"x": 50, "y": 60, "duration_ms": 800}, self.client)
+        self.registry.call(
+            "ui_swipe", {"x1": 100, "y1": 800, "x2": 100, "y2": 200, "duration_ms": 350}, self.client
+        )
+        self.registry.call("ui_input", {"text": "hello world"}, self.client)
+        self.registry.call("ui_back", {}, self.client)
+        self.registry.call("ui_home", {}, self.client)
+        self.registry.call("app_launch", {"package_name": "com.example.demo"}, self.client)
+
+        expected = [
+            ("ui.tap", {"x": 120.0, "y": 340.0}),
+            ("ui.tap", {"ref": "n_12", "fingerprint": "fp-9"}),
+            ("ui.tap", {"text": "Search", "source": "ocr"}),
+            ("ui.tap", {"view_id": "com.demo:id/btn"}),
+            ("ui.tap_text_ocr", {"text": "Confirm"}),
+            ("ui.long_press", {"x": 50.0, "y": 60.0, "duration_ms": 800}),
+            ("ui.swipe", {"x1": 100.0, "y1": 800.0, "x2": 100.0, "y2": 200.0, "duration_ms": 350}),
+            ("ui.input", {"text": "hello world"}),
+            ("ui.back", {}),
+            ("ui.home", {}),
+            ("app.launch", {"package_name": "com.example.demo"}),
+        ]
+        self.assertEqual(len(self.client.submit_calls), len(expected))
+        for call, (exp_action, exp_params) in zip(self.client.submit_calls, expected):
+            self.assertEqual(call["action"], exp_action)
+            self.assertEqual(call["params"], exp_params)
+            self.assertTrue(call["allow_operations"])
+            self.assertFalse(call["allow_virtual_display"])
+
+    def test_virtual_display_tools_mapping_and_screenshot_image_block(self) -> None:
+        self.registry.call(
+            "display_create",
+            {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320},
+            self.client,
+        )
+        self.registry.call("display_destroy", {"display_id": 2}, self.client)
+        self.registry.call(
+            "display_launch",
+            {"display_id": 2, "package_name": "com.example.demo", "activity_name": ".MainActivity"},
+            self.client,
+        )
+        self.registry.call("display_tasks", {"display_id": 2}, self.client)
+        self.registry.call("display_switch", {"display_id": 2, "task_id": 42}, self.client)
+        self.registry.call(
+            "display_tree", {"display_id": 2, "max_nodes": 100, "diff": False}, self.client
+        )
+        self.registry.call("display_tap", {"display_id": 2, "ref": "e_3"}, self.client)
+        self.registry.call("display_tap_text_ocr", {"display_id": 2, "text": "Next"}, self.client)
+        self.registry.call(
+            "display_long_press", {"display_id": 2, "x": 10, "y": 20, "duration_ms": 700}, self.client
+        )
+        self.registry.call(
+            "display_swipe",
+            {"display_id": 2, "x1": 10, "y1": 20, "x2": 30, "y2": 40, "duration_ms": 250},
+            self.client,
+        )
+        self.registry.call("display_input", {"display_id": 2, "text": "abc"}, self.client)
+        self.registry.call("display_key", {"display_id": 2, "key_code": 4}, self.client)
+
+        self.client.next_response = {
+            "ok": True,
+            "code": "OK",
+            "message": "success",
+            "data": {
+                "display_id": 2,
+                "mime_type": "image/jpeg",
+                "encoding": "base64",
+                "byte_count": 4,
+                "image_base64": "AQIDBA==",
+            },
+        }
+        shot_result = self.registry.call(
+            "display_screenshot", {"display_id": 2, "max_width": 720, "quality": 85}, self.client
+        )
+
+        expected = [
+            ("display.create", {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320}),
+            ("display.destroy", {"display_id": 2}),
+            ("display.launch", {"display_id": 2, "package_name": "com.example.demo", "activity_name": ".MainActivity"}),
+            ("display.tasks", {"display_id": 2}),
+            ("display.switch", {"display_id": 2, "task_id": 42}),
+            ("display.tree", {"display_id": 2, "max_nodes": 100, "diff": False}),
+            ("display.tap", {"display_id": 2, "ref": "e_3"}),
+            ("display.tap_text_ocr", {"display_id": 2, "text": "Next"}),
+            ("display.long_press", {"display_id": 2, "x": 10.0, "y": 20.0, "duration_ms": 700}),
+            ("display.swipe", {"display_id": 2, "x1": 10.0, "y1": 20.0, "x2": 30.0, "y2": 40.0, "duration_ms": 250}),
+            ("display.input", {"display_id": 2, "text": "abc"}),
+            ("display.key", {"display_id": 2, "key_code": 4}),
+            ("display.capture", {"display_id": 2, "max_width": 720, "quality": 85}),
+        ]
+        self.assertEqual(len(self.client.submit_calls), len(expected))
+        for call, (exp_action, exp_params) in zip(self.client.submit_calls, expected):
+            self.assertEqual(call["action"], exp_action)
+            self.assertEqual(call["params"], exp_params)
+            self.assertTrue(call["allow_virtual_display"])
+            self.assertFalse(call["allow_operations"])
+
+        self.assertFalse(shot_result["isError"])
+        self.assertEqual(len(shot_result["content"]), 2)
+        self.assertEqual(shot_result["content"][0]["type"], "text")
+        self.assertNotIn("AQIDBA==", shot_result["content"][0]["text"])
+        self.assertEqual(
+            shot_result["content"][1],
+            {"type": "image", "data": "AQIDBA==", "mimeType": "image/jpeg"},
+        )
+
+    def test_program_events_and_handoff_tools_mapping(self) -> None:
+        prog = {"name": "daily_check", "steps": [{"action": "device.status"}]}
+        self.registry.call("program_save", {"program": prog}, self.client)
+        self.registry.call("program_list", {}, self.client)
+        self.registry.call(
+            "program_run",
+            {"name": "daily_check", "args": {"k": "v"}, "save_on_success": True},
+            self.client,
+        )
+        self.registry.call("program_delete", {"name": "daily_check"}, self.client)
+        self.registry.call("handoff_resume", {"handoff_id": "hf-123"}, self.client)
+
+        self.client.next_events = [
+            DeviceEvent(
+                msg_type="event.ui_changed",
+                task_id="evt-1",
+                seq=10,
+                payload={"package_name": "com.example.demo"},
+                envelope_meta={"sender_id": "device-test"},
+            )
+        ]
+        ev_res = self.registry.call(
+            "events_poll",
+            {"wait_ms": 2000, "event_types": ["event.ui_changed", "event.handoff"]},
+            self.client,
+        )
+
+        self.assertEqual(self.client.submit_calls[0]["action"], "program.save")
+        self.assertEqual(self.client.submit_calls[0]["params"], {"program": prog})
+        self.assertTrue(self.client.submit_calls[0]["allow_program"])
+
+        self.assertEqual(self.client.submit_calls[1]["action"], "program.list")
+        self.assertTrue(self.client.submit_calls[1]["allow_program"])
+
+        self.assertEqual(self.client.submit_calls[2]["action"], "program.run")
+        self.assertEqual(
+            self.client.submit_calls[2]["params"],
+            {"name": "daily_check", "args": {"k": "v"}, "save_on_success": True},
+        )
+        self.assertTrue(self.client.submit_calls[2]["allow_program"])
+
+        self.assertEqual(self.client.submit_calls[3]["action"], "program.delete")
+        self.assertEqual(self.client.submit_calls[3]["params"], {"name": "daily_check"})
+        self.assertTrue(self.client.submit_calls[3]["allow_program"])
+
+        self.assertEqual(self.client.submit_calls[4]["action"], "handoff.resume")
+        self.assertEqual(self.client.submit_calls[4]["params"], {"handoff_id": "hf-123"})
+        self.assertTrue(self.client.submit_calls[4]["allow_handoff"])
+
+        self.assertEqual(
+            self.client.poll_events_calls,
+            [{"wait_ms": 2000, "event_types": ["event.ui_changed", "event.handoff"], "timeout": None}],
+        )
+        parsed_ev = json.loads(ev_res["content"][0]["text"])
+        self.assertEqual(parsed_ev["count"], 1)
+        self.assertEqual(parsed_ev["events"][0]["msg_type"], "event.ui_changed")
+
+
+class ParameterValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = ToolRegistry()
+        self.client = FakeBrainClient()
+
+    def _assert_invalid(self, tool_name: str, args: dict[str, Any]) -> None:
+        with self.assertRaises(ProtocolError) as ctx:
+            self.registry.call(tool_name, args, self.client)
+        self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
+
+    def test_unexpected_and_type_invalid_params_rejected(self) -> None:
+        self._assert_invalid("device_status", {"unknown_key": 1})
+        self._assert_invalid("device_status", {"wait_ms": True})
+        self._assert_invalid("device_status", {"wait_ms": 30001})
+        self._assert_invalid("device_status", {"ttl_seconds": 301})
+        self._assert_invalid("apps_list", {"include_system": "yes"})
+        self._assert_invalid("appops_query", {"hours": 0})
+        self._assert_invalid("appops_query", {"hours": 721})
+        self._assert_invalid("appops_query", {"package_name": "bad pkg"})
+
+    def test_tap_and_gesture_validation(self) -> None:
+        self._assert_invalid("ui_tap", {})
+        self._assert_invalid("ui_tap", {"x": 10})
+        self._assert_invalid("ui_tap", {"x": -1, "y": 10})
+        self._assert_invalid("ui_tap", {"x": float("nan"), "y": 10})
+        self._assert_invalid("ui_tap", {"text": "Go", "source": "invalid"})
+        self._assert_invalid("ui_tap", {"source": "ocr"})
+        self._assert_invalid("ui_long_press", {"x": 10, "y": 10, "duration_ms": 0})
+        self._assert_invalid("ui_swipe", {"x1": 0, "y1": 0, "x2": 10})
+        self._assert_invalid("ui_swipe", {"x1": 0, "y1": -5, "x2": 10, "y2": 10})
+        self._assert_invalid("ui_input", {})
+        self._assert_invalid("app_launch", {"package_name": "   "})
+        self._assert_invalid("app_launch", {"package_name": "com.bad name"})
+
+    def test_virtual_display_forbids_main_display_zero(self) -> None:
+        for tool in (
+            "display_destroy",
+            "display_tasks",
+            "display_tree",
+            "display_screenshot",
+        ):
+            self._assert_invalid(tool, {"display_id": 0})
+            self._assert_invalid(tool, {"display_id": -1})
+            self._assert_invalid(tool, {"display_id": True})
+
+        self._assert_invalid("display_switch", {"display_id": 2})
+        self._assert_invalid("display_tap", {"display_id": 2})
+        self._assert_invalid("display_screenshot", {"display_id": 2, "quality": 101})
+        self._assert_invalid("display_key", {"display_id": 2, "key_code": 0})
+
+    def test_program_and_events_validation(self) -> None:
+        self._assert_invalid("program_save", {"program": "not-a-dict"})
+        self._assert_invalid("program_run", {})
+        self._assert_invalid("program_delete", {"name": ""})
+        self._assert_invalid("events_poll", {"event_types": ["event.unknown"]})
+        self._assert_invalid("events_poll", {"wait_ms": -1})
+
+
+class SecurityAndProtocolIntegrationTests(unittest.TestCase):
+    def test_phone_side_hard_deny_surfaced_as_mcp_error_without_bypass(self) -> None:
+        client = FakeBrainClient()
+        client.next_response = {
+            "ok": False,
+            "code": "ERR_BLACKLISTED_PACKAGE",
+            "message": "Target package is blacklisted on device",
+            "data": {"blocked": True},
+        }
+        server = McpStdioServer(client=client)
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "app_launch", "arguments": {"package_name": "com.eg.android.AlipayGphone"}},
+            }
+        )
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+        body = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(body["response"]["code"], "ERR_BLACKLISTED_PACKAGE")
+
+    def test_secret_token_redacted_in_error_responses(self) -> None:
+        secret = "ultra-secret-relay-token-abcdef123456"
+        client = FakeBrainClient(token=secret)
+        client.raise_on_submit = RelayHTTPError(f"failed with token {secret}", status_code=401)
+        server = McpStdioServer(client=client)
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "device_status", "arguments": {}},
+            }
+        )
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+        text = resp["result"]["content"][0]["text"]
+        self.assertNotIn(secret, text)
+        self.assertIn("***REDACTED***", text)
+
+    def test_example_config_has_only_placeholders_and_fails_submit_validation(self) -> None:
+        example_path = Path(__file__).resolve().parents[1] / "config.example.json"
+        client = load_brain_client(example_path, env={}, warn_key_permissions=False)
+        with self.assertRaises(ConfigError):
+            client.config.validate_for_submit()
+
+    def test_reuses_brain_client_e2ee_crypto_for_phase2_and_virtual_display(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mcp_e2ee_test_") as tmp:
+            keyset = generate_brain_keyset(
+                Path(tmp) / "keys",
+                sender_id="brain-mcp",
+                device_id="phone-test-01",
+                relay_url="https://relay.example.com:8443",
+            )
+            cfg = ClientConfig(
+                relay_url="https://relay.example.com:8443",
+                brain_token="test-token-for-unit-test-only-0123456789",
+                sender_id="brain-mcp",
+                device_id="phone-test-01",
+                brain_sign_key_path=keyset["brain_sign_key_path"],
+                brain_ecdh_key_path=keyset["brain_ecdh_key_path"],
+                phone_sign_pubkey=keyset["brain_sign_pubkey"],
+                phone_ecdh_pubkey=keyset["brain_ecdh_pubkey"],
+            )
+            real_client = BrainClient(cfg, warn_key_permissions=False)
+
+            # Phase 1 default policy still rejects ui.tap
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_phase1_action("ui.tap")
+
+            # Opt-in flags allow signing & encrypting Phase 2 and Virtual Display envelopes
+            env_op, dec_op = real_client.create_task_envelope(
+                "ui.tap", {"x": 10, "y": 20}, allow_operations=True
+            )
+            self.assertEqual(env_op["msg_type"], "task.request")
+            self.assertEqual(dec_op.action, "ui.tap")
+            self.assertTrue(env_op["signature"])
+            self.assertTrue(env_op["ciphertext"])
+
+            env_vd, dec_vd = real_client.create_task_envelope(
+                "display.capture", {"display_id": 2}, allow_virtual_display=True
+            )
+            self.assertEqual(dec_vd.action, "display.capture")
+            self.assertEqual(env_vd["seq"], env_op["seq"] + 1)
+
+
+class StdioJsonRpcProtocolTests(unittest.TestCase):
+    def test_stdio_lifecycle_initialize_list_call_and_errors(self) -> None:
+        client = FakeBrainClient()
+        server = McpStdioServer(client=client)
+
+        requests = [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}},
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "device_status", "arguments": {}},
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "nonexistent_tool", "arguments": {}},
+                }
+            ),
+            json.dumps({"jsonrpc": "2.0", "id": 6, "method": "unknown/method"}),
+            "{broken-json",
+        ]
+
+        stdin = io.StringIO("\n".join(requests) + "\n")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        rc = server.serve_stdio(stdin=stdin, stdout=stdout, stderr=stderr)
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+        lines = [json.loads(line) for line in stdout.getvalue().splitlines() if line.strip()]
+        # 8 input lines minus 1 notification = 7 responses
+        self.assertEqual(len(lines), 7)
+
+        # 1. initialize
+        self.assertEqual(lines[0]["id"], 1)
+        self.assertEqual(lines[0]["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], SERVER_NAME)
+
+        # 2. ping
+        self.assertEqual(lines[1]["id"], 2)
+        self.assertEqual(lines[1]["result"], {})
+
+        # 3. tools/list
+        self.assertEqual(lines[2]["id"], 3)
+        self.assertEqual(len(lines[2]["result"]["tools"]), 33)
+
+        # 4. tools/call device_status
+        self.assertEqual(lines[3]["id"], 4)
+        self.assertFalse(lines[3]["result"]["isError"])
+
+        # 5. tools/call unknown tool
+        self.assertEqual(lines[4]["id"], 5)
+        self.assertEqual(lines[4]["error"]["code"], JSONRPC_INVALID_PARAMS)
+
+        # 6. unknown method
+        self.assertEqual(lines[5]["id"], 6)
+        self.assertEqual(lines[5]["error"]["code"], JSONRPC_METHOD_NOT_FOUND)
+
+        # 7. parse error
+        self.assertIsNone(lines[6]["id"])
+        self.assertEqual(lines[6]["error"]["code"], JSONRPC_PARSE_ERROR)
+
+
+if __name__ == "__main__":
+    unittest.main()
