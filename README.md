@@ -19,6 +19,20 @@ end-to-end encrypted blind relay (no PC, no ADB cable), accessibility
 tree + on-device OCR, AppOps privacy audit, and local safety gates
 enforced in the phone, not in the prompt.
 
+## Install in one sentence (let your AI do it)
+
+Don't want to read docs? Copy this to your AI agent
+(Claude Code, Codex, Muse, any agent that can run commands):
+
+```text
+Read https://github.com/wonceylan-cmd/wishghost/blob/main/AGENTS.md and install WishGhost for me, following it step by step. Ask me only for the human checkpoints it marks.
+```
+
+The agent deploys the relay, downloads and hash-verifies the APK,
+pairs your phone, and smoke-tests it. You only provide a small VPS
+and tap the permission grants on your phone. No AI agent handy?
+Manual steps are in [Quick start](#quick-start-10-minutes) below.
+
 ## Why WishGhost
 
 - **Virtual display**: agents work backstage without dismissing your

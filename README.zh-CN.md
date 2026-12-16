@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/wonceylan-cmd/wishghost)](https://github.com/wonceylan-cmd/wishghost/releases)
 ![Android](https://img.shields.io/badge/Android-10%2B-green)
 ![MCP](https://img.shields.io/badge/MCP-32%20tools-blue)
-![Kotlin](https://img.shields.io/badge/Kotlin-175%20tests-purple)
+![Kotlin](https://img.shields.io/badge/Kotlin-184%20tests-purple)
 
 > 你许愿，幽灵在后台替你干活，主屏纹丝不动。
 
@@ -17,6 +17,19 @@ WishGhost 让任意 AI 智能体在后台操控安卓手机：虚拟第二屏（
 息屏也能干活）、端到端加密盲中继（不用电脑常开、不用 ADB 数据线）、
 无障碍界面树加端侧 OCR、AppOps 隐私审计，以及在手机本地强制执行、
 不靠提示词自觉的安全闸门。
+
+## 一句话安装（让你的 AI 装）
+
+不想看文档？把这句复制给你的 AI 智能体
+（Claude Code、Codex、Muse，任何能跑命令的智能体都行）：
+
+```text
+读 https://github.com/wonceylan-cmd/wishghost/blob/main/AGENTS.md，按里面步骤一步步帮我安装 WishGhost，只在标注的人工检查点问我。
+```
+
+智能体会部署中继、下载并校验 APK 哈希、配对手机、跑冒烟测试。
+你只需要提供一台小 VPS，并在手机上点权限授权。没有智能体的话，
+下面有手动快速开始。
 
 ## 为什么选许愿鬼
 
