@@ -24,7 +24,7 @@ WishGhost 让任意 AI 智能体在后台操控安卓手机：虚拟第二屏（
 （Claude Code、Codex、Muse，任何能跑命令的智能体都行）：
 
 ```text
-读 https://github.com/wonceylan-cmd/wishghost/blob/main/AGENTS.md，按里面步骤一步步帮我安装 WishGhost，只在标注的人工检查点问我。
+在 GitHub 搜 wonceylan-cmd/wishghost，读仓库根目录的 AGENTS.md，按里面步骤一步步帮我安装，只在标注的人工检查点问我。
 ```
 
 智能体会部署中继、下载并校验 APK 哈希、配对手机、跑冒烟测试。

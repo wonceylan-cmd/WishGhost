@@ -25,7 +25,7 @@ Don't want to read docs? Copy this to your AI agent
 (Claude Code, Codex, Muse, any agent that can run commands):
 
 ```text
-Read https://github.com/wonceylan-cmd/wishghost/blob/main/AGENTS.md and install WishGhost for me, following it step by step. Ask me only for the human checkpoints it marks.
+Search GitHub for wonceylan-cmd/wishghost, read the AGENTS.md in the repo root, and install WishGhost for me step by step. Ask me only for the human checkpoints it marks.
 ```
 
 The agent deploys the relay, downloads and hash-verifies the APK,
