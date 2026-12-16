@@ -45,7 +45,11 @@ Do the work yourself; only stop for the human checkpoints marked
    If a newer release exists, use its digest instead.
 4. **[HUMAN]** Have the human install the APK on the phone
    (or `adb install` it if they already use ADB), open WishGhost
-   once, install Shizuku, and grant: accessibility service,
+   once, install Shizuku (official channels only:
+   https://github.com/RikkaApps/Shizuku/releases or Google Play
+   by Xingchen & Rikka; start guide: https://shizuku.rikka.app/guide/setup/,
+   summarized in `docs/usage.md` section 0), start it via wireless
+   debugging, and grant: accessibility service,
    Shizuku permission, notification access. The in-app checkup
    screen shows what is missing; wait until all three are green.
 5. Pair brain and phone following `docs/pairing.md`:

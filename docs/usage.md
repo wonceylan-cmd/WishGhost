@@ -4,6 +4,56 @@ Installed and paired, but not sure what to set or what to ask?
 This page is the checklist. / 装好配对完了，不知道设什么、派什么活？
 照这页走一遍就行。
 
+## 0. Shizuku: download & start it / Shizuku 下载与启动
+
+WishGhost needs Shizuku (free, open source, no root) for the
+virtual display and AppOps audit. Download **only** from official
+channels — random APK sites repackage it:
+
+- GitHub Releases: https://github.com/RikkaApps/Shizuku/releases
+- Google Play: search "Shizuku", developer **Xingchen & Rikka**,
+  package `moe.shizuku.privileged.api`
+- Official guide: https://shizuku.rikka.app/guide/setup/
+
+许愿鬼需要 Shizuku（免费开源、免 root）来开虚拟屏和做权限审计。
+只从官方渠道下，别在第三方 APK 站下：
+
+- GitHub 发布页：https://github.com/RikkaApps/Shizuku/releases
+- Google Play 搜 Shizuku，认准开发者 Xingchen & Rikka
+- 官方教程：https://shizuku.rikka.app/guide/setup/
+
+**Start it without a computer (Android 11+, recommended):**
+
+1. Settings → About phone → tap **Build number** 7 times to unlock
+   Developer options. / 设置 → 关于手机 → 连点版本号 7 次，
+   打开开发者选项。
+2. Developer options → turn on **USB debugging** and
+   **Wireless debugging** (phone must be on Wi-Fi).
+   / 开发者选项里打开 USB 调试和无线调试（手机连着 Wi-Fi）。
+3. Open Shizuku → **Start via Wireless debugging** → **Pairing**,
+   allow notifications. / 打开 Shizuku → 通过无线调试启动 →
+   配对，允许通知。
+4. Back in Wireless debugging → **Pair device with pairing code**,
+   note the 6-digit code, pull down notifications, tap Shizuku's
+   **Enter pairing code**, type it. Pairing is one-time.
+   / 回到无线调试 → 使用配对码配对，记下 6 位码，下拉通知栏
+   点 Shizuku 的输入配对码填进去。配对只做一次。
+5. Back in Shizuku tap **Start**. Top banner shows running.
+   Then open WishGhost and allow it in Shizuku's authorized apps.
+   / 回 Shizuku 点启动，顶部显示运行中；再打开许愿鬼，
+   在 Shizuku 授权列表里允许它。
+
+**No Wi-Fi / Android 10 or older:** start Shizuku from a computer
+with ADB over USB — Shizuku's home screen shows the exact command
+under "Start by connecting to a computer", and the official guide
+above walks through it. / 没 Wi-Fi 或安卓 10 以下：用电脑 ADB
+数据线启动，Shizuku 首页有现成命令，官方教程有详细步骤。
+
+**After every reboot** Shizuku stops; open it and tap **Start**
+again (wireless debugging may need re-enabling). This is normal,
+not a WishGhost bug. / 每次重启手机 Shizuku 都会停，打开点
+启动即可，无线调试可能要重新打开。这是正常现象。
+
 ## 1. Phone settings checklist / 手机设置清单
 
 ![Settings checklist](assets/usage-settings.png)
