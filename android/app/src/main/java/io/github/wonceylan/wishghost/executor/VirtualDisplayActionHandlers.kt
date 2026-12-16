@@ -26,13 +26,17 @@ import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
 import io.github.wonceylan.wishghost.service.UiTreeExtractor
 import io.github.wonceylan.wishghost.shizuku.HiddenApiSupport
+import io.github.wonceylan.wishghost.shizuku.MuseShizukuServiceCore
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
 import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
 import io.github.wonceylan.wishghost.shizuku.ShizukuVirtualDisplayOperations
+import io.github.wonceylan.wishghost.shizuku.VirtualDisplayDestroyTaskReport
+import io.github.wonceylan.wishghost.shizuku.VirtualDisplayLaunchResult
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
@@ -178,12 +182,46 @@ class VirtualDisplayActionHandlers(
             max = MAX_DISPLAY_DPI,
         ) ?: return invalidParams(action, "density_dpi 必须为 1..${MAX_DISPLAY_DPI} 之间的整数")
 
-        return when (val result = shizukuOps.createVirtualDisplay(name, width, height, densityDpi)) {
+        val ownFocus = if (params.hasNonNull("own_focus")) {
+            params.strictBooleanParam("own_focus")
+                ?: return invalidParams(action, "own_focus 若提供则必须为布尔值")
+        } else {
+            true
+        }
+
+        return when (val result = shizukuOps.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)) {
             is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result)
             is ShizukuOperationResult.Success -> {
-                val displayId = result.value
+                val createReport = result.value
+                val displayId = createReport.displayId
                 displayDimensions[displayId] = width to height
                 onVirtualDisplayCreated(displayId)
+
+                val imeCode = if (createReport.imePolicyApplied && !createReport.imePolicyDegraded) {
+                    ErrorCodes.OK
+                } else {
+                    AUDIT_RESULT_DEGRADED
+                }
+                val imeAuditSummary = buildString {
+                    append("display.ime_policy ")
+                    append(if (imeCode == ErrorCodes.OK) "成功" else "降级/失败")
+                    append("：display_id=").append(displayId)
+                    append(", applied=").append(createReport.imePolicyApplied)
+                    append(", policy=").append(createReport.imePolicy ?: -1)
+                    if (!createReport.imePolicyName.isNullOrBlank()) {
+                        append("(").append(createReport.imePolicyName).append(")")
+                    }
+                    append(", degraded=").append(createReport.imePolicyDegraded)
+                    append(", fallback=").append(createReport.imePolicyFallbackApplied)
+                    if (!createReport.imePolicyApi.isNullOrBlank()) {
+                        append(", api=").append(createReport.imePolicyApi)
+                    }
+                    if (!createReport.imePolicyError.isNullOrBlank()) {
+                        append(", error=").append(createReport.imePolicyError)
+                    }
+                }
+                runCatching { auditLogger(ACTION_DISPLAY_IME_POLICY, imeCode, imeAuditSummary) }
+
                 ActionExecutionOutcome(
                     ok = true,
                     code = ErrorCodes.OK,
@@ -194,8 +232,33 @@ class VirtualDisplayActionHandlers(
                         put("width", width)
                         put("height", height)
                         put("density_dpi", densityDpi)
+                        put("own_focus", createReport.ownFocus)
+                        put("flags", createReport.flags)
+                        if (createReport.flagsHex != null) {
+                            put("flags_hex", createReport.flagsHex)
+                        }
+                        put(
+                            "ime_policy",
+                            buildJsonObject {
+                                put("applied", createReport.imePolicyApplied)
+                                if (createReport.imePolicy != null) {
+                                    put("policy", createReport.imePolicy)
+                                }
+                                if (createReport.imePolicyName != null) {
+                                    put("policy_name", createReport.imePolicyName)
+                                }
+                                put("degraded", createReport.imePolicyDegraded)
+                                put("fallback_applied", createReport.imePolicyFallbackApplied)
+                                if (createReport.imePolicyApi != null) {
+                                    put("api", createReport.imePolicyApi)
+                                }
+                                if (createReport.imePolicyError != null) {
+                                    put("error", createReport.imePolicyError)
+                                }
+                            },
+                        )
                     },
-                    auditSummary = "display.create 成功：display_id=$displayId, ${width}x${height}@${densityDpi}",
+                    auditSummary = "display.create 成功：display_id=$displayId, ${width}x${height}@${densityDpi}, own_focus=${createReport.ownFocus}, flags=${createReport.flagsHex ?: createReport.flags}, ime_policy=${createReport.imePolicyName ?: "none"}(applied=${createReport.imePolicyApplied}, degraded=${createReport.imePolicyDegraded})",
                 )
             }
         }
@@ -206,7 +269,14 @@ class VirtualDisplayActionHandlers(
         val displayId = parseRequiredVirtualDisplayId(action, params)
             ?: return invalidDisplayIdOutcome(action, params)
 
-        return when (val result = shizukuOps.destroyVirtualDisplayWithReport(displayId)) {
+        val migrateTasks: Boolean? = if (params.hasNonNull("migrate_tasks")) {
+            params.strictBooleanParam("migrate_tasks")
+                ?: return invalidParams(action, "display.destroy 参数 migrate_tasks 若提供则必须为布尔值")
+        } else {
+            null
+        }
+
+        return when (val result = shizukuOps.destroyVirtualDisplayWithReport(displayId, migrateTasks)) {
             is ShizukuOperationResult.Failure -> {
                 if (result.code == ErrorCodes.ERR_INVALID_PARAMS) {
                     onVirtualDisplayDestroyed(displayId)
@@ -220,18 +290,26 @@ class VirtualDisplayActionHandlers(
                 sensitiveConfirmGate?.invalidateDisplaySession(displayId)
                 onVirtualDisplayDestroyed(displayId)
 
-                if (report.migrationAttempted || report.migrationDegraded) {
+                if (report.migrationAttempted || report.migrationDegraded ||
+                    report.destroyedTasks.isNotEmpty() || report.skippedTasks.isNotEmpty()
+                ) {
                     val migrateCode = if (report.migrationDegraded) AUDIT_RESULT_DEGRADED else ErrorCodes.OK
                     val migrateSummary = buildString {
                         append("display.migrate_tasks ")
                         append(if (report.migrationDegraded) "降级" else "成功")
                         append("：display_id=").append(displayId)
+                        append(", policy=").append(report.migratePolicy)
                         append(", migrated=").append(report.migratedTaskIds.size)
+                        append(", destroyed=").append(report.destroyedTasks.size)
+                        append(", skipped=").append(report.skippedTasks.size)
                         append(", failed=").append(report.failedTaskIds.size)
                         if (report.migrationApi != null) {
                             append(", api=").append(report.migrationApi)
                         }
                         append(", d0_fg_restored=").append(report.display0ForegroundRestored)
+                        if (report.display0ForegroundVerified != null) {
+                            append(", d0_fg_verified=").append(report.display0ForegroundVerified)
+                        }
                         if (!report.migrationError.isNullOrBlank()) {
                             append(", reason=").append(report.migrationError)
                         }
@@ -241,11 +319,11 @@ class VirtualDisplayActionHandlers(
 
                 val destroyAuditSummary = when {
                     report.migrationDegraded ->
-                        "display.destroy 成功（任务回迁降级）：display_id=$displayId, migrated=${report.migratedTaskIds.size}, failed=${report.failedTaskIds.size}, reason=${report.migrationError ?: "unknown"}"
+                        "display.destroy 成功（任务回迁降级）：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=${report.failedTaskIds.size}, reason=${report.migrationError ?: "unknown"}"
                     report.migrationAttempted ->
-                        "display.destroy 成功：display_id=$displayId, migrated=${report.migratedTaskIds.size}, failed=0, api=${report.migrationApi ?: "unknown"}, d0_fg_restored=${report.display0ForegroundRestored}"
+                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=0, api=${report.migrationApi ?: "unknown"}, d0_fg_restored=${report.display0ForegroundRestored}"
                     else ->
-                        "display.destroy 成功：display_id=$displayId, migrated=0"
+                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=0, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}"
                 }
 
                 ActionExecutionOutcome(
@@ -255,8 +333,11 @@ class VirtualDisplayActionHandlers(
                     data = buildJsonObject {
                         put("display_id", displayId)
                         put("destroyed", true)
+                        put("migrate_policy", report.migratePolicy)
                         put("migration_attempted", report.migrationAttempted)
                         put("migrated_task_count", report.migratedTaskIds.size)
+                        put("destroyed_task_count", report.destroyedTasks.size)
+                        put("skipped_task_count", report.skippedTasks.size)
                         put("failed_task_count", report.failedTaskIds.size)
                         put(
                             "migrated_task_ids",
@@ -268,6 +349,18 @@ class VirtualDisplayActionHandlers(
                                 buildJsonArray { report.failedTaskIds.forEach { add(JsonPrimitive(it)) } },
                             )
                         }
+                        put(
+                            "migrated_tasks",
+                            buildJsonArray { report.migratedTasks.forEach { add(destroyTaskReportToJson(it)) } },
+                        )
+                        put(
+                            "destroyed_tasks",
+                            buildJsonArray { report.destroyedTasks.forEach { add(destroyTaskReportToJson(it)) } },
+                        )
+                        put(
+                            "skipped_tasks",
+                            buildJsonArray { report.skippedTasks.forEach { add(destroyTaskReportToJson(it)) } },
+                        )
                         put("migration_degraded", report.migrationDegraded)
                         if (report.migrationApi != null) {
                             put("migration_api", report.migrationApi)
@@ -276,9 +369,41 @@ class VirtualDisplayActionHandlers(
                             put("migration_error", report.migrationError)
                         }
                         put("display0_foreground_restored", report.display0ForegroundRestored)
+                        if (report.display0ForegroundVerified != null) {
+                            put("display0_foreground_verified", report.display0ForegroundVerified)
+                        }
+                        if (report.display0ForegroundTargetTaskId != null) {
+                            put("display0_foreground_target_task_id", report.display0ForegroundTargetTaskId)
+                        }
+                        if (report.display0ForegroundActualTaskId != null) {
+                            put("display0_foreground_actual_task_id", report.display0ForegroundActualTaskId)
+                        }
                     },
                     auditSummary = destroyAuditSummary,
                 )
+            }
+        }
+    }
+
+    private fun destroyTaskReportToJson(item: VirtualDisplayDestroyTaskReport): JsonObject = buildJsonObject {
+        put("task_id", item.taskId)
+        put("package_name", item.packageName)
+        if (item.activityName != null) {
+            put("activity_name", item.activityName)
+        }
+        put("action", item.action)
+        put("reason", item.reason)
+        put("kept_on_destroy", item.keptOnDestroy)
+        if (item.removeAttempted) {
+            put("remove_attempted", true)
+            if (item.removeSucceeded != null) {
+                put("remove_succeeded", item.removeSucceeded)
+            }
+            if (item.removeApi != null) {
+                put("remove_api", item.removeApi)
+            }
+            if (item.removeError != null) {
+                put("remove_error", item.removeError)
             }
         }
     }
@@ -303,6 +428,27 @@ class VirtualDisplayActionHandlers(
             null
         }
 
+        // 默认 false：将新打开的应用任务视为临时任务，display.destroy 时不回迁主屏（随 release/removeTask 销毁）；
+        // Gemini 深度研究等长任务调用方应显式传 keep_task_on_destroy=true 以便销毁虚拟屏时保留并回迁主屏后台。
+        val keepTaskOnDestroy = if (params.hasNonNull("keep_task_on_destroy")) {
+            params.strictBooleanParam("keep_task_on_destroy")
+                ?: return invalidParams(action, "keep_task_on_destroy 若提供则必须为布尔值")
+        } else {
+            false
+        }
+
+        val focusMode = if (params.hasNonNull("focus_mode")) {
+            val raw = params.strictStringParam("focus_mode")
+                ?: return invalidParams(action, "focus_mode 若提供则必须为字符串")
+            MuseShizukuServiceCore.normalizeFocusMode(raw)
+                ?: return invalidParams(
+                    action,
+                    "focus_mode 非法: $raw（允许值: ${MuseShizukuServiceCore.SUPPORTED_FOCUS_MODES.joinToString("/")}）",
+                )
+        } else {
+            MuseShizukuServiceCore.DEFAULT_FOCUS_MODE
+        }
+
         if (OperationSafetyGuard.isPackageBlocked(packageName)) {
             return blockedOutcome(
                 action = action,
@@ -321,21 +467,163 @@ class VirtualDisplayActionHandlers(
             )
         }
 
-        return when (val result = shizukuOps.launchAppOnDisplay(packageName, activityName, displayId)) {
-            is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result)
-            is ShizukuOperationResult.Success -> ActionExecutionOutcome(
-                ok = true,
-                code = ErrorCodes.OK,
-                message = "success",
-                data = buildJsonObject {
-                    put("display_id", displayId)
-                    put("package_name", packageName)
-                    if (activityName != null) {
-                        put("activity_name", activityName)
-                    }
-                },
-                auditSummary = "display.launch 成功：display_id=$displayId, pkg=$packageName",
+        return when (
+            val result = shizukuOps.launchAppOnDisplayWithReport(
+                packageName = packageName,
+                activityName = activityName,
+                displayId = displayId,
+                keepTaskOnDestroy = keepTaskOnDestroy,
+                focusMode = focusMode,
             )
+        ) {
+            is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result)
+            is ShizukuOperationResult.Success -> {
+                val report = result.value
+                if (report.focusMode != MuseShizukuServiceCore.FOCUS_MODE_DEFAULT) {
+                    val degraded = report.restoreDegraded || report.launchBehindFallback
+                    val focusAuditCode = if (degraded) AUDIT_RESULT_DEGRADED else ErrorCodes.OK
+                    val focusAuditSummary = buildString {
+                        append("display.focus_policy ")
+                        append(if (degraded) "降级" else "成功")
+                        append("：display_id=").append(displayId)
+                        append(", pkg=").append(packageName)
+                        append(", mode=").append(report.focusMode)
+                        append(", reused=").append(report.taskReused)
+                        if (report.launchBehindRequested) {
+                            append(", behind_applied=").append(report.launchBehindApplied)
+                            if (report.launchBehindFallback) {
+                                append(", behind_fallback=true")
+                            }
+                        }
+                        if (report.restoreAttempted) {
+                            append(", restore_ok=").append(report.restoreSucceeded)
+                            if (report.restoreApi != null) {
+                                append(", restore_api=").append(report.restoreApi)
+                            }
+                            if (report.restoreError != null) {
+                                append(", restore_err=").append(report.restoreError)
+                            }
+                        }
+                    }
+                    runCatching { auditLogger(ACTION_DISPLAY_FOCUS_POLICY, focusAuditCode, focusAuditSummary) }
+                }
+                ActionExecutionOutcome(
+                    ok = true,
+                    code = ErrorCodes.OK,
+                    message = "success",
+                    data = buildJsonObject {
+                        put("display_id", displayId)
+                        put("package_name", packageName)
+                        if (activityName != null) {
+                            put("activity_name", activityName)
+                        }
+                        put("keep_task_on_destroy", keepTaskOnDestroy)
+                        put("focus_mode", report.focusMode)
+                        put("focus", launchReportToJson(report))
+                    },
+                    auditSummary = buildLaunchAuditSummary(displayId, packageName, keepTaskOnDestroy, report),
+                )
+            }
+        }
+    }
+
+    private fun launchReportToJson(report: VirtualDisplayLaunchResult): JsonObject = buildJsonObject {
+        put("mode", report.focusMode)
+        put("task_reused", report.taskReused)
+        if (report.taskId != null) {
+            put("task_id", report.taskId)
+        }
+        if (report.launchApi != null) {
+            put("launch_api", report.launchApi)
+        }
+        if (report.intentFlags != null) {
+            put("intent_flags", report.intentFlags)
+        }
+        if (report.intentFlagsHex != null) {
+            put("intent_flags_hex", report.intentFlagsHex)
+        }
+        put("launch_behind_requested", report.launchBehindRequested)
+        put("launch_behind_applied", report.launchBehindApplied)
+        if (report.launchBehindApi != null) {
+            put("launch_behind_api", report.launchBehindApi)
+        }
+        put("launch_behind_fallback", report.launchBehindFallback)
+        if (report.launchBehindError != null) {
+            put("launch_behind_error", report.launchBehindError)
+        }
+        put("restore_attempted", report.restoreAttempted)
+        put("restore_succeeded", report.restoreSucceeded)
+        put("restore_degraded", report.restoreDegraded)
+        if (report.restoreApi != null) {
+            put("restore_api", report.restoreApi)
+        }
+        if (report.restoreError != null) {
+            put("restore_error", report.restoreError)
+        }
+        if (report.taskAppearanceConfirmed != null) {
+            put("task_appearance_confirmed", report.taskAppearanceConfirmed)
+        }
+        if (report.taskAppearanceWaitMs != null) {
+            put("task_appearance_wait_ms", report.taskAppearanceWaitMs)
+        }
+        if (report.display0TaskIdBefore != null) {
+            put("display0_task_id_before", report.display0TaskIdBefore)
+        }
+        if (report.display0PackageBefore != null) {
+            put("display0_package_before", report.display0PackageBefore)
+        }
+        if (report.focusedDisplayIdBefore != null) {
+            put("focused_display_id_before", report.focusedDisplayIdBefore)
+        }
+        if (report.focusedDisplayIdAfter != null) {
+            put("focused_display_id_after", report.focusedDisplayIdAfter)
+        }
+        put(
+            "restore_attempts",
+            buildJsonArray {
+                report.restoreAttempts.forEach { attempt ->
+                    add(
+                        buildJsonObject {
+                            put("api", attempt.api)
+                            put("ok", attempt.ok)
+                            put("skipped", attempt.skipped)
+                            if (attempt.error != null) {
+                                put("error", attempt.error)
+                            }
+                            if (attempt.focusedDisplayIdAfter != null) {
+                                put("focused_display_id_after", attempt.focusedDisplayIdAfter)
+                            }
+                        },
+                    )
+                }
+            },
+        )
+    }
+
+    private fun buildLaunchAuditSummary(
+        displayId: Int,
+        packageName: String,
+        keepTaskOnDestroy: Boolean,
+        report: VirtualDisplayLaunchResult,
+    ): String = buildString {
+        append("display.launch 成功：display_id=").append(displayId)
+        append(", pkg=").append(packageName)
+        append(", keep_task_on_destroy=").append(keepTaskOnDestroy)
+        append(", focus_mode=").append(report.focusMode)
+        if (report.taskReused) {
+            append(", reused=true")
+        }
+        if (report.launchBehindRequested) {
+            append(", launch_behind=").append(report.launchBehindApplied)
+            if (report.launchBehindFallback) {
+                append("(fallback)")
+            }
+        }
+        if (report.restoreAttempted) {
+            append(", restore_ok=").append(report.restoreSucceeded)
+            if (report.restoreApi != null) {
+                append(", restore_api=").append(report.restoreApi)
+            }
         }
     }
 
@@ -1840,6 +2128,12 @@ class VirtualDisplayActionHandlers(
         return prim.longOrNull
     }
 
+    private fun JsonObject.strictBooleanParam(key: String): Boolean? {
+        val prim = this[key] as? JsonPrimitive ?: return null
+        if (prim.isString) return null
+        return prim.booleanOrNull
+    }
+
     private fun JsonObject.strictFloatParam(key: String): Float? {
         val prim = this[key] as? JsonPrimitive ?: return null
         if (prim.isString) return null
@@ -1859,7 +2153,9 @@ class VirtualDisplayActionHandlers(
         private const val DEFAULT_OCR_CAPTURE_QUALITY = 90
         private const val CAPTURE_MIME_TYPE = "image/jpeg"
         internal const val ACTION_DISPLAY_WAKE = "display.wake"
+        internal const val ACTION_DISPLAY_IME_POLICY = "display.ime_policy"
         internal const val ACTION_DISPLAY_MIGRATE_TASKS = "display.migrate_tasks"
+        internal const val ACTION_DISPLAY_FOCUS_POLICY = "display.focus_policy"
         internal const val AUDIT_RESULT_DEGRADED = "DEGRADED"
         private val RETRYABLE_SHIZUKU_FAILURE_CODES = setOf(
             ErrorCodes.ERR_GESTURE_FAILED,

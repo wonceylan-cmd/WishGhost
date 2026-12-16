@@ -9,7 +9,7 @@
 [![Release](https://img.shields.io/github/v/release/wonceylan-cmd/wishghost)](https://github.com/wonceylan-cmd/wishghost/releases)
 ![Android](https://img.shields.io/badge/Android-10%2B-green)
 ![MCP](https://img.shields.io/badge/MCP-32%20tools-blue)
-![Kotlin](https://img.shields.io/badge/Kotlin-175%20tests-purple)
+![Kotlin](https://img.shields.io/badge/Kotlin-184%20tests-purple)
 
 > Make a wish. A ghost does it on your phone — without touching your screen.
 
@@ -21,7 +21,10 @@ enforced in the phone, not in the prompt.
 
 ## Why WishGhost
 
-- **Virtual display**: agents work backstage; tasks migrate home on close,
+- **Virtual display**: agents work backstage without dismissing your
+  main-screen keyboard or flashing the main display (default
+  `focus_mode=launch_behind_restore`, `DISPLAY_IME_POLICY_HIDE`);
+  temporary tasks are destroyed on close, kept tasks migrate home,
   screen-off directed wake keeps the main display dark.
 - **Blind relay + E2E encryption**: phone dials out over WSS; relay sees
   ciphertext only. No PC awake, no ADB, no VPN conflict.
@@ -122,6 +125,17 @@ flowchart LR
   mode sleeps after inactivity, screen-off after 5 minutes.
 - **Will it touch my banking apps?** No. Payment/banking/wallet are hard
   refusals enforced in the phone; the brain cannot override them.
+
+## Release notes (v0.4.18)
+
+- Virtual-display app launches default to `focus_mode=launch_behind_restore`,
+  so opening an app on a virtual display no longer knocks away the
+  main-screen keyboard (verified on device: launch + close while typing,
+  keyboard stays, no flicker).
+- Virtual displays set `DISPLAY_IME_POLICY_HIDE`; `display.destroy`
+  destroys temporary tasks (`keep_task_on_destroy=false`) without
+  flashing/migrating them to the main display, while kept tasks still
+  migrate back. See [CHANGELOG.md](CHANGELOG.md) for v0.4.16-v0.4.18.
 
 ## License
 

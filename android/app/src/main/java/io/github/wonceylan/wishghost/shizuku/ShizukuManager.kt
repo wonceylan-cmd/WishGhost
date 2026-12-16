@@ -96,6 +96,33 @@ interface ShizukuVirtualDisplayOperations {
         densityDpi: Int = HiddenApiSupport.DEFAULT_VD_DPI,
     ): ShizukuOperationResult<Int>
 
+    fun createVirtualDisplayWithReport(
+        name: String = "muse-vd",
+        width: Int = HiddenApiSupport.DEFAULT_VD_WIDTH,
+        height: Int = HiddenApiSupport.DEFAULT_VD_HEIGHT,
+        densityDpi: Int = HiddenApiSupport.DEFAULT_VD_DPI,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        when (val res = createVirtualDisplay(name, width, height, densityDpi)) {
+            is ShizukuOperationResult.Success -> ShizukuOperationResult.Success(
+                VirtualDisplayCreateResult(displayId = res.value),
+            )
+            is ShizukuOperationResult.Failure -> res
+        }
+
+    fun createVirtualDisplayWithReport(
+        name: String = "muse-vd",
+        width: Int = HiddenApiSupport.DEFAULT_VD_WIDTH,
+        height: Int = HiddenApiSupport.DEFAULT_VD_HEIGHT,
+        densityDpi: Int = HiddenApiSupport.DEFAULT_VD_DPI,
+        ownFocus: Boolean,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        when (val res = createVirtualDisplayWithReport(name, width, height, densityDpi)) {
+            is ShizukuOperationResult.Success -> ShizukuOperationResult.Success(
+                res.value.copy(ownFocus = ownFocus),
+            )
+            is ShizukuOperationResult.Failure -> res
+        }
+
     fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit>
     fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> =
         when (val res = destroyVirtualDisplay(displayId)) {
@@ -104,6 +131,12 @@ interface ShizukuVirtualDisplayOperations {
             )
             is ShizukuOperationResult.Failure -> res
         }
+
+    fun destroyVirtualDisplayWithReport(
+        displayId: Int,
+        migrateTasks: Boolean?,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> =
+        destroyVirtualDisplayWithReport(displayId)
 
     fun getDisplayPowerState(displayId: Int): ShizukuOperationResult<VirtualDisplayPowerSnapshot> =
         ShizukuOperationResult.Success(
@@ -133,6 +166,34 @@ interface ShizukuVirtualDisplayOperations {
         activityName: String? = null,
         displayId: Int,
     ): ShizukuOperationResult<Unit>
+
+    fun launchAppOnDisplay(
+        packageName: String,
+        activityName: String? = null,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean,
+    ): ShizukuOperationResult<Unit> = launchAppOnDisplay(packageName, activityName, displayId)
+
+    fun launchAppOnDisplayWithReport(
+        packageName: String,
+        activityName: String? = null,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean = false,
+        focusMode: String = MuseShizukuServiceCore.DEFAULT_FOCUS_MODE,
+    ): ShizukuOperationResult<VirtualDisplayLaunchResult> =
+        when (val res = launchAppOnDisplay(packageName, activityName, displayId, keepTaskOnDestroy)) {
+            is ShizukuOperationResult.Success -> ShizukuOperationResult.Success(
+                VirtualDisplayLaunchResult(
+                    launched = true,
+                    displayId = displayId,
+                    packageName = packageName,
+                    activityName = activityName,
+                    keepTaskOnDestroy = keepTaskOnDestroy,
+                    focusMode = focusMode,
+                ),
+            )
+            is ShizukuOperationResult.Failure -> res
+        }
 
     fun injectTap(displayId: Int, x: Float, y: Float): ShizukuOperationResult<Unit>
     fun injectLongPress(
@@ -429,6 +490,27 @@ internal class ShizukuServiceBridge(
         height: Int,
         densityDpi: Int,
     ): ShizukuOperationResult<Int> {
+        return when (val res = createVirtualDisplayWithReport(name, width, height, densityDpi)) {
+            is ShizukuOperationResult.Success -> ShizukuOperationResult.Success(res.value.displayId)
+            is ShizukuOperationResult.Failure -> res
+        }
+    }
+
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus = true)
+
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        ownFocus: Boolean,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> {
         val status = refreshStatusProvider()
         ShizukuStatusResolver.checkExecutionPrecondition(status, "createVirtualDisplay")?.let { failure ->
             onError(failure.code, failure.message, failure.status)
@@ -442,14 +524,39 @@ internal class ShizukuServiceBridge(
             )
         }
         return invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
-            val displayId = service.createVirtualDisplay(name, width, height, densityDpi)
-            if (displayId > ShizukuStatusResolver.DEFAULT_DISPLAY_ID) {
-                ShizukuOperationResult.Success(displayId)
+            val rawJson = if (ownFocus) {
+                service.createVirtualDisplayWithReport(name, width, height, densityDpi)
             } else {
+                service.createVirtualDisplayWithOptions(name, width, height, densityDpi, ownFocus)
+            }
+            if (rawJson.isNullOrBlank()) {
                 ShizukuOperationResult.Failure(
                     code = ErrorCodes.ERR_ACTION_FAILED,
-                    message = "createVirtualDisplay 返回无效 displayId=$displayId",
+                    message = "UserService createVirtualDisplay 返回空响应",
                     status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<VirtualDisplayCreateResult>(rawJson)
+                }.fold(
+                    onSuccess = { report ->
+                        if (report.displayId > ShizukuStatusResolver.DEFAULT_DISPLAY_ID) {
+                            ShizukuOperationResult.Success(report)
+                        } else {
+                            ShizukuOperationResult.Failure(
+                                code = ErrorCodes.ERR_ACTION_FAILED,
+                                message = "createVirtualDisplay 返回无效 displayId=${report.displayId}",
+                                status = ShizukuStatus.READY,
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析虚拟屏创建诊断结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
                 )
             }
         }
@@ -471,8 +578,20 @@ internal class ShizukuServiceBridge(
     }
 
     override fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> {
+        return destroyVirtualDisplayWithReport(displayId, migrateTasks = null)
+    }
+
+    override fun destroyVirtualDisplayWithReport(
+        displayId: Int,
+        migrateTasks: Boolean?,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> {
         return invokeServiceOperation(actionName = "destroyVirtualDisplay", displayId = displayId) { service ->
-            val rawJson = service.destroyVirtualDisplayWithMigration(displayId)
+            val rawJson = if (migrateTasks == null) {
+                service.destroyVirtualDisplayWithMigration(displayId)
+            } else {
+                val policy = if (migrateTasks) MuseShizukuServiceCore.MIGRATE_POLICY_ALL else MuseShizukuServiceCore.MIGRATE_POLICY_NONE
+                service.destroyVirtualDisplayWithPolicy(displayId, policy)
+            }
             if (rawJson.isNullOrBlank()) {
                 ShizukuOperationResult.Failure(
                     code = ErrorCodes.ERR_ACTION_FAILED,
@@ -562,6 +681,14 @@ internal class ShizukuServiceBridge(
         packageName: String,
         activityName: String?,
         displayId: Int,
+    ): ShizukuOperationResult<Unit> =
+        launchAppOnDisplay(packageName, activityName, displayId, keepTaskOnDestroy = false)
+
+    override fun launchAppOnDisplay(
+        packageName: String,
+        activityName: String?,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean,
     ): ShizukuOperationResult<Unit> {
         val status = refreshStatusProvider()
         ShizukuStatusResolver.checkExecutionPrecondition(status, "launchAppOnDisplay", displayId)?.let { failure ->
@@ -586,7 +713,7 @@ internal class ShizukuServiceBridge(
             )
         }
         return invokeServiceOperation(actionName = "launchAppOnDisplay", displayId = displayId) { service ->
-            val launched = service.launchAppOnDisplay(pkg, activityName, displayId)
+            val launched = service.launchAppOnDisplayWithOptions(pkg, activityName, displayId, keepTaskOnDestroy)
             if (launched) {
                 ShizukuOperationResult.Success(Unit)
             } else {
@@ -594,6 +721,82 @@ internal class ShizukuServiceBridge(
                     code = ErrorCodes.ERR_ACTION_FAILED,
                     message = "在虚拟屏 displayId=$displayId 启动应用 $pkg 失败",
                     status = ShizukuStatus.READY,
+                )
+            }
+        }
+    }
+
+    override fun launchAppOnDisplayWithReport(
+        packageName: String,
+        activityName: String?,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean,
+        focusMode: String,
+    ): ShizukuOperationResult<VirtualDisplayLaunchResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "launchAppOnDisplay", displayId)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) {
+            return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "launchAppOnDisplay 缺少有效的 packageName",
+                status = status,
+            )
+        }
+        val normalizedMode = MuseShizukuServiceCore.normalizeFocusMode(focusMode)
+            ?: return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "focus_mode 非法: $focusMode（允许值: ${MuseShizukuServiceCore.SUPPORTED_FOCUS_MODES.joinToString("/")}）",
+                status = status,
+            )
+        if (io.github.wonceylan.wishghost.guard.SecurityBlacklist.isSelfPackage(pkg) ||
+            io.github.wonceylan.wishghost.guard.SecurityBlacklist.isPackageBlacklisted(pkg)
+        ) {
+            return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
+                message = "目标应用命中本地安全黑名单，拒绝在虚拟屏启动: $pkg",
+                status = status,
+            )
+        }
+        return invokeServiceOperation(actionName = "launchAppOnDisplay", displayId = displayId) { service ->
+            val rawJson = service.launchAppOnDisplayWithFocusMode(
+                pkg,
+                activityName,
+                displayId,
+                keepTaskOnDestroy,
+                normalizedMode,
+            )
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService launchAppOnDisplayWithFocusMode 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<VirtualDisplayLaunchResult>(rawJson)
+                }.fold(
+                    onSuccess = { report ->
+                        if (report.launched) {
+                            ShizukuOperationResult.Success(report)
+                        } else {
+                            ShizukuOperationResult.Failure(
+                                code = ErrorCodes.ERR_ACTION_FAILED,
+                                message = "在虚拟屏 displayId=$displayId 启动应用 $pkg 失败",
+                                status = ShizukuStatus.READY,
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析虚拟屏启动焦点诊断结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
                 )
             }
         }
@@ -988,7 +1191,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
     const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
-    private const val USER_SERVICE_VERSION = 6
+    private const val USER_SERVICE_VERSION = 8
     private const val USER_SERVICE_TAG = "muse_shizuku_service"
     private const val USER_SERVICE_PROCESS_SUFFIX = "shizuku"
 
@@ -1369,11 +1572,34 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         densityDpi: Int,
     ): ShizukuOperationResult<Int> = serviceBridge.createVirtualDisplay(name, width, height, densityDpi)
 
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        serviceBridge.createVirtualDisplayWithReport(name, width, height, densityDpi)
+
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        ownFocus: Boolean,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        serviceBridge.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)
+
     override fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit> =
         serviceBridge.destroyVirtualDisplay(displayId)
 
     override fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> =
         serviceBridge.destroyVirtualDisplayWithReport(displayId)
+
+    override fun destroyVirtualDisplayWithReport(
+        displayId: Int,
+        migrateTasks: Boolean?,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> =
+        serviceBridge.destroyVirtualDisplayWithReport(displayId, migrateTasks)
 
     override fun getDisplayPowerState(displayId: Int): ShizukuOperationResult<VirtualDisplayPowerSnapshot> =
         serviceBridge.getDisplayPowerState(displayId)
@@ -1386,6 +1612,23 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         activityName: String?,
         displayId: Int,
     ): ShizukuOperationResult<Unit> = serviceBridge.launchAppOnDisplay(packageName, activityName, displayId)
+
+    override fun launchAppOnDisplay(
+        packageName: String,
+        activityName: String?,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean,
+    ): ShizukuOperationResult<Unit> =
+        serviceBridge.launchAppOnDisplay(packageName, activityName, displayId, keepTaskOnDestroy)
+
+    override fun launchAppOnDisplayWithReport(
+        packageName: String,
+        activityName: String?,
+        displayId: Int,
+        keepTaskOnDestroy: Boolean,
+        focusMode: String,
+    ): ShizukuOperationResult<VirtualDisplayLaunchResult> =
+        serviceBridge.launchAppOnDisplayWithReport(packageName, activityName, displayId, keepTaskOnDestroy, focusMode)
 
     override fun injectTap(displayId: Int, x: Float, y: Float): ShizukuOperationResult<Unit> =
         serviceBridge.injectTap(displayId, x, y)

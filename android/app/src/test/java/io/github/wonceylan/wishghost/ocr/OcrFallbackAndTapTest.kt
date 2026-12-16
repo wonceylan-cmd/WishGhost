@@ -558,6 +558,30 @@ class OcrFallbackAndTapTest {
                 """{"display_id":$displayId,"destroyed":true}"""
             override fun getDisplayPowerState(displayId: Int): String =
                 """{"display_id":$displayId,"device_interactive":true,"main_display_interactive":true,"main_display_state":2,"virtual_display_state":2,"virtual_display_interactive":true,"virtual_display_awake":true}"""
+            override fun createVirtualDisplayWithReport(name: String?, width: Int, height: Int, densityDpi: Int): String =
+                """{"display_id":2,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            override fun launchAppOnDisplayWithOptions(
+                packageName: String?,
+                activityName: String?,
+                displayId: Int,
+                keepTaskOnDestroy: Boolean,
+            ): Boolean = true
+            override fun destroyVirtualDisplayWithPolicy(displayId: Int, migratePolicy: String?): String =
+                """{"display_id":$displayId,"destroyed":true}"""
+            override fun createVirtualDisplayWithOptions(
+                name: String?,
+                width: Int,
+                height: Int,
+                densityDpi: Int,
+                ownFocus: Boolean,
+            ): String = """{"display_id":2,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            override fun launchAppOnDisplayWithFocusMode(
+                packageName: String?,
+                activityName: String?,
+                displayId: Int,
+                keepTaskOnDestroy: Boolean,
+                focusMode: String?,
+            ): String = """{"launched":true,"display_id":$displayId,"package_name":"${packageName ?: ""}","keep_task_on_destroy":$keepTaskOnDestroy,"focus_mode":"${focusMode ?: "launch_behind_restore"}"}"""
         }
 
         val bridge = ShizukuServiceBridge(

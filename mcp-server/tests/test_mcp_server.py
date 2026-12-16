@@ -166,6 +166,15 @@ class ToolRegistrationTests(unittest.TestCase):
                 f"Tool {tool['name']} description must mention security restrictions",
             )
 
+        display_launch_tool = next(t for t in tools if t["name"] == "display_launch")
+        focus_prop = display_launch_tool["inputSchema"]["properties"]["focus_mode"]
+        self.assertEqual(focus_prop.get("default"), "launch_behind_restore")
+        self.assertEqual(
+            focus_prop.get("enum"),
+            ["default", "launch_behind", "restore_main_focus", "launch_behind_restore"],
+        )
+        self.assertIn("default 'launch_behind_restore'", focus_prop["description"])
+
 
 class ActionMappingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -245,13 +254,24 @@ class ActionMappingTests(unittest.TestCase):
     def test_virtual_display_tools_mapping_and_screenshot_image_block(self) -> None:
         self.registry.call(
             "display_create",
-            {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320},
+            {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320, "own_focus": False},
             self.client,
         )
         self.registry.call("display_destroy", {"display_id": 2}, self.client)
         self.registry.call(
             "display_launch",
-            {"display_id": 2, "package_name": "com.example.demo", "activity_name": ".MainActivity"},
+            {
+                "display_id": 2,
+                "package_name": "com.example.demo",
+                "activity_name": ".MainActivity",
+                "keep_task_on_destroy": True,
+                "focus_mode": "restore_main_focus",
+            },
+            self.client,
+        )
+        self.registry.call(
+            "display_destroy",
+            {"display_id": 2, "migrate_tasks": False},
             self.client,
         )
         self.registry.call("display_tasks", {"display_id": 2}, self.client)
@@ -289,9 +309,19 @@ class ActionMappingTests(unittest.TestCase):
         )
 
         expected = [
-            ("display.create", {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320}),
+            ("display.create", {"name": "bg-1", "width": 1080, "height": 1920, "density_dpi": 320, "own_focus": False}),
             ("display.destroy", {"display_id": 2}),
-            ("display.launch", {"display_id": 2, "package_name": "com.example.demo", "activity_name": ".MainActivity"}),
+            (
+                "display.launch",
+                {
+                    "display_id": 2,
+                    "package_name": "com.example.demo",
+                    "activity_name": ".MainActivity",
+                    "keep_task_on_destroy": True,
+                    "focus_mode": "restore_main_focus",
+                },
+            ),
+            ("display.destroy", {"display_id": 2, "migrate_tasks": False}),
             ("display.tasks", {"display_id": 2}),
             ("display.switch", {"display_id": 2, "task_id": 42}),
             ("display.tree", {"display_id": 2, "max_nodes": 100, "diff": False}),
@@ -318,6 +348,32 @@ class ActionMappingTests(unittest.TestCase):
             shot_result["content"][1],
             {"type": "image", "data": "AQIDBA==", "mimeType": "image/jpeg"},
         )
+
+    def test_display_launch_focus_mode_omitted_and_explicit_modes(self) -> None:
+        self.registry.call(
+            "display_launch",
+            {"display_id": 2, "package_name": "com.example.demo"},
+            self.client,
+        )
+        for mode in ("default", "launch_behind", "restore_main_focus", "launch_behind_restore"):
+            self.registry.call(
+                "display_launch",
+                {"display_id": 2, "package_name": "com.example.demo", "focus_mode": f" {mode.upper()} "},
+                self.client,
+            )
+
+        self.assertEqual(
+            self.client.submit_calls[0]["params"],
+            {"display_id": 2, "package_name": "com.example.demo"},
+        )
+        for idx, mode in enumerate(
+            ("default", "launch_behind", "restore_main_focus", "launch_behind_restore"),
+            start=1,
+        ):
+            self.assertEqual(
+                self.client.submit_calls[idx]["params"],
+                {"display_id": 2, "package_name": "com.example.demo", "focus_mode": mode},
+            )
 
     def test_program_events_and_handoff_tools_mapping(self) -> None:
         prog = {"name": "daily_check", "steps": [{"action": "device.status"}]}
@@ -424,6 +480,10 @@ class ParameterValidationTests(unittest.TestCase):
 
         self._assert_invalid("display_switch", {"display_id": 2})
         self._assert_invalid("display_tap", {"display_id": 2})
+        self._assert_invalid("display_create", {"own_focus": "false"})
+        self._assert_invalid("display_launch", {"display_id": 2, "package_name": "com.example.demo", "keep_task_on_destroy": "true"})
+        self._assert_invalid("display_launch", {"display_id": 2, "package_name": "com.example.demo", "focus_mode": "invalid_mode"})
+        self._assert_invalid("display_destroy", {"display_id": 2, "migrate_tasks": "false"})
         self._assert_invalid("display_screenshot", {"display_id": 2, "quality": 101})
         self._assert_invalid("display_key", {"display_id": 2, "key_code": 0})
 

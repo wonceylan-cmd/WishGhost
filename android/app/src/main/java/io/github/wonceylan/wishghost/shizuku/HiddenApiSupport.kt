@@ -15,6 +15,8 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import io.github.wonceylan.wishghost.guard.ErrorCodes
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -30,6 +32,8 @@ object HiddenApiSupport {
     const val DEFAULT_VD_DPI = 320
     const val INJECT_INPUT_EVENT_MODE_ASYNC = 0
     const val DISPLAY_IME_POLICY_LOCAL = 0
+    const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
+    const val DISPLAY_IME_POLICY_HIDE = 2
     private const val DEFAULT_TASK_QUERY_LIMIT = 50
 
     data class DisplayForegroundWindow(
@@ -78,6 +82,65 @@ object HiddenApiSupport {
         val placedInBackground: Boolean,
         val api: String? = null,
         val error: String? = null,
+    )
+
+    data class DisplayImePolicyOutcome(
+        val applied: Boolean,
+        val policy: Int? = null,
+        val policyName: String? = null,
+        val degraded: Boolean = false,
+        val fallbackApplied: Boolean = false,
+        val api: String? = null,
+        val error: String? = null,
+    )
+
+    data class RemoveTaskOutcome(
+        val removed: Boolean,
+        val api: String? = null,
+        val error: String? = null,
+    )
+
+    data class LaunchAppOutcome(
+        val startResult: Int,
+        val launchApi: String? = null,
+        val intentFlags: Int = 0,
+        val launchBehindRequested: Boolean = false,
+        val launchBehindApplied: Boolean = false,
+        val launchBehindApi: String? = null,
+        val launchBehindFallback: Boolean = false,
+        val launchBehindError: String? = null,
+    )
+
+    data class MoveTaskToFrontOutcome(
+        val moved: Boolean,
+        val api: String? = null,
+        val launchBehindRequested: Boolean = false,
+        val launchBehindApplied: Boolean = false,
+        val launchBehindApi: String? = null,
+        val launchBehindFallback: Boolean = false,
+        val launchBehindError: String? = null,
+    )
+
+    @Serializable
+    data class FocusRestoreAttempt(
+        val api: String,
+        val ok: Boolean,
+        val skipped: Boolean = false,
+        val error: String? = null,
+        @SerialName("focused_display_id_after") val focusedDisplayIdAfter: Int? = null,
+    )
+
+    data class FocusRestoreOutcome(
+        val attempted: Boolean,
+        val restored: Boolean,
+        val degraded: Boolean,
+        val api: String? = null,
+        val error: String? = null,
+        val display0TaskIdBefore: Int? = null,
+        val display0PackageBefore: String? = null,
+        val focusedDisplayIdBefore: Int? = null,
+        val focusedDisplayIdAfter: Int? = null,
+        val attempts: List<FocusRestoreAttempt> = emptyList(),
     )
 
     // android.view.Display.STATE_* 常量值，避免纯 JVM 单测直接触发 Android stub
@@ -144,15 +207,19 @@ object HiddenApiSupport {
 
     /**
      * 组合虚拟屏标志位：
-     * PUBLIC | OWN_CONTENT_ONLY | TRUSTED | OWN_DISPLAY_GROUP | OWN_FOCUS |
+     * PUBLIC | OWN_CONTENT_ONLY | TRUSTED | OWN_DISPLAY_GROUP | [可选 OWN_FOCUS] |
      * ALWAYS_UNLOCKED | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
      */
     fun computeVirtualDisplayFlags(
+        ownFocus: Boolean = true,
         flagResolver: (fieldName: String, fallbackValue: Int) -> Int = ::resolveDisplayManagerFlag,
     ): Int {
         ensureExempted()
         var flags = 0
         for ((fieldName, fallback) in FLAG_SPECS) {
+            if (!ownFocus && fieldName == "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS") {
+                continue
+            }
             flags = flags or flagResolver(fieldName, fallback)
         }
         return flags
@@ -165,27 +232,149 @@ object HiddenApiSupport {
     }
 
     /**
-     * Best-effort 将虚拟屏 IME 策略设为 DISPLAY_IME_POLICY_LOCAL (0)，防止虚拟屏聚焦时输入法弹到主屏。
+     * 将虚拟屏 IME 策略设为 DISPLAY_IME_POLICY_HIDE (2)，彻底禁止虚拟屏聚焦时输入法在主屏或虚拟屏弹出；
+     * 仅当目标 ROM 明确拒绝 HIDE(2)（例如 IllegalArgumentException）时，才尝试降级到 DISPLAY_IME_POLICY_LOCAL (0)。
+     * 成功、降级、失败与异常详情均结构化返回并进入日志/诊断字段，绝不静默吞掉。
+     * 注：display.input 走无障碍 ACTION_SET_TEXT（失败回退剪贴板粘贴），不依赖软键盘。
      */
-    fun setDisplayImePolicyLocal(displayId: Int): Boolean {
-        if (displayId <= DEFAULT_DISPLAY_ID || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            return false
+    fun setDisplayImePolicyForVirtualDisplay(displayId: Int): DisplayImePolicyOutcome {
+        if (displayId <= DEFAULT_DISPLAY_ID) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "invalid_display_id:$displayId",
+            )
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "sdk_below_r:${Build.VERSION.SDK_INT}",
+            )
         }
         ensureExempted()
-        return runCatching {
-            val policyLocal = runCatching {
-                android.view.WindowManager::class.java.getField("DISPLAY_IME_POLICY_LOCAL").getInt(null)
-            }.getOrDefault(DISPLAY_IME_POLICY_LOCAL)
+        val wm = try {
             val wmGlobalClass = Class.forName("android.view.WindowManagerGlobal")
-            val wm = wmGlobalClass.getMethod("getWindowManagerService").invoke(null) ?: return false
-            val method = wm.javaClass.getMethod(
+            wmGlobalClass.getMethod("getWindowManagerService").invoke(null)
+        } catch (t: Throwable) {
+            val unwrapped = (t as? InvocationTargetException)?.targetException ?: t
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "getWindowManagerService_failed:${unwrapped.javaClass.simpleName}:${unwrapped.message ?: "unknown"}",
+            )
+        }
+        return setDisplayImePolicyWithService(
+            displayId = displayId,
+            wm = wm,
+            sdkInt = Build.VERSION.SDK_INT,
+            policyFieldResolver = ::resolveWindowManagerImePolicy,
+        )
+    }
+
+    internal fun resolveWindowManagerImePolicy(fieldName: String, fallbackValue: Int): Int {
+        return runCatching {
+            android.view.WindowManager::class.java.getField(fieldName).getInt(null)
+        }.getOrDefault(fallbackValue)
+    }
+
+    internal fun setDisplayImePolicyWithService(
+        displayId: Int,
+        wm: Any?,
+        sdkInt: Int = Build.VERSION_CODES.R,
+        policyFieldResolver: (fieldName: String, fallbackValue: Int) -> Int = { _, fallback -> fallback },
+    ): DisplayImePolicyOutcome {
+        if (displayId <= DEFAULT_DISPLAY_ID) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "invalid_display_id:$displayId",
+            )
+        }
+        if (sdkInt < Build.VERSION_CODES.R) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "sdk_below_r:$sdkInt",
+            )
+        }
+        if (wm == null) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "window_manager_service_null",
+            )
+        }
+
+        val method = try {
+            wm.javaClass.getMethod(
                 "setDisplayImePolicy",
                 Int::class.javaPrimitiveType,
                 Int::class.javaPrimitiveType,
             )
-            invokeUnwrapped(method, wm, arrayOf(displayId, policyLocal))
-            true
-        }.getOrDefault(false)
+        } catch (t: Throwable) {
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                error = "setDisplayImePolicy_method_unavailable:${t.javaClass.simpleName}:${t.message ?: "unknown"}",
+            )
+        }
+
+        val hidePolicy = policyFieldResolver("DISPLAY_IME_POLICY_HIDE", DISPLAY_IME_POLICY_HIDE)
+        val primaryErr = try {
+            invokeUnwrapped(method, wm, arrayOf(displayId, hidePolicy))
+            null
+        } catch (t: Throwable) {
+            t
+        }
+        if (primaryErr == null) {
+            return DisplayImePolicyOutcome(
+                applied = true,
+                policy = hidePolicy,
+                policyName = "HIDE",
+                degraded = false,
+                fallbackApplied = false,
+                api = "IWindowManager.setDisplayImePolicy(HIDE)",
+            )
+        }
+
+        val primaryReason = "${primaryErr.javaClass.simpleName}:${primaryErr.message ?: "unknown"}"
+        if (primaryErr is IllegalArgumentException) {
+            val localPolicy = policyFieldResolver("DISPLAY_IME_POLICY_LOCAL", DISPLAY_IME_POLICY_LOCAL)
+            val fallbackErr = try {
+                invokeUnwrapped(method, wm, arrayOf(displayId, localPolicy))
+                null
+            } catch (t: Throwable) {
+                t
+            }
+            if (fallbackErr == null) {
+                return DisplayImePolicyOutcome(
+                    applied = true,
+                    policy = localPolicy,
+                    policyName = "LOCAL",
+                    degraded = true,
+                    fallbackApplied = true,
+                    api = "IWindowManager.setDisplayImePolicy(LOCAL)",
+                    error = "hide_rejected($primaryReason); fallback_to_local_ok",
+                )
+            }
+            val fallbackReason = "${fallbackErr.javaClass.simpleName}:${fallbackErr.message ?: "unknown"}"
+            return DisplayImePolicyOutcome(
+                applied = false,
+                degraded = true,
+                fallbackApplied = false,
+                api = "IWindowManager.setDisplayImePolicy",
+                error = "hide_failed($primaryReason); local_fallback_failed($fallbackReason)",
+            )
+        }
+
+        return DisplayImePolicyOutcome(
+            applied = false,
+            degraded = true,
+            fallbackApplied = false,
+            api = "IWindowManager.setDisplayImePolicy",
+            error = "hide_failed($primaryReason)",
+        )
     }
 
     fun createDisplayManager(context: Context): DisplayManager {
@@ -678,6 +867,71 @@ object HiddenApiSupport {
     }
 
     /**
+     * 清理虚拟屏上的临时任务（destroy 时非保留任务随 DESTROY_CONTENT_ON_REMOVAL/release 销毁，
+     * 必要时主动调用 removeTask 防止 OEM ROM 将任务遗留回主屏）。调用失败不阻断 destroy。
+     */
+    fun removeTask(taskId: Int): RemoveTaskOutcome {
+        if (taskId <= 0) {
+            return RemoveTaskOutcome(
+                removed = false,
+                error = "invalid_task_id:$taskId",
+            )
+        }
+        ensureExempted()
+        return removeTaskWithServices(
+            taskId = taskId,
+            atm = getActivityTaskManagerService(),
+            am = getActivityManagerService(),
+        )
+    }
+
+    internal fun removeTaskWithServices(
+        taskId: Int,
+        atm: Any?,
+        am: Any?,
+    ): RemoveTaskOutcome {
+        if (taskId <= 0) {
+            return RemoveTaskOutcome(
+                removed = false,
+                error = "invalid_task_id:$taskId",
+            )
+        }
+        val errors = mutableListOf<String>()
+        val services = listOfNotNull(
+            atm?.let { "IActivityTaskManager" to it },
+            am?.let { "IActivityManager" to it },
+        )
+        if (services.isEmpty()) {
+            return RemoveTaskOutcome(
+                removed = false,
+                error = "activity_task_manager_unavailable",
+            )
+        }
+        for ((svcName, service) in services) {
+            val method = runCatching {
+                service.javaClass.getMethod("removeTask", Int::class.javaPrimitiveType)
+            }.getOrNull() ?: continue
+            val outcome = try {
+                val res = invokeUnwrapped(method, service, arrayOf(taskId)) as? Boolean
+                if (res == true) {
+                    return RemoveTaskOutcome(
+                        removed = true,
+                        api = "$svcName.removeTask",
+                    )
+                }
+                "$svcName.removeTask:returned_$res"
+            } catch (t: Throwable) {
+                "$svcName.removeTask:${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+            }
+            errors += outcome
+        }
+        return RemoveTaskOutcome(
+            removed = false,
+            error = if (errors.isEmpty()) "remove_task_api_unavailable" else errors.joinToString("; "),
+        )
+    }
+
+    /**
      * 仅用于在关屏任务回迁后，将迁移前原本位于主屏 Display 0 前台的任务重新拉回主屏前台，
      * 防止 2 参 moveRootTaskToDisplay(onTop=true) 抢占主屏前台。
      */
@@ -703,34 +957,407 @@ object HiddenApiSupport {
     }
 
     /**
+     * 尝试恢复主屏 Display 0 焦点（供 display.launch focus_mode="restore_main_focus"/"launch_behind_restore" 调用）。
+     *
+     * 依次评估：
+     * 1. IWindowManager.setFocusedDisplay(0)
+     * 2. IActivityTaskManager.setFocusedDisplay(0)
+     * 3. IActivityTaskManager.setFocusedRootTask(d0TaskId)
+     * 4. IActivityTaskManager.setFocusedTask(d0TaskId)
+     * 5. IActivityManager.setFocusedTask(d0TaskId)
+     * 6. IActivityTaskManager.moveTaskToFront(d0TaskId, displayId=0)（仅操作已有 taskId，不触发 startActivityFromRecents，避免误拉新任务）
+     * 7. IActivityManager.moveTaskToFront(d0TaskId, displayId=0)
+     *
+     * 任一方法抛出异常或不可用均记录至 attempts 后继续尝试后续方法，绝不因为前一个失败就放弃后面的；
+     * 若全部失败则显式返回 restored=false, degraded=true，不抛异常、不阻断 launch。
+     */
+    fun restoreMainDisplayFocus(
+        display0TaskId: Int?,
+        display0Package: String?,
+    ): FocusRestoreOutcome {
+        ensureExempted()
+        val wm = getWindowManagerService()
+        val atm = getActivityTaskManagerService()
+        val am = getActivityManagerService()
+        return restoreMainDisplayFocusWithServices(
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            wm = wm,
+            atm = atm,
+            am = am,
+            focusedDisplayProbe = { getFocusedDisplayIdWithService(wm) },
+            optionsBundleProvider = {
+                ActivityOptions.makeBasic().apply {
+                    setLaunchDisplayId(DEFAULT_DISPLAY_ID)
+                }.toBundle()
+            },
+        )
+    }
+
+    internal fun restoreMainDisplayFocusWithServices(
+        display0TaskId: Int?,
+        display0Package: String?,
+        wm: Any?,
+        atm: Any?,
+        am: Any?,
+        focusedDisplayProbe: (() -> Int?)? = null,
+        optionsBundleProvider: () -> Bundle? = { null },
+    ): FocusRestoreOutcome {
+        val focusedBefore = runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
+        val attempts = mutableListOf<FocusRestoreAttempt>()
+        val validTaskId = display0TaskId?.takeIf { it > 0 }
+
+        fun probeAfter(): Int? = runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
+
+        fun evaluateAttemptResult(
+            apiName: String,
+            callErr: Throwable?,
+        ): Boolean {
+            if (callErr != null) {
+                attempts += FocusRestoreAttempt(
+                    api = apiName,
+                    ok = false,
+                    error = "${callErr.javaClass.simpleName}:${callErr.message ?: "unknown"}",
+                )
+                return false
+            }
+            val after = probeAfter()
+            if (after != null && after != DEFAULT_DISPLAY_ID) {
+                attempts += FocusRestoreAttempt(
+                    api = apiName,
+                    ok = false,
+                    error = "focused_display_remained_$after",
+                    focusedDisplayIdAfter = after,
+                )
+                return false
+            }
+            attempts += FocusRestoreAttempt(
+                api = apiName,
+                ok = true,
+                focusedDisplayIdAfter = after,
+            )
+            return true
+        }
+
+        fun trySetFocusedDisplay(svcName: String, service: Any?): Boolean {
+            val apiName = "$svcName.setFocusedDisplay(0)"
+            if (service == null) {
+                attempts += FocusRestoreAttempt(
+                    api = apiName,
+                    ok = false,
+                    skipped = true,
+                    error = "${svcName}_unavailable",
+                )
+                return false
+            }
+            val m1 = runCatching {
+                service.javaClass.getMethod("setFocusedDisplay", Int::class.javaPrimitiveType)
+            }.getOrNull()
+            if (m1 != null) {
+                val err = runCatching {
+                    invokeUnwrapped(m1, service, arrayOf(DEFAULT_DISPLAY_ID))
+                }.exceptionOrNull()
+                return evaluateAttemptResult(apiName, err)
+            }
+            val m2 = runCatching {
+                service.javaClass.getMethod(
+                    "setFocusedDisplay",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+            }.getOrNull()
+            if (m2 != null) {
+                val err = runCatching {
+                    invokeUnwrapped(m2, service, arrayOf(DEFAULT_DISPLAY_ID, true))
+                }.exceptionOrNull()
+                return evaluateAttemptResult("$svcName.setFocusedDisplay(0,true)", err)
+            }
+            attempts += FocusRestoreAttempt(
+                api = apiName,
+                ok = false,
+                error = "method_unavailable",
+            )
+            return false
+        }
+
+        fun trySetFocusedTaskMethod(svcName: String, service: Any?, methodName: String): Boolean {
+            val apiName = "$svcName.$methodName($validTaskId)"
+            if (validTaskId == null) {
+                attempts += FocusRestoreAttempt(
+                    api = "$svcName.$methodName",
+                    ok = false,
+                    skipped = true,
+                    error = "display0_foreground_task_unavailable",
+                )
+                return false
+            }
+            if (service == null) {
+                attempts += FocusRestoreAttempt(
+                    api = apiName,
+                    ok = false,
+                    skipped = true,
+                    error = "${svcName}_unavailable",
+                )
+                return false
+            }
+            val method = runCatching {
+                service.javaClass.getMethod(methodName, Int::class.javaPrimitiveType)
+            }.getOrNull()
+            if (method == null) {
+                attempts += FocusRestoreAttempt(
+                    api = apiName,
+                    ok = false,
+                    error = "method_unavailable",
+                )
+                return false
+            }
+            val err = runCatching {
+                invokeUnwrapped(method, service, arrayOf(validTaskId))
+            }.exceptionOrNull()
+            return evaluateAttemptResult(apiName, err)
+        }
+
+        fun tryMoveTaskToFrontDisplay0(svcName: String, service: Any?, bundle: Bundle?): Boolean {
+            val baseApi = "$svcName.moveTaskToFront"
+            if (validTaskId == null) {
+                attempts += FocusRestoreAttempt(
+                    api = baseApi,
+                    ok = false,
+                    skipped = true,
+                    error = "display0_foreground_task_unavailable",
+                )
+                return false
+            }
+            if (service == null) {
+                attempts += FocusRestoreAttempt(
+                    api = "$baseApi($validTaskId,d0)",
+                    ok = false,
+                    skipped = true,
+                    error = "${svcName}_unavailable",
+                )
+                return false
+            }
+            val m5 = runCatching {
+                val iAppThreadClass = Class.forName("android.app.IApplicationThread")
+                service.javaClass.getMethod(
+                    "moveTaskToFront",
+                    iAppThreadClass,
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Bundle::class.java,
+                )
+            }.getOrNull()
+            if (m5 != null) {
+                val err = runCatching {
+                    invokeUnwrapped(m5, service, arrayOf(null, FakeContext.PACKAGE_NAME, validTaskId, 0, bundle))
+                }.exceptionOrNull()
+                if (evaluateAttemptResult("$baseApi(5,task=$validTaskId,d0)", err)) {
+                    return true
+                }
+            }
+            val m3 = runCatching {
+                service.javaClass.getMethod(
+                    "moveTaskToFront",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Bundle::class.java,
+                )
+            }.getOrNull()
+            if (m3 != null) {
+                val err = runCatching {
+                    invokeUnwrapped(m3, service, arrayOf(validTaskId, 0, bundle))
+                }.exceptionOrNull()
+                return evaluateAttemptResult("$baseApi(3,task=$validTaskId,d0)", err)
+            }
+            if (m5 == null) {
+                attempts += FocusRestoreAttempt(
+                    api = "$baseApi($validTaskId,d0)",
+                    ok = false,
+                    error = "method_unavailable",
+                )
+            }
+            return false
+        }
+
+        var succeededApi: String? = null
+        var focusedAfter: Int? = focusedBefore
+
+        if (trySetFocusedDisplay("IWindowManager", wm)) {
+            succeededApi = attempts.last().api
+            focusedAfter = attempts.last().focusedDisplayIdAfter
+        } else if (trySetFocusedDisplay("IActivityTaskManager", atm)) {
+            succeededApi = attempts.last().api
+            focusedAfter = attempts.last().focusedDisplayIdAfter
+        } else if (trySetFocusedTaskMethod("IActivityTaskManager", atm, "setFocusedRootTask")) {
+            succeededApi = attempts.last().api
+            focusedAfter = attempts.last().focusedDisplayIdAfter
+        } else if (trySetFocusedTaskMethod("IActivityTaskManager", atm, "setFocusedTask")) {
+            succeededApi = attempts.last().api
+            focusedAfter = attempts.last().focusedDisplayIdAfter
+        } else if (trySetFocusedTaskMethod("IActivityManager", am, "setFocusedTask")) {
+            succeededApi = attempts.last().api
+            focusedAfter = attempts.last().focusedDisplayIdAfter
+        } else {
+            val bundle = runCatching { optionsBundleProvider() }.getOrNull()
+            if (tryMoveTaskToFrontDisplay0("IActivityTaskManager", atm, bundle)) {
+                succeededApi = attempts.last().api
+                focusedAfter = attempts.last().focusedDisplayIdAfter
+            } else if (tryMoveTaskToFrontDisplay0("IActivityManager", am, bundle)) {
+                succeededApi = attempts.last().api
+                focusedAfter = attempts.last().focusedDisplayIdAfter
+            }
+        }
+
+        if (succeededApi != null) {
+            return FocusRestoreOutcome(
+                attempted = true,
+                restored = true,
+                degraded = false,
+                api = succeededApi,
+                display0TaskIdBefore = display0TaskId,
+                display0PackageBefore = display0Package,
+                focusedDisplayIdBefore = focusedBefore,
+                focusedDisplayIdAfter = focusedAfter,
+                attempts = attempts,
+            )
+        }
+
+        val errSummary = attempts.joinToString("; ") { "${it.api}:${it.error ?: "failed"}" }
+            .ifEmpty { "no_restore_method_succeeded" }
+        return FocusRestoreOutcome(
+            attempted = true,
+            restored = false,
+            degraded = true,
+            api = null,
+            error = errSummary,
+            display0TaskIdBefore = display0TaskId,
+            display0PackageBefore = display0Package,
+            focusedDisplayIdBefore = focusedBefore,
+            focusedDisplayIdAfter = probeAfter(),
+            attempts = attempts,
+        )
+    }
+
+    fun getFocusedDisplayId(): Int? {
+        ensureExempted()
+        return getFocusedDisplayIdWithService(getWindowManagerService())
+    }
+
+    internal fun getFocusedDisplayIdWithService(wm: Any?): Int? {
+        if (wm == null) return null
+        val m = runCatching { wm.javaClass.getMethod("getFocusedDisplayId") }.getOrNull() ?: return null
+        return runCatching { invokeUnwrapped(m, wm, emptyArray()) as? Int }.getOrNull()
+    }
+
+    /**
      * 通过 IActivityTaskManager / IActivityManager 将目标任务切换至指定虚拟屏前台。
      */
     fun moveTaskToFront(taskId: Int, displayId: Int): Boolean {
-        if (displayId <= DEFAULT_DISPLAY_ID || taskId <= 0) return false
-        ensureExempted()
-        val optionsBundle = ActivityOptions.makeBasic().apply {
-            setLaunchDisplayId(displayId)
-        }.toBundle()
+        return moveTaskToFrontWithOptions(taskId, displayId, launchBehind = false).moved
+    }
 
+    fun moveTaskToFrontWithOptions(
+        taskId: Int,
+        displayId: Int,
+        launchBehind: Boolean = false,
+    ): MoveTaskToFrontOutcome {
+        if (displayId <= DEFAULT_DISPLAY_ID || taskId <= 0) {
+            return MoveTaskToFrontOutcome(moved = false, launchBehindRequested = launchBehind)
+        }
+        ensureExempted()
+
+        var behindApplied = false
+        var behindApi: String? = null
+        var behindFallback = false
+        var behindError: String? = null
+
+        val primaryBundle = if (launchBehind) {
+            try {
+                @Suppress("DEPRECATION")
+                val opts = ActivityOptions.makeTaskLaunchBehind().apply {
+                    setLaunchDisplayId(displayId)
+                }
+                behindApplied = true
+                behindApi = "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId"
+                opts.toBundle()
+            } catch (t: Throwable) {
+                behindFallback = true
+                behindError = "makeTaskLaunchBehind_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                ActivityOptions.makeBasic().apply {
+                    setLaunchDisplayId(displayId)
+                }.toBundle()
+            }
+        } else {
+            ActivityOptions.makeBasic().apply {
+                setLaunchDisplayId(displayId)
+            }.toBundle()
+        }
+
+        val primaryAttempt = invokeMoveTaskToFrontServices(taskId, primaryBundle)
+        if (primaryAttempt != null) {
+            return MoveTaskToFrontOutcome(
+                moved = true,
+                api = primaryAttempt,
+                launchBehindRequested = launchBehind,
+                launchBehindApplied = behindApplied,
+                launchBehindApi = behindApi,
+                launchBehindFallback = behindFallback,
+                launchBehindError = behindError,
+            )
+        }
+
+        if (launchBehind && behindApplied) {
+            val fallbackBundle = ActivityOptions.makeBasic().apply {
+                setLaunchDisplayId(displayId)
+            }.toBundle()
+            val fallbackAttempt = invokeMoveTaskToFrontServices(taskId, fallbackBundle)
+            if (fallbackAttempt != null) {
+                return MoveTaskToFrontOutcome(
+                    moved = true,
+                    api = fallbackAttempt,
+                    launchBehindRequested = true,
+                    launchBehindApplied = false,
+                    launchBehindApi = behindApi,
+                    launchBehindFallback = true,
+                    launchBehindError = "moveTaskToFront_with_launch_behind_failed_fallback_basic",
+                )
+            }
+        }
+
+        return MoveTaskToFrontOutcome(
+            moved = false,
+            launchBehindRequested = launchBehind,
+            launchBehindApplied = behindApplied,
+            launchBehindApi = behindApi,
+            launchBehindFallback = behindFallback,
+            launchBehindError = behindError,
+        )
+    }
+
+    private fun invokeMoveTaskToFrontServices(
+        taskId: Int,
+        optionsBundle: Bundle?,
+    ): String? {
         val atm = getActivityTaskManagerService()
         if (atm != null) {
-            if (invokeMoveTaskToFront5Arg(atm, taskId, optionsBundle)) return true
-            if (invokeStartActivityFromRecents(atm, taskId, optionsBundle)) return true
+            if (invokeMoveTaskToFront5Arg(atm, taskId, optionsBundle)) return "IActivityTaskManager.moveTaskToFront(5)"
+            if (invokeStartActivityFromRecents(atm, taskId, optionsBundle)) return "IActivityTaskManager.startActivityFromRecents"
         }
 
         val am = getActivityManagerService()
         if (am != null) {
-            if (invokeMoveTaskToFront5Arg(am, taskId, optionsBundle)) return true
-            if (invokeMoveTaskToFront3Arg(am, taskId, optionsBundle)) return true
-            if (invokeStartActivityFromRecents(am, taskId, optionsBundle)) return true
+            if (invokeMoveTaskToFront5Arg(am, taskId, optionsBundle)) return "IActivityManager.moveTaskToFront(5)"
+            if (invokeMoveTaskToFront3Arg(am, taskId, optionsBundle)) return "IActivityManager.moveTaskToFront(3)"
+            if (invokeStartActivityFromRecents(am, taskId, optionsBundle)) return "IActivityManager.startActivityFromRecents"
         }
-        return false
+        return null
     }
 
     private fun invokeMoveTaskToFront5Arg(
         service: Any,
         taskId: Int,
-        optionsBundle: Bundle,
+        optionsBundle: Bundle?,
     ): Boolean {
         return runCatching {
             val iAppThreadClass = Class.forName("android.app.IApplicationThread")
@@ -750,7 +1377,7 @@ object HiddenApiSupport {
     private fun invokeMoveTaskToFront3Arg(
         service: Any,
         taskId: Int,
-        optionsBundle: Bundle,
+        optionsBundle: Bundle?,
     ): Boolean {
         return runCatching {
             val method = service.javaClass.getMethod(
@@ -767,7 +1394,7 @@ object HiddenApiSupport {
     private fun invokeStartActivityFromRecents(
         service: Any,
         taskId: Int,
-        optionsBundle: Bundle,
+        optionsBundle: Bundle?,
     ): Boolean {
         return runCatching {
             val method = service.javaClass.getMethod(
@@ -930,15 +1557,26 @@ object HiddenApiSupport {
         optionsBundle: Bundle,
         userId: Int = resolveCurrentUserId(),
     ): Int {
+        return startActivityAsShellWithApi(intent, optionsBundle, userId).first
+    }
+
+    fun startActivityAsShellWithApi(
+        intent: Intent,
+        optionsBundle: Bundle,
+        userId: Int = resolveCurrentUserId(),
+    ): Pair<Int, String> {
         ensureExempted()
         val atm = getActivityTaskManagerService()
         if (atm != null) {
-            invokeStartActivityAsUser(atm, intent, optionsBundle, userId)?.let { return it }
+            invokeStartActivityAsUser(atm, intent, optionsBundle, userId)?.let {
+                return it to "IActivityTaskManager.startActivityAsUser"
+            }
         }
         val am = getActivityManagerService()
             ?: throw IllegalStateException("无法获取 IActivityTaskManager 或 IActivityManager 系统服务")
-        return invokeStartActivityAsUser(am, intent, optionsBundle, userId)
+        val res = invokeStartActivityAsUser(am, intent, optionsBundle, userId)
             ?: throw IllegalStateException("无法匹配 startActivityAsUser 隐藏 API 签名")
+        return res to "IActivityManager.startActivityAsUser"
     }
 
     private fun invokeStartActivityAsUser(
@@ -1170,6 +1808,13 @@ object HiddenApiSupport {
 
     private fun isTaskVisibleSafely(task: ActivityManager.RunningTaskInfo): Boolean {
         return readTaskVisibleOrNull(task) ?: true
+    }
+
+    private fun getWindowManagerService(): Any? {
+        return runCatching {
+            val wmGlobalClass = Class.forName("android.view.WindowManagerGlobal")
+            wmGlobalClass.getMethod("getWindowManagerService").invoke(null)
+        }.getOrNull() ?: getSystemServiceStub(Context.WINDOW_SERVICE, "android.view.IWindowManager")
     }
 
     private fun getActivityTaskManagerService(): Any? {

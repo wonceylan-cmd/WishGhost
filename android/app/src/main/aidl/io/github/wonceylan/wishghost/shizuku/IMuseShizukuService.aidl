@@ -23,4 +23,9 @@ interface IMuseShizukuService {
     String destroyVirtualDisplayWithMigration(int displayId) = 14;
     String getDisplayPowerState(int displayId) = 15;
     String queryBatteryStats(String packageName, int topN) = 16;
+    String createVirtualDisplayWithReport(String name, int width, int height, int densityDpi) = 17;
+    boolean launchAppOnDisplayWithOptions(String packageName, String activityName, int displayId, boolean keepTaskOnDestroy) = 18;
+    String destroyVirtualDisplayWithPolicy(int displayId, String migratePolicy) = 19;
+    String createVirtualDisplayWithOptions(String name, int width, int height, int densityDpi, boolean ownFocus) = 20;
+    String launchAppOnDisplayWithFocusMode(String packageName, String activityName, int displayId, boolean keepTaskOnDestroy, String focusMode) = 21;
 }

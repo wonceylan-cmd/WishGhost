@@ -175,13 +175,62 @@ class ShizukuManagerTest {
         var throwOnCall: Throwable? = null
         val recordedErrors = mutableListOf<Triple<String, String, ShizukuStatus>>()
 
+        var lastLaunchKeepTask: Boolean? = null
+        var lastLaunchFocusMode: String? = null
+        var lastCreateOwnFocus: Boolean? = null
+        var lastDestroyPolicy: String? = null
+        var nextCreateImeApplied = true
+        var nextCreateImePolicy: Int? = 2
+        var nextCreateImePolicyName: String? = "HIDE"
+        var nextCreateImeDegraded = false
+        var nextCreateImeError: String? = null
+
         val fakeService = object : IMuseShizukuService {
             override fun asBinder(): android.os.IBinder? = null
             override fun destroy() {}
             override fun ping(): String = "pong"
             override fun createVirtualDisplay(name: String?, width: Int, height: Int, densityDpi: Int): Int = 2
+            override fun createVirtualDisplayWithReport(name: String?, width: Int, height: Int, densityDpi: Int): String {
+                throwOnCall?.let { throw it }
+                lastCreateOwnFocus = true
+                return """{"display_id":2,"own_focus":true,"flags":22281,"flags_hex":"0x5709","ime_policy_applied":$nextCreateImeApplied,"ime_policy":$nextCreateImePolicy,"ime_policy_name":${nextCreateImePolicyName?.let { "\"$it\"" }},"ime_policy_degraded":$nextCreateImeDegraded,"ime_policy_error":${nextCreateImeError?.let { "\"$it\"" }}}"""
+            }
+            override fun createVirtualDisplayWithOptions(
+                name: String?,
+                width: Int,
+                height: Int,
+                densityDpi: Int,
+                ownFocus: Boolean,
+            ): String {
+                throwOnCall?.let { throw it }
+                lastCreateOwnFocus = ownFocus
+                val flags = if (ownFocus) 22281 else 5897
+                return """{"display_id":2,"own_focus":$ownFocus,"flags":$flags,"flags_hex":"0x${flags.toString(16)}","ime_policy_applied":$nextCreateImeApplied,"ime_policy":$nextCreateImePolicy,"ime_policy_name":${nextCreateImePolicyName?.let { "\"$it\"" }},"ime_policy_degraded":$nextCreateImeDegraded,"ime_policy_error":${nextCreateImeError?.let { "\"$it\"" }}}"""
+            }
             override fun destroyVirtualDisplay(displayId: Int): Boolean = true
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
+            override fun launchAppOnDisplayWithOptions(
+                packageName: String?,
+                activityName: String?,
+                displayId: Int,
+                keepTaskOnDestroy: Boolean,
+            ): Boolean {
+                throwOnCall?.let { throw it }
+                lastLaunchKeepTask = keepTaskOnDestroy
+                return true
+            }
+            override fun launchAppOnDisplayWithFocusMode(
+                packageName: String?,
+                activityName: String?,
+                displayId: Int,
+                keepTaskOnDestroy: Boolean,
+                focusMode: String?,
+            ): String {
+                throwOnCall?.let { throw it }
+                lastLaunchKeepTask = keepTaskOnDestroy
+                lastLaunchFocusMode = focusMode
+                return """{"launched":true,"display_id":$displayId,"package_name":"${packageName ?: ""}","keep_task_on_destroy":$keepTaskOnDestroy,"focus_mode":"${focusMode ?: "launch_behind_restore"}","restore_attempted":${focusMode == "restore_main_focus" || focusMode == "launch_behind_restore"},"restore_succeeded":${focusMode == "restore_main_focus" || focusMode == "launch_behind_restore"},"restore_api":"IWindowManager.setFocusedDisplay(0)"}"""
+            }
             override fun injectTap(displayId: Int, x: Float, y: Float): Boolean {
                 throwOnCall?.let { throw it }
                 return tapResult
@@ -250,6 +299,12 @@ class ShizukuManagerTest {
             override fun getDisplayPowerState(displayId: Int): String {
                 throwOnCall?.let { throw it }
                 return """{"display_id":$displayId,"device_interactive":false,"main_display_interactive":false,"main_display_state":1,"virtual_display_state":2,"virtual_display_interactive":true,"virtual_display_awake":true}"""
+            }
+
+            override fun destroyVirtualDisplayWithPolicy(displayId: Int, migratePolicy: String?): String {
+                throwOnCall?.let { throw it }
+                lastDestroyPolicy = migratePolicy
+                return """{"display_id":$displayId,"destroyed":true,"migrate_policy":"${migratePolicy ?: "auto"}","migration_attempted":false,"migrated_task_ids":[],"failed_task_ids":[],"migration_degraded":false,"display0_foreground_restored":false}"""
             }
         }
 
@@ -358,6 +413,61 @@ class ShizukuManagerTest {
         assertEquals(1, powerSnap.value.mainDisplayState)
         assertEquals(2, powerSnap.value.virtualDisplayState)
         assertTrue(powerSnap.value.virtualDisplayAwake)
+
+        val createReport = bridge.createVirtualDisplayWithReport("vd", 720, 1600, 320) as ShizukuOperationResult.Success
+        assertEquals(2, createReport.value.displayId)
+        assertTrue(createReport.value.ownFocus)
+        assertTrue(createReport.value.imePolicyApplied)
+        assertEquals(2, createReport.value.imePolicy)
+        assertEquals("HIDE", createReport.value.imePolicyName)
+        assertFalse(createReport.value.imePolicyDegraded)
+
+        val createNoOwnFocus = bridge.createVirtualDisplayWithReport("vd", 720, 1600, 320, ownFocus = false) as ShizukuOperationResult.Success
+        assertEquals(false, lastCreateOwnFocus)
+        assertFalse(createNoOwnFocus.value.ownFocus)
+        assertEquals(5897, createNoOwnFocus.value.flags)
+
+        assertTrue(bridge.launchAppOnDisplay("com.example.app", null, 2, keepTaskOnDestroy = true) is ShizukuOperationResult.Success)
+        assertEquals(true, lastLaunchKeepTask)
+        assertTrue(bridge.launchAppOnDisplay("com.example.app", null, 2) is ShizukuOperationResult.Success)
+        assertEquals(false, lastLaunchKeepTask)
+
+        val launchWithMode = bridge.launchAppOnDisplayWithReport(
+            packageName = "com.example.app",
+            activityName = null,
+            displayId = 2,
+            keepTaskOnDestroy = true,
+            focusMode = "restore_main_focus",
+        ) as ShizukuOperationResult.Success
+        assertEquals("restore_main_focus", lastLaunchFocusMode)
+        assertEquals("restore_main_focus", launchWithMode.value.focusMode)
+        assertTrue(launchWithMode.value.restoreAttempted)
+        assertTrue(launchWithMode.value.restoreSucceeded)
+        val launchDefault = bridge.launchAppOnDisplayWithReport("com.example.app", null, 2) as ShizukuOperationResult.Success
+        assertEquals("launch_behind_restore", lastLaunchFocusMode)
+        assertEquals("launch_behind_restore", launchDefault.value.focusMode)
+        assertTrue(launchDefault.value.restoreAttempted)
+
+        val launchBlank = bridge.launchAppOnDisplayWithReport("com.example.app", null, 2, false, "  ") as ShizukuOperationResult.Success
+        assertEquals("launch_behind_restore", lastLaunchFocusMode)
+        assertEquals("launch_behind_restore", launchBlank.value.focusMode)
+
+        val launchExplicitDefault = bridge.launchAppOnDisplayWithReport("com.example.app", null, 2, false, "default") as ShizukuOperationResult.Success
+        assertEquals("default", lastLaunchFocusMode)
+        assertEquals("default", launchExplicitDefault.value.focusMode)
+        assertFalse(launchExplicitDefault.value.restoreAttempted)
+
+        assertEquals(
+            ErrorCodes.ERR_INVALID_PARAMS,
+            (bridge.launchAppOnDisplayWithReport("com.example.app", null, 2, false, "bad_mode") as ShizukuOperationResult.Failure).code,
+        )
+
+        val destroyAll = bridge.destroyVirtualDisplayWithReport(2, migrateTasks = true) as ShizukuOperationResult.Success
+        assertEquals("all", lastDestroyPolicy)
+        assertEquals("all", destroyAll.value.migratePolicy)
+        val destroyNone = bridge.destroyVirtualDisplayWithReport(2, migrateTasks = false) as ShizukuOperationResult.Success
+        assertEquals("none", lastDestroyPolicy)
+        assertEquals("none", destroyNone.value.migratePolicy)
     }
 
     @Test
@@ -391,6 +501,11 @@ class ShizukuManagerTest {
             override fun wakeVirtualDisplayIfNeeded(displayId: Int): String = """{"display_id":$displayId,"triggered":false,"woken":false,"degraded":false,"reason":"already_awake"}"""
             override fun destroyVirtualDisplayWithMigration(displayId: Int): String = """{"display_id":$displayId,"destroyed":true}"""
             override fun getDisplayPowerState(displayId: Int): String = """{"display_id":$displayId,"device_interactive":true,"main_display_interactive":true,"main_display_state":2,"virtual_display_state":2,"virtual_display_interactive":true,"virtual_display_awake":true}"""
+            override fun createVirtualDisplayWithReport(name: String?, width: Int, height: Int, densityDpi: Int): String = """{"display_id":5,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            override fun launchAppOnDisplayWithOptions(packageName: String?, activityName: String?, displayId: Int, keepTaskOnDestroy: Boolean): Boolean = true
+            override fun destroyVirtualDisplayWithPolicy(displayId: Int, migratePolicy: String?): String = """{"display_id":$displayId,"destroyed":true,"migrate_policy":"${migratePolicy ?: "auto"}"}"""
+            override fun createVirtualDisplayWithOptions(name: String?, width: Int, height: Int, densityDpi: Int, ownFocus: Boolean): String = """{"display_id":5,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            override fun launchAppOnDisplayWithFocusMode(packageName: String?, activityName: String?, displayId: Int, keepTaskOnDestroy: Boolean, focusMode: String?): String = """{"launched":true,"display_id":$displayId,"package_name":"${packageName ?: ""}","keep_task_on_destroy":$keepTaskOnDestroy,"focus_mode":"${focusMode ?: "launch_behind_restore"}"}"""
         }
 
         val boundService = AtomicReference<IMuseShizukuService?>(null)

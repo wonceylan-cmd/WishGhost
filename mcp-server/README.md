@@ -133,9 +133,9 @@ All virtual-display tools require `display_id > 0` (targeting main display `0` i
 
 | MCP Tool | Wire Action | Description |
 | :--- | :--- | :--- |
-| `display_create` | `display.create` | Create an isolated virtual display (`name`, `width`, `height`, `density_dpi`) |
-| `display_destroy` | `display.destroy` | Destroy a virtual display |
-| `display_launch` | `display.launch` | Launch an app on a virtual display (`package_name`, optional `activity_name`) |
+| `display_create` | `display.create` | Create an isolated virtual display (`name`, `width`, `height`, `density_dpi`, optional `own_focus` default `true`) |
+| `display_destroy` | `display.destroy` | Destroy a virtual display (optional `migrate_tasks`: omit=auto by task retention mark, `true`=all, `false`=none) |
+| `display_launch` | `display.launch` | Launch an app on a virtual display (`package_name`, optional `activity_name`, optional `keep_task_on_destroy` default `false`, optional `focus_mode` default `launch_behind_restore`: `default`/`launch_behind`/`restore_main_focus`/`launch_behind_restore`) |
 | `display_tasks` | `display.tasks` | List tasks running on a virtual display |
 | `display_switch` | `display.switch` | Switch foreground task on a virtual display by `task_id` or `package_name` |
 | `display_tree` | `display.tree` | Redacted UI tree of a virtual display with optional diff & `force_ocr` |

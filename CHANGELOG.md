@@ -1,0 +1,26 @@
+# Changelog
+
+All notable changes to WishGhost are documented in this file.
+
+## [0.4.18]
+
+### Changed
+- **Virtual display `display.launch` (`display_launch` MCP tool)**: changed default `focus_mode` from `default` to `launch_behind_restore`, combining behind-launch flags with main-display focus restoration when launching or reusing apps on a virtual display.
+- Fixes the issue where opening an app on a virtual display dismissed or displaced the main-screen soft keyboard; combined with the `0.4.16` destroy-order and temporary-task fixes, launching an app on a virtual display and closing the virtual display has been verified on device without dismissing the main-screen keyboard or causing main-screen flicker.
+
+## [0.4.17]
+
+### Added
+- **`display.create` (`display_create` MCP tool)**: added optional `own_focus` boolean parameter (default `true`) to control `VIRTUAL_DISPLAY_FLAG_OWN_FOCUS`.
+- **`display.launch` (`display_launch` MCP tool)**: added `focus_mode` parameter with four modes (`default`, `launch_behind`, `restore_main_focus`, `launch_behind_restore`) and `display.focus_policy` audit reporting.
+
+## [0.4.16]
+
+### Fixed
+- **Virtual display IME policy**: enforced `DISPLAY_IME_POLICY_HIDE` (with `LOCAL` fallback only when rejected by the ROM) on virtual display creation and added `display.ime_policy` audit diagnostics so virtual display focus does not steal or hide the main-screen input method.
+- **Task retention & main-screen flicker on close**: `display.launch` defaults to `keep_task_on_destroy=false` (temporary task); on `display.destroy` (`display_destroy`), temporary tasks are removed/destroyed directly rather than migrated to display 0, while tasks marked `keep_task_on_destroy=true` (or `migrate_tasks=true`) migrate back to the main display background and restore display 0 foreground order.
+- **Virtual display teardown ordering**: fixed the `display.destroy` sequence to avoid main-screen flash/migration artifacts when closing a virtual display.
+
+## [0.4.15]
+
+- Baseline public release (`io.github.wonceylan.wishghost`, `versionCode = 28`).

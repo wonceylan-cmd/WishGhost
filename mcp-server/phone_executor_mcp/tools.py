@@ -28,6 +28,13 @@ MAX_GESTURE_DURATION_MS = 60_000
 MAX_DISPLAY_DIMENSION = 8192
 MAX_DISPLAY_DPI = 2400
 MAX_DISPLAY_NAME_LENGTH = 64
+ALLOWED_DISPLAY_LAUNCH_FOCUS_MODES: tuple[str, ...] = (
+    "default",
+    "launch_behind",
+    "restore_main_focus",
+    "launch_behind_restore",
+)
+DEFAULT_DISPLAY_LAUNCH_FOCUS_MODE = "launch_behind_restore"
 MAX_UI_NODES = 500
 MIN_APPOPS_HOURS = 1
 MAX_APPOPS_HOURS = 720
@@ -583,7 +590,7 @@ def _handle_app_launch(client: BrainClient, args: dict[str, Any]) -> dict[str, A
 def _handle_display_create(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(
         args,
-        {"name", "width", "height", "density_dpi", "wait_ms", "ttl_seconds"},
+        {"name", "width", "height", "density_dpi", "own_focus", "wait_ms", "ttl_seconds"},
         "display_create",
     )
     params: dict[str, Any] = {}
@@ -601,6 +608,9 @@ def _handle_display_create(client: BrainClient, args: dict[str, Any]) -> dict[st
     )
     if density_dpi is not None:
         params["density_dpi"] = density_dpi
+    own_focus = _parse_optional_bool(args, "own_focus")
+    if own_focus is not None:
+        params["own_focus"] = own_focus
     wait_ms, ttl_seconds = _extract_transport(args)
     return _format_task_result(
         client.submit(
@@ -631,10 +641,41 @@ def _handle_display_id_only(action: str, tool_name: str) -> Callable[[BrainClien
     return _run
 
 
+def _handle_display_destroy(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
+    _check_allowed_keys(
+        args,
+        {"display_id", "migrate_tasks", "wait_ms", "ttl_seconds"},
+        "display_destroy",
+    )
+    display_id = _parse_required_int(args, "display_id", minimum=1)
+    migrate_tasks = _parse_optional_bool(args, "migrate_tasks")
+    params: dict[str, Any] = {"display_id": display_id}
+    if migrate_tasks is not None:
+        params["migrate_tasks"] = migrate_tasks
+    wait_ms, ttl_seconds = _extract_transport(args)
+    return _format_task_result(
+        client.submit(
+            "display.destroy",
+            params,
+            wait_ms=wait_ms,
+            ttl_seconds=ttl_seconds,
+            allow_virtual_display=True,
+        )
+    )
+
+
 def _handle_display_launch(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(
         args,
-        {"display_id", "package_name", "activity_name", "wait_ms", "ttl_seconds"},
+        {
+            "display_id",
+            "package_name",
+            "activity_name",
+            "keep_task_on_destroy",
+            "focus_mode",
+            "wait_ms",
+            "ttl_seconds",
+        },
         "display_launch",
     )
     display_id = _parse_required_int(args, "display_id", minimum=1)
@@ -642,12 +683,26 @@ def _handle_display_launch(client: BrainClient, args: dict[str, Any]) -> dict[st
         args, "package_name", max_length=256, no_whitespace=True
     )
     activity_name = _parse_optional_str(args, "activity_name", max_length=256)
+    keep_task_on_destroy = _parse_optional_bool(args, "keep_task_on_destroy")
+    raw_focus_mode = _parse_optional_str(args, "focus_mode", max_length=64, no_whitespace=True)
+    focus_mode: str | None = None
+    if raw_focus_mode is not None:
+        normalized_mode = raw_focus_mode.lower()
+        if normalized_mode not in ALLOWED_DISPLAY_LAUNCH_FOCUS_MODES:
+            raise _err(
+                f"Parameter 'focus_mode' must be one of {list(ALLOWED_DISPLAY_LAUNCH_FOCUS_MODES)}"
+            )
+        focus_mode = normalized_mode
     params: dict[str, Any] = {
         "display_id": display_id,
         "package_name": package_name,
     }
     if activity_name is not None:
         params["activity_name"] = activity_name
+    if keep_task_on_destroy is not None:
+        params["keep_task_on_destroy"] = keep_task_on_destroy
+    if focus_mode is not None:
+        params["focus_mode"] = focus_mode
     wait_ms, ttl_seconds = _extract_transport(args)
     return _format_task_result(
         client.submit(
@@ -1279,6 +1334,12 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
                 "width": {"type": "integer", "minimum": 1, "maximum": MAX_DISPLAY_DIMENSION},
                 "height": {"type": "integer", "minimum": 1, "maximum": MAX_DISPLAY_DIMENSION},
                 "density_dpi": {"type": "integer", "minimum": 1, "maximum": MAX_DISPLAY_DPI},
+                "own_focus": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to set VIRTUAL_DISPLAY_FLAG_OWN_FOCUS (default true; set false for A/B focus testing)."
+                    ),
+                },
             }
         ),
         handler=_handle_display_create,
@@ -1289,13 +1350,24 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
         category="virtual_display",
         description=(
             "Destroy a previously created virtual display (display_id > 0; main display 0 is forbidden). "
+            "By default only tasks marked keep_task_on_destroy=true are migrated to display 0; "
+            "temporary tasks are destroyed on removal unless migrate_tasks is explicitly set. "
             + SECURITY_RESTRICTIONS_NOTE
         ),
         input_schema=_schema(
-            {"display_id": {"type": "integer", "minimum": 1, "description": "Virtual display ID (> 0)."}},
+            {
+                "display_id": {"type": "integer", "minimum": 1, "description": "Virtual display ID (> 0)."},
+                "migrate_tasks": {
+                    "type": "boolean",
+                    "description": (
+                        "Optional task migration override: omit to follow per-task keep_task_on_destroy markers "
+                        "(temporary tasks destroyed); true migrates all tasks; false drops all tasks."
+                    ),
+                },
+            },
             required=["display_id"],
         ),
-        handler=_handle_display_id_only("display.destroy", "display_destroy"),
+        handler=_handle_display_destroy,
     ),
     ToolSpec(
         name="display_launch",
@@ -1303,6 +1375,8 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
         category="virtual_display",
         description=(
             "Launch an Android app on a specific virtual display (display_id > 0). "
+            "Set keep_task_on_destroy=true for long-running tasks (e.g., Gemini Deep Research) that should migrate back to main display on destroy; "
+            "defaults to false (temporary task destroyed with the virtual display). "
             + SECURITY_RESTRICTIONS_NOTE
         ),
         input_schema=_schema(
@@ -1310,6 +1384,22 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
                 "display_id": {"type": "integer", "minimum": 1},
                 "package_name": {"type": "string"},
                 "activity_name": {"type": "string", "description": "Optional explicit activity class name."},
+                "keep_task_on_destroy": {
+                    "type": "boolean",
+                    "description": (
+                        "Whether to keep and migrate this task to display 0 when display_destroy runs "
+                        "(default false; set true for long-running sessions like Gemini Deep Research)."
+                    ),
+                },
+                "focus_mode": {
+                    "type": "string",
+                    "enum": list(ALLOWED_DISPLAY_LAUNCH_FOCUS_MODES),
+                    "default": DEFAULT_DISPLAY_LAUNCH_FOCUS_MODE,
+                    "description": (
+                        "Focus preservation strategy on launch/reuse: 'default', 'launch_behind', "
+                        "'restore_main_focus', or 'launch_behind_restore' (default 'launch_behind_restore')."
+                    ),
+                },
             },
             required=["display_id", "package_name"],
         ),

@@ -16,6 +16,7 @@ class MuseShizukuUserServiceTest {
 
     private class FakeVirtualDisplayHandle(
         override val displayId: Int,
+        override val imePolicyOutcome: HiddenApiSupport.DisplayImePolicyOutcome? = null,
         private val onRelease: (Int) -> Unit = {},
     ) : VirtualDisplayHandle {
         var releaseCount = 0
@@ -67,6 +68,27 @@ class MuseShizukuUserServiceTest {
             )
         }
         var restoreDisplay0FgProvider: (Int) -> Boolean = { true }
+        var restoreMainDisplayFocusProvider: ((Int?, String?) -> HiddenApiSupport.FocusRestoreOutcome)? = null
+        var focusedDisplayIdValue: Int? = null
+        var moveTaskToFrontOutcomeProvider: ((taskId: Int, displayId: Int, launchBehind: Boolean) -> HiddenApiSupport.MoveTaskToFrontOutcome)? = null
+        var launchAppOutcomeProvider: ((packageName: String, activityName: String?, displayId: Int, launchBehind: Boolean) -> HiddenApiSupport.LaunchAppOutcome)? = null
+        val restoreMainFocusCalls = mutableListOf<Pair<Int?, String?>>()
+        var removeTaskProvider: (Int) -> HiddenApiSupport.RemoveTaskOutcome = {
+            HiddenApiSupport.RemoveTaskOutcome(
+                removed = true,
+                api = "IActivityTaskManager.removeTask",
+            )
+        }
+        var nextImePolicyOutcome: HiddenApiSupport.DisplayImePolicyOutcome? =
+            HiddenApiSupport.DisplayImePolicyOutcome(
+                applied = true,
+                policy = HiddenApiSupport.DISPLAY_IME_POLICY_HIDE,
+                policyName = "HIDE",
+                degraded = false,
+                api = "IWindowManager.setDisplayImePolicy(HIDE)",
+            )
+        var onLaunchAppEffect: ((packageName: String, activityName: String?, displayId: Int) -> Unit)? = null
+        val removedTasks = mutableListOf<Int>()
         val wakeCalls = mutableListOf<Pair<Int, Long>>()
         val eventLog = mutableListOf<String>()
         var launchResultCode = 0
@@ -129,7 +151,7 @@ class MuseShizukuUserServiceTest {
         ): VirtualDisplayHandle {
             createdSpecs += CreatedSpec(name, width, height, densityDpi, flags)
             val id = nextDisplayId++
-            val handle = FakeVirtualDisplayHandle(id) { releasedId ->
+            val handle = FakeVirtualDisplayHandle(id, nextImePolicyOutcome) { releasedId ->
                 eventLog += "release:$releasedId"
             }
             handlesById[id] = handle
@@ -178,6 +200,46 @@ class MuseShizukuUserServiceTest {
             return restoreDisplay0FgProvider(taskId)
         }
 
+        override fun restoreMainDisplayFocus(
+            display0TaskId: Int?,
+            display0Package: String?,
+        ): HiddenApiSupport.FocusRestoreOutcome {
+            restoreMainFocusCalls += display0TaskId to display0Package
+            eventLog += "restore_main_focus:${display0TaskId ?: "null"}"
+            restoreMainDisplayFocusProvider?.let { return it(display0TaskId, display0Package) }
+            return HiddenApiSupport.FocusRestoreOutcome(
+                attempted = true,
+                restored = true,
+                degraded = false,
+                api = "IWindowManager.setFocusedDisplay(0)",
+                display0TaskIdBefore = display0TaskId,
+                display0PackageBefore = display0Package,
+                focusedDisplayIdBefore = 2,
+                focusedDisplayIdAfter = 0,
+                attempts = listOf(
+                    HiddenApiSupport.FocusRestoreAttempt(
+                        api = "IWindowManager.setFocusedDisplay(0)",
+                        ok = true,
+                        focusedDisplayIdAfter = 0,
+                    ),
+                ),
+            )
+        }
+
+        override fun getFocusedDisplayId(): Int? = focusedDisplayIdValue
+
+        override fun removeTask(taskId: Int): HiddenApiSupport.RemoveTaskOutcome {
+            eventLog += "remove_task:$taskId"
+            removedTasks += taskId
+            val outcome = removeTaskProvider(taskId)
+            if (outcome.removed) {
+                displayTasks.values.forEach { list ->
+                    list.removeAll { it.taskId == taskId }
+                }
+            }
+            return outcome
+        }
+
         override fun moveTaskToFront(taskId: Int, displayId: Int): Boolean {
             movedTasks += taskId to displayId
             if (!moveTaskToFrontResult(taskId, displayId)) {
@@ -195,9 +257,57 @@ class MuseShizukuUserServiceTest {
             return true
         }
 
+        override fun moveTaskToFrontWithDiagnostics(
+            taskId: Int,
+            displayId: Int,
+            launchBehind: Boolean,
+        ): HiddenApiSupport.MoveTaskToFrontOutcome {
+            moveTaskToFrontOutcomeProvider?.let { custom ->
+                movedTasks += taskId to displayId
+                return custom(taskId, displayId, launchBehind)
+            }
+            val ok = moveTaskToFront(taskId, displayId)
+            return HiddenApiSupport.MoveTaskToFrontOutcome(
+                moved = ok,
+                api = "IActivityTaskManager.moveTaskToFront(5)",
+                launchBehindRequested = launchBehind,
+                launchBehindApplied = launchBehind,
+                launchBehindApi = if (launchBehind) "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId" else null,
+            )
+        }
+
         override fun launchApp(packageName: String, activityName: String?, displayId: Int): Int {
             launchedApps += Triple(packageName, activityName, displayId)
+            if (launchResultCode >= 0) {
+                onLaunchAppEffect?.invoke(packageName, activityName, displayId)
+            }
             return launchResultCode
+        }
+
+        override fun launchAppWithDiagnostics(
+            packageName: String,
+            activityName: String?,
+            displayId: Int,
+            launchBehind: Boolean,
+        ): HiddenApiSupport.LaunchAppOutcome {
+            launchAppOutcomeProvider?.let { custom ->
+                launchedApps += Triple(packageName, activityName, displayId)
+                val out = custom(packageName, activityName, displayId, launchBehind)
+                if (out.startResult >= 0) {
+                    onLaunchAppEffect?.invoke(packageName, activityName, displayId)
+                }
+                return out
+            }
+            val code = launchApp(packageName, activityName, displayId)
+            val intentFlags = if (launchBehind) 0x10050000 else 0x10000000
+            return HiddenApiSupport.LaunchAppOutcome(
+                startResult = code,
+                launchApi = "IActivityTaskManager.startActivityAsUser",
+                intentFlags = intentFlags,
+                launchBehindRequested = launchBehind,
+                launchBehindApplied = launchBehind,
+                launchBehindApi = if (launchBehind) "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId" else null,
+            )
         }
 
         override fun injectMotionEvent(
@@ -1011,7 +1121,7 @@ class MuseShizukuUserServiceTest {
     }
 
     @Test
-    fun `destroyVirtualDisplay migrates tasks in reverse Z-order before release and preserves Display0 foreground`() {
+    fun `destroyVirtualDisplay with migrateTasks true migrates tasks in reverse Z-order, releases display, and then restores and verifies Display0 foreground`() {
         val backend = FakeVirtualDisplayBackend().apply {
             currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(
                 taskId = 50,
@@ -1030,16 +1140,22 @@ class MuseShizukuUserServiceTest {
             HiddenApiSupport.DisplayTaskRecord(103, "com.example.notes", "NotesActivity", isForeground = false),
         )
 
-        // 场景 A：2 参 moveRootTaskToDisplay（placedInBackground=false），需在全部迁移后恢复主屏原前台，且全部发生在 release 之前
-        val res1 = service.destroyVirtualDisplayWithMigrationInternal(d1)
+        // 场景 A：2 参 moveRootTaskToDisplay（placedInBackground=false），先迁移任务、再 release 虚拟屏，最后在 release 完成后恢复并校验 Display0 原前台
+        val res1 = service.destroyVirtualDisplayWithMigrationInternal(d1, migrateTasks = true)
         assertTrue(res1.destroyed)
+        assertEquals(MuseShizukuServiceCore.MIGRATE_POLICY_ALL, res1.migratePolicy)
         assertTrue(res1.migrationAttempted)
         assertFalse(res1.migrationDegraded)
         assertEquals(listOf(103, 102, 101), res1.migratedTaskIds)
+        assertEquals(listOf(103, 102, 101), res1.migratedTasks.map { it.taskId })
+        assertTrue(res1.migratedTasks.all { it.action == "migrated" && it.reason == "explicit_migrate_all" })
         assertTrue(res1.failedTaskIds.isEmpty())
         assertTrue(res1.display0ForegroundRestored)
+        assertEquals(true, res1.display0ForegroundVerified)
+        assertEquals(50, res1.display0ForegroundTargetTaskId)
+        assertEquals(50, res1.display0ForegroundActualTaskId)
         assertEquals(
-            listOf("move:103->0", "move:102->0", "move:101->0", "restore_d0_fg:50", "release:$d1"),
+            listOf("move:103->0", "move:102->0", "move:101->0", "release:$d1", "restore_d0_fg:50"),
             backend.eventLog,
         )
 
@@ -1057,11 +1173,12 @@ class MuseShizukuUserServiceTest {
             HiddenApiSupport.DisplayTaskRecord(201, "com.example.a", "A", isForeground = true),
             HiddenApiSupport.DisplayTaskRecord(202, "com.example.b", "B", isForeground = false),
         )
-        val res2 = service.destroyVirtualDisplayWithMigrationInternal(d2)
+        val res2 = service.destroyVirtualDisplayWithMigrationInternal(d2, migrateTasks = true)
         assertTrue(res2.destroyed)
         assertTrue(res2.migrationAttempted)
         assertFalse(res2.migrationDegraded)
         assertFalse(res2.display0ForegroundRestored)
+        assertEquals(null, res2.display0ForegroundVerified)
         assertEquals(listOf(202, 201), res2.migratedTaskIds)
         assertEquals(
             listOf("move:202->0", "move:201->0", "release:$d2"),
@@ -1097,13 +1214,15 @@ class MuseShizukuUserServiceTest {
                 )
             }
         }
-        val partial = service.destroyVirtualDisplayWithMigrationInternal(d1)
+        val partial = service.destroyVirtualDisplayWithMigrationInternal(d1, migrateTasks = true)
         assertTrue(partial.destroyed)
         assertEquals(1, backend.handlesById[d1]?.releaseCount)
         assertTrue(partial.migrationAttempted)
         assertTrue(partial.migrationDegraded)
         assertEquals(listOf(201), partial.migratedTaskIds)
         assertEquals(listOf(202), partial.failedTaskIds)
+        assertEquals(listOf(202), partial.skippedTasks.map { it.taskId })
+        assertEquals("migration_failed", partial.skippedTasks.single().action)
         assertTrue(partial.migrationError.orEmpty().contains("task_202"))
 
         // 场景 B：listDisplayTasks 抛异常 -> 降级销毁并报告
@@ -1115,6 +1234,528 @@ class MuseShizukuUserServiceTest {
         assertTrue(listFailed.migrationAttempted)
         assertTrue(listFailed.migrationDegraded)
         assertTrue(listFailed.migrationError.orEmpty().contains("list_tasks_failed"))
+    }
+
+    @Test
+    fun `setDisplayImePolicyWithService defaults to HIDE(2), falls back to LOCAL(0) only on IllegalArgumentException, and records failures without swallowing`() {
+        assertEquals(2, HiddenApiSupport.DISPLAY_IME_POLICY_HIDE)
+        assertEquals(0, HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL)
+
+        // 1. 正常成功设置 DISPLAY_IME_POLICY_HIDE(2)
+        val recordedCalls = mutableListOf<Pair<Int, Int>>()
+        val okWm = object {
+            @Suppress("unused")
+            fun setDisplayImePolicy(displayId: Int, policy: Int) {
+                recordedCalls += displayId to policy
+            }
+        }
+        val okOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 3, wm = okWm)
+        assertTrue(okOutcome.applied)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_HIDE, okOutcome.policy)
+        assertEquals("HIDE", okOutcome.policyName)
+        assertFalse(okOutcome.degraded)
+        assertFalse(okOutcome.fallbackApplied)
+        assertEquals(listOf(3 to 2), recordedCalls)
+
+        // 2. HIDE(2) 被 ROM 拒绝（IllegalArgumentException）时降级到 LOCAL(0) 并保留原因
+        val fallbackCalls = mutableListOf<Pair<Int, Int>>()
+        val rejectHideWm = object {
+            @Suppress("unused")
+            fun setDisplayImePolicy(displayId: Int, policy: Int) {
+                fallbackCalls += displayId to policy
+                if (policy == HiddenApiSupport.DISPLAY_IME_POLICY_HIDE) {
+                    throw IllegalArgumentException("HIDE not supported on legacy ROM")
+                }
+            }
+        }
+        val fbOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 4, wm = rejectHideWm)
+        assertTrue(fbOutcome.applied)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL, fbOutcome.policy)
+        assertEquals("LOCAL", fbOutcome.policyName)
+        assertTrue(fbOutcome.degraded)
+        assertTrue(fbOutcome.fallbackApplied)
+        assertTrue(fbOutcome.error.orEmpty().contains("HIDE not supported"))
+        assertEquals(listOf(4 to 2, 4 to 0), fallbackCalls)
+
+        // 3. SecurityException / null WMS / 方法缺失 / SDK < 30 均显式记录错误，不静默吞掉
+        val secWm = object {
+            @Suppress("unused")
+            fun setDisplayImePolicy(displayId: Int, policy: Int) {
+                throw SecurityException("missing INTERNAL_SYSTEM_WINDOW")
+            }
+        }
+        val secOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 5, wm = secWm)
+        assertFalse(secOutcome.applied)
+        assertTrue(secOutcome.degraded)
+        assertTrue(secOutcome.error.orEmpty().contains("SecurityException"))
+
+        val missingMethodOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 5, wm = Any())
+        assertFalse(missingMethodOutcome.applied)
+        assertTrue(missingMethodOutcome.degraded)
+        assertTrue(missingMethodOutcome.error.orEmpty().contains("setDisplayImePolicy_method_unavailable"))
+
+        val nullWmOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 5, wm = null)
+        assertFalse(nullWmOutcome.applied)
+        assertTrue(nullWmOutcome.degraded)
+        assertEquals("window_manager_service_null", nullWmOutcome.error)
+
+        val oldSdkOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 5, wm = okWm, sdkInt = 29)
+        assertFalse(oldSdkOutcome.applied)
+        assertTrue(oldSdkOutcome.degraded)
+        assertEquals("sdk_below_r:29", oldSdkOutcome.error)
+
+        // 4. createVirtualDisplayWithReportInternal 透出 IME policy 诊断字段
+        val backend = FakeVirtualDisplayBackend().apply {
+            nextImePolicyOutcome = secOutcome
+        }
+        val service = MuseShizukuServiceCore(backend) {
+            HiddenApiSupport.computeVirtualDisplayFlags { _, fallback -> fallback }
+        }
+        val createReport = service.createVirtualDisplayWithReportInternal("vd-ime", 720, 1600, 320)
+        assertEquals(2, createReport.displayId)
+        assertFalse(createReport.imePolicyApplied)
+        assertTrue(createReport.imePolicyDegraded)
+        assertTrue(createReport.imePolicyError.orEmpty().contains("SecurityException"))
+    }
+
+    @Test
+    fun `destroyVirtualDisplay verifies Display0 foreground after release and reports mismatch`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(
+                taskId = 50,
+                packageName = "com.tencent.mm",
+                activityClassName = "com.tencent.mm.ui.LauncherUI",
+                isForeground = true,
+            )
+            // 模拟 2 参迁移后 Display0 前台被迁回任务 901 抢占，而 restoreDisplay0ForegroundTask 未能拉回原任务 50
+            moveTaskToDisplayProvider = { taskId, _ ->
+                currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(
+                    taskId = taskId,
+                    packageName = "com.google.android.apps.bard",
+                    activityClassName = "MainActivity",
+                    isForeground = true,
+                )
+                HiddenApiSupport.MoveTaskToDisplayOutcome(
+                    moved = true,
+                    placedInBackground = false,
+                    api = "IActivityTaskManager.moveRootTaskToDisplay(2)",
+                )
+            }
+            restoreDisplay0FgProvider = { true }
+        }
+        val service = MuseShizukuServiceCore(backend) {
+            HiddenApiSupport.computeVirtualDisplayFlags { _, fallback -> fallback }
+        }
+        val d1 = service.createVirtualDisplay("vd", 720, 1600, 320)
+        backend.displayTasks[d1] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(901, "com.google.android.apps.bard", "MainActivity", isForeground = true),
+        )
+
+        val res = service.destroyVirtualDisplayWithMigrationInternal(d1, migrateTasks = true)
+        assertTrue(res.destroyed)
+        assertEquals(listOf("move:901->0", "release:$d1", "restore_d0_fg:50"), backend.eventLog)
+        assertFalse(res.display0ForegroundRestored)
+        assertEquals(false, res.display0ForegroundVerified)
+        assertEquals(50, res.display0ForegroundTargetTaskId)
+        assertEquals(901, res.display0ForegroundActualTaskId)
+        assertTrue(res.migrationError.orEmpty().contains("restore_d0_fg_verify_mismatch"))
+    }
+
+    @Test
+    fun `default destroy drops temporary and untracked tasks without migration, migrates only keep_task_on_destroy tasks, and handles async, reuse, in-app jumps, and explicit overrides`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+        }
+        val service = MuseShizukuServiceCore(backend) {
+            HiddenApiSupport.computeVirtualDisplayFlags { _, fallback -> fallback }
+        }
+
+        // 1. 默认策略（keepTaskOnDestroy=false）：临时任务（如计算器）不回迁，destroy 时 removeTask + release 销毁
+        val d1 = service.createVirtualDisplay("vd-temp", 720, 1600, 320)
+        var nextTaskId = 400
+        backend.onLaunchAppEffect = { pkg, act, displayId ->
+            if (pkg == "com.coloros.calculator") {
+                val list = backend.displayTasks.getOrPut(displayId) { mutableListOf() }
+                list.add(0, HiddenApiSupport.DisplayTaskRecord(++nextTaskId, pkg, act ?: "CalcActivity", true))
+            }
+            // 对 com.async.app 故意不立即写入 displayTasks，模拟 launch 后异步生成 taskId
+        }
+        assertTrue(service.launchAppOnDisplay("com.coloros.calculator", null, d1)) // 默认 keep=false -> taskId=401
+        assertTrue(service.launchAppOnDisplay("com.async.kept", null, d1, keepTaskOnDestroy = true)) // 异步生成
+        // 模拟异步生成 taskId，以及同包名应用内新开任务和跨包未知弹窗任务
+        backend.displayTasks[d1]!!.add(
+            HiddenApiSupport.DisplayTaskRecord(402, "com.async.kept", "ResearchDetailActivity", false),
+        )
+        backend.displayTasks[d1]!!.add(
+            HiddenApiSupport.DisplayTaskRecord(403, "com.async.kept", "DeepResearchResultTask", false),
+        )
+        backend.displayTasks[d1]!!.add(
+            HiddenApiSupport.DisplayTaskRecord(404, "com.unknown.popup", "PopupActivity", false),
+        )
+
+        assertEquals(listOf("restore_main_focus:50", "restore_main_focus:50"), backend.eventLog)
+        backend.eventLog.clear()
+
+        val d1Res = service.destroyVirtualDisplayWithMigrationInternal(d1)
+        assertTrue(d1Res.destroyed)
+        assertEquals(MuseShizukuServiceCore.MIGRATE_POLICY_AUTO, d1Res.migratePolicy)
+        assertEquals(listOf(403, 402), d1Res.migratedTaskIds)
+        assertEquals(listOf(403, 402), d1Res.migratedTasks.map { it.taskId })
+        assertTrue(d1Res.migratedTasks.all { it.packageName == "com.async.kept" && it.keptOnDestroy })
+        assertEquals(listOf(401, 404), d1Res.destroyedTasks.map { it.taskId })
+        assertEquals("temporary_task", d1Res.destroyedTasks.first { it.taskId == 401 }.reason)
+        assertEquals("untracked_default_no_migrate", d1Res.destroyedTasks.first { it.taskId == 404 }.reason)
+        assertTrue(d1Res.skippedTasks.isEmpty())
+        assertEquals(listOf(401, 404), backend.removedTasks)
+        assertEquals(
+            listOf(
+                "move:403->0",
+                "move:402->0",
+                "remove_task:401",
+                "remove_task:404",
+                "release:$d1",
+                "restore_d0_fg:50",
+            ),
+            backend.eventLog,
+        )
+
+        // 2. 已有任务复用（moveTaskToFront）：先默认启动(false)，再以 keepTaskOnDestroy=true 复用切前台 -> 升级为保留；
+        //    之后再次默认 launch(false) 复用唤醒时不丢失保留标记
+        backend.eventLog.clear()
+        backend.removedTasks.clear()
+        val d2 = service.createVirtualDisplay("vd-reuse", 720, 1600, 320)
+        backend.displayTasks[d2] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(501, "com.google.android.apps.bard", "BardActivity", true),
+        )
+        assertTrue(service.launchAppOnDisplay("com.google.android.apps.bard", null, d2, keepTaskOnDestroy = false))
+        assertTrue(service.launchAppOnDisplay("com.google.android.apps.bard", null, d2, keepTaskOnDestroy = true))
+        assertTrue(service.launchAppOnDisplay("com.google.android.apps.bard", null, d2, keepTaskOnDestroy = false))
+        val d2Res = service.destroyVirtualDisplayWithMigrationInternal(d2)
+        assertEquals(listOf(501), d2Res.migratedTaskIds)
+        assertTrue(d2Res.destroyedTasks.isEmpty())
+
+        // 3. removeTask 失败/抛异常不阻断 destroy，且记录在 skipped_tasks；migrateTasks=false 强制全不回迁
+        backend.eventLog.clear()
+        backend.removedTasks.clear()
+        backend.removeTaskProvider = { throw SecurityException("removeTask denied") }
+        val d3 = service.createVirtualDisplay("vd-override-none", 720, 1600, 320)
+        backend.displayTasks[d3] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(601, "com.google.android.apps.bard", "BardActivity", true),
+        )
+        assertTrue(service.launchAppOnDisplay("com.google.android.apps.bard", null, d3, keepTaskOnDestroy = true))
+        val d3Res = service.destroyVirtualDisplayWithMigrationInternal(d3, migrateTasks = false)
+        assertTrue(d3Res.destroyed)
+        assertEquals(1, backend.handlesById[d3]?.releaseCount)
+        assertEquals(MuseShizukuServiceCore.MIGRATE_POLICY_NONE, d3Res.migratePolicy)
+        assertFalse(d3Res.migrationAttempted)
+        assertTrue(d3Res.migratedTaskIds.isEmpty())
+        assertTrue(d3Res.destroyedTasks.isEmpty())
+        assertEquals(listOf(601), d3Res.skippedTasks.map { it.taskId })
+        assertEquals("explicit_migrate_none", d3Res.skippedTasks.single().reason)
+        assertEquals(false, d3Res.skippedTasks.single().removeSucceeded)
+        assertTrue(d3Res.skippedTasks.single().removeError.orEmpty().contains("removeTask denied"))
+    }
+
+    @Test
+    fun `removeTaskWithServices tries IActivityTaskManager then IActivityManager and captures failures`() {
+        val removedByAtm = mutableListOf<Int>()
+        val atmOk = object {
+            @Suppress("unused")
+            fun removeTask(taskId: Int): Boolean {
+                removedByAtm += taskId
+                return true
+            }
+        }
+        val okRes = HiddenApiSupport.removeTaskWithServices(701, atmOk, null)
+        assertTrue(okRes.removed)
+        assertEquals("IActivityTaskManager.removeTask", okRes.api)
+        assertEquals(listOf(701), removedByAtm)
+
+        val atmThrows = object {
+            @Suppress("unused")
+            fun removeTask(taskId: Int): Boolean {
+                throw SecurityException("no REMOVE_TASKS")
+            }
+        }
+        val amOk = object {
+            @Suppress("unused")
+            fun removeTask(taskId: Int): Boolean = true
+        }
+        val fallbackRes = HiddenApiSupport.removeTaskWithServices(702, atmThrows, amOk)
+        assertTrue(fallbackRes.removed)
+        assertEquals("IActivityManager.removeTask", fallbackRes.api)
+
+        val bothFail = HiddenApiSupport.removeTaskWithServices(703, atmThrows, null)
+        assertFalse(bothFail.removed)
+        assertTrue(bothFail.error.orEmpty().contains("SecurityException"))
+    }
+
+    @Test
+    fun `computeVirtualDisplayFlags respects ownFocus toggle without altering other flags`() {
+        val withOwnFocus = HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        val withoutOwnFocus = HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = false) { _, fallback -> fallback }
+
+        assertEquals(HiddenApiSupport.FLAG_OWN_FOCUS, withOwnFocus and HiddenApiSupport.FLAG_OWN_FOCUS)
+        assertEquals(0, withoutOwnFocus and HiddenApiSupport.FLAG_OWN_FOCUS)
+        assertEquals(withOwnFocus and HiddenApiSupport.FLAG_OWN_FOCUS.inv(), withoutOwnFocus)
+
+        val backend = FakeVirtualDisplayBackend()
+        val service = MuseShizukuServiceCore(
+            backend = backend,
+            virtualDisplayFlagsProvider = {
+                HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+            },
+        )
+        val reportDefault = service.createVirtualDisplayWithReportInternal("vd-1", 720, 1600, 320)
+        assertTrue(reportDefault.ownFocus)
+        assertEquals(withOwnFocus, reportDefault.flags)
+        assertEquals(withOwnFocus, backend.createdSpecs[0].flags)
+
+        val reportNoOwnFocus = service.createVirtualDisplayWithReportInternal("vd-2", 720, 1600, 320, ownFocus = false)
+        assertFalse(reportNoOwnFocus.ownFocus)
+        assertEquals(withoutOwnFocus, reportNoOwnFocus.flags)
+        assertEquals(withoutOwnFocus, backend.createdSpecs[1].flags)
+    }
+
+    @Test
+    fun `restoreMainDisplayFocusWithServices evaluates all methods sequentially without aborting on error`() {
+        // 1. IWindowManager.setFocusedDisplay(0) 成功即返回
+        val wmFocusedCalls = mutableListOf<Int>()
+        val wmOk = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                wmFocusedCalls += displayId
+            }
+        }
+        val res1 = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 55,
+            display0Package = "com.tencent.mm",
+            wm = wmOk,
+            atm = null,
+            am = null,
+            focusedDisplayProbe = { 0 },
+        )
+        assertTrue(res1.attempted)
+        assertTrue(res1.restored)
+        assertFalse(res1.degraded)
+        assertEquals("IWindowManager.setFocusedDisplay(0)", res1.api)
+        assertEquals(listOf(0), wmFocusedCalls)
+        assertEquals(1, res1.attempts.size)
+
+        // 2. setFocusedDisplay 抛异常 + setFocusedRootTask 抛异常 -> 不放弃，继续尝试 setFocusedTask 并成功
+        val wmThrows = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                throw SecurityException("missing INTERNAL_SYSTEM_WINDOW for $displayId")
+            }
+        }
+        val atmChainCalls = mutableListOf<String>()
+        val atmPartial = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                atmChainCalls += "atm.setFocusedDisplay($displayId)"
+                throw SecurityException("denied")
+            }
+
+            @Suppress("unused")
+            fun setFocusedRootTask(taskId: Int) {
+                atmChainCalls += "atm.setFocusedRootTask($taskId)"
+                throw IllegalStateException("root task fail")
+            }
+
+            @Suppress("unused")
+            fun setFocusedTask(taskId: Int) {
+                atmChainCalls += "atm.setFocusedTask($taskId)"
+            }
+        }
+        val res2 = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 55,
+            display0Package = "com.tencent.mm",
+            wm = wmThrows,
+            atm = atmPartial,
+            am = null,
+            focusedDisplayProbe = null,
+        )
+        assertTrue(res2.restored)
+        assertEquals("IActivityTaskManager.setFocusedTask(55)", res2.api)
+        assertEquals(
+            listOf("atm.setFocusedDisplay(0)", "atm.setFocusedRootTask(55)", "atm.setFocusedTask(55)"),
+            atmChainCalls,
+        )
+        assertEquals(4, res2.attempts.size)
+        assertFalse(res2.attempts[0].ok)
+        assertTrue(res2.attempts[0].error.orEmpty().contains("SecurityException"))
+        assertTrue(res2.attempts[3].ok)
+
+        // 3. setFocusedDisplay 未抛异常但 probe 发现焦点仍在 display 2 -> 继续降级至 moveTaskToFront(d0Task, d0)
+        var probeDisplay = 2
+        val movedToFront = mutableListOf<Pair<Int, Int>>()
+        val amFallback = object {
+            @Suppress("unused")
+            fun moveTaskToFront(taskId: Int, flags: Int, options: android.os.Bundle?) {
+                movedToFront += taskId to flags
+                probeDisplay = 0
+            }
+        }
+        val res3 = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 77,
+            display0Package = "com.android.notes",
+            wm = wmOk,
+            atm = null,
+            am = amFallback,
+            focusedDisplayProbe = { probeDisplay },
+            optionsBundleProvider = { null },
+        )
+        assertTrue(res3.restored)
+        assertEquals("IActivityManager.moveTaskToFront(3,task=77,d0)", res3.api)
+        assertEquals(listOf(77 to 0), movedToFront)
+        assertTrue(res3.attempts.any { it.api == "IWindowManager.setFocusedDisplay(0)" && !it.ok && it.error == "focused_display_remained_2" })
+
+        // 4. 所有方法都失败且无 d0TaskId -> 返回 degraded=true，记录所有 attempts 且不抛异常
+        val res4 = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = null,
+            display0Package = null,
+            wm = wmThrows,
+            atm = null,
+            am = null,
+            focusedDisplayProbe = null,
+        )
+        assertTrue(res4.attempted)
+        assertFalse(res4.restored)
+        assertTrue(res4.degraded)
+        assertTrue(res4.attempts.any { it.skipped && it.error == "display0_foreground_task_unavailable" })
+    }
+
+    @Test
+    fun `launchAppOnDisplayWithReportInternal dispatches all focus modes, polls task appearance, handles reuse, and never blocks on restore failure`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+        }
+        val service = MuseShizukuServiceCore(
+            backend = backend,
+            virtualDisplayFlagsProvider = {
+                HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+            },
+        )
+        val displayId = service.createVirtualDisplay("vd-focus", 720, 1600, 320)
+
+        // 1. 非法 focus_mode 拒绝
+        assertThrowsWithPrefix(ErrorCodes.ERR_INVALID_PARAMS) {
+            service.launchAppOnDisplayWithReportInternal("com.coloros.calculator", null, displayId, focusMode = "unknown_mode")
+        }
+
+        // 2. 未传/空字符串默认使用 launch_behind_restore；显式 default（对照组）不启用 launch_behind 且不恢复主屏焦点
+        var nextTaskId = 800
+        backend.onLaunchAppEffect = { pkg, act, dId ->
+            backend.displayTasks.getOrPut(dId) { mutableListOf() }
+                .add(0, HiddenApiSupport.DisplayTaskRecord(++nextTaskId, pkg, act ?: "MainActivity", true))
+        }
+        val omittedRes = service.launchAppOnDisplayWithReportInternal("com.coloros.calculator", null, displayId)
+        assertTrue(omittedRes.launched)
+        assertEquals("launch_behind_restore", omittedRes.focusMode)
+        assertTrue(omittedRes.launchBehindRequested)
+        assertTrue(omittedRes.restoreAttempted)
+        assertTrue(omittedRes.restoreSucceeded)
+        assertEquals(listOf(50 to "com.tencent.mm"), backend.restoreMainFocusCalls)
+
+        val blankRes = service.launchAppOnDisplayWithReportInternal("com.coloros.calculator", null, displayId, focusMode = "   ")
+        assertTrue(blankRes.launched)
+        assertEquals("launch_behind_restore", blankRes.focusMode)
+        assertTrue(blankRes.launchBehindRequested)
+        assertTrue(blankRes.restoreAttempted)
+        assertEquals(2, backend.restoreMainFocusCalls.size)
+
+        backend.restoreMainFocusCalls.clear()
+        val explicitDefaultRes = service.launchAppOnDisplayWithReportInternal(
+            "com.coloros.calculator",
+            null,
+            displayId,
+            focusMode = "default",
+        )
+        assertTrue(explicitDefaultRes.launched)
+        assertEquals("default", explicitDefaultRes.focusMode)
+        assertFalse(explicitDefaultRes.launchBehindRequested)
+        assertFalse(explicitDefaultRes.restoreAttempted)
+        assertTrue(backend.restoreMainFocusCalls.isEmpty())
+
+        // 3. launch_behind 模式：透传 launchBehind=true，且已有任务复用同样透传 launchBehind=true
+        val behindReuse = service.launchAppOnDisplayWithReportInternal(
+            "com.coloros.calculator",
+            null,
+            displayId,
+            focusMode = "launch_behind",
+        )
+        assertTrue(behindReuse.launched)
+        assertTrue(behindReuse.taskReused)
+        assertTrue(behindReuse.launchBehindRequested)
+        assertTrue(behindReuse.launchBehindApplied)
+        assertFalse(behindReuse.restoreAttempted)
+
+        // 4. restore_main_focus 模式（冷启异步任务轮询）：延迟到第 3 次轮询任务才出现，确认后调用 restoreMainDisplayFocus
+        var pollCount = 0
+        backend.onLaunchAppEffect = null
+        backend.listDisplayTasksOverride = { dId ->
+            pollCount++
+            val base = backend.displayTasks[dId].orEmpty()
+            if (pollCount >= 3) {
+                base + HiddenApiSupport.DisplayTaskRecord(802, "com.example.async", "AsyncActivity", true)
+            } else {
+                base
+            }
+        }
+        val restoreCold = service.launchAppOnDisplayWithReportInternal(
+            "com.example.async",
+            null,
+            displayId,
+            focusMode = "restore_main_focus",
+        )
+        assertTrue(restoreCold.launched)
+        assertFalse(restoreCold.taskReused)
+        assertEquals("restore_main_focus", restoreCold.focusMode)
+        assertEquals(true, restoreCold.taskAppearanceConfirmed)
+        assertTrue((restoreCold.taskAppearanceWaitMs ?: 0L) >= 100L)
+        assertTrue(restoreCold.restoreAttempted)
+        assertTrue(restoreCold.restoreSucceeded)
+        assertFalse(restoreCold.restoreDegraded)
+        assertEquals(50, restoreCold.display0TaskIdBefore)
+        assertEquals("com.tencent.mm", restoreCold.display0PackageBefore)
+        assertEquals(listOf(50 to "com.tencent.mm"), backend.restoreMainFocusCalls)
+
+        // 5. launch_behind_restore + 恢复焦点抛异常 + launch_behind 降级 -> 不阻断 launch 成功
+        backend.listDisplayTasksOverride = null
+        backend.displayTasks[displayId]?.add(
+            HiddenApiSupport.DisplayTaskRecord(803, "com.example.combo", "ComboActivity", false),
+        )
+        backend.moveTaskToFrontOutcomeProvider = { _, _, _ ->
+            HiddenApiSupport.MoveTaskToFrontOutcome(
+                moved = true,
+                api = "IActivityTaskManager.moveTaskToFront(5)",
+                launchBehindRequested = true,
+                launchBehindApplied = false,
+                launchBehindFallback = true,
+                launchBehindError = "SecurityException:denied",
+            )
+        }
+        backend.restoreMainDisplayFocusProvider = { _, _ ->
+            throw IllegalStateException("wm binder busy")
+        }
+        val comboReuse = service.launchAppOnDisplayWithReportInternal(
+            "com.example.combo",
+            null,
+            displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(comboReuse.launched)
+        assertTrue(comboReuse.taskReused)
+        assertTrue(comboReuse.launchBehindFallback)
+        assertEquals("SecurityException:denied", comboReuse.launchBehindError)
+        assertTrue(comboReuse.restoreAttempted)
+        assertFalse(comboReuse.restoreSucceeded)
+        assertTrue(comboReuse.restoreDegraded)
+        assertTrue(comboReuse.restoreError.orEmpty().contains("wm binder busy"))
     }
 
     private fun assertThrowsWithPrefix(expectedPrefix: String, block: () -> Unit) {
