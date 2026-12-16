@@ -33,6 +33,9 @@ pairs your phone, and smoke-tests it. You only provide a small VPS
 and tap the permission grants on your phone. No AI agent handy?
 Manual steps are in [Quick start](#quick-start-10-minutes) below.
 
+Installed but not sure what to set or ask? See
+[After install: settings & first tasks](docs/usage.md).
+
 ## Why WishGhost
 
 - **Virtual display**: agents work backstage without dismissing your

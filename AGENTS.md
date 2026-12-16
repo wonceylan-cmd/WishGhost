@@ -84,6 +84,10 @@ Do the work yourself; only stop for the human checkpoints marked
 - Shizuku not ready: Shizuku must be running and WishGhost granted;
   after a phone reboot Shizuku may need re-activation by the human.
 
+After the smoke test, walk the human through `docs/usage.md`
+(settings checklist, first tasks, safety settings) instead of
+leaving them to figure it out alone.
+
 Report back to the human with: relay address (host only, no
 tokens), APK version + verified SHA-256, checkup result, and the
 smoke-test outcome.
