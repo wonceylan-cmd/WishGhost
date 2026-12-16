@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/banner.png" alt="WishGhost — AI Agent Executor for Android" width="100%"></p>
+
 # WishGhost — AI Agent Executor for Android 👻
 
 **English** | [简体中文](README.zh-CN.md)
