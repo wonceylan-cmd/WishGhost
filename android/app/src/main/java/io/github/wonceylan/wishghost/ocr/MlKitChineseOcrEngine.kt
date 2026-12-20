@@ -20,25 +20,30 @@ import java.util.concurrent.TimeUnit
  */
 class MlKitChineseOcrEngine(
     private val timeoutMs: Long = DEFAULT_RECOGNIZE_TIMEOUT_MS,
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val maxInputWidthPx: Int = OcrCoordinateMapper.DEFAULT_MAX_INPUT_WIDTH_PX,
+    nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    recognizerFactory: () -> TextRecognizer = {
+        TextRecognition.getClient(
+            ChineseTextRecognizerOptions.Builder().build(),
+        )
+    },
 ) : OnDeviceOcrEngine {
 
     override val engineName: String = ENGINE_NAME
 
     override val isAvailable: Boolean = true
 
-    @Volatile
-    private var cachedRecognizer: TextRecognizer? = null
-
-    private fun getOrCreateRecognizer(): TextRecognizer {
-        return cachedRecognizer ?: synchronized(this) {
-            cachedRecognizer ?: TextRecognition.getClient(
-                ChineseTextRecognizerOptions.Builder().build(),
-            ).also { cachedRecognizer = it }
-        }
-    }
+    private val recognizerLease = IdleResourceLease(
+        idleTimeoutMs = idleTimeoutMs,
+        factory = recognizerFactory,
+        closer = { recognizer -> runCatching { recognizer.close() } },
+        nowMsProvider = nowMsProvider,
+    )
 
     override fun recognize(frame: OcrImageFrame): OcrRecognitionResult {
         var decodedBitmap: Bitmap? = null
+        var scaledBitmap: Bitmap? = null
         val targetBitmap: Bitmap? = when {
             frame.androidBitmap is Bitmap -> frame.androidBitmap
             frame.jpegBytes != null && frame.jpegBytes.isNotEmpty() -> {
@@ -55,9 +60,34 @@ class MlKitChineseOcrEngine(
             )
         }
 
+        var acquired = false
         return try {
-            val inputImage = InputImage.fromBitmap(targetBitmap, 0)
-            val recognizer = getOrCreateRecognizer()
+            val origW = targetBitmap.width.coerceAtLeast(1)
+            val origH = targetBitmap.height.coerceAtLeast(1)
+            val (scaledW, scaledH) = OcrCoordinateMapper.computeScaledDimensions(
+                srcWidth = origW,
+                srcHeight = origH,
+                maxWidth = maxInputWidthPx,
+            )
+            val recognitionBitmap = if (scaledW < origW) {
+                val created = runCatching {
+                    Bitmap.createScaledBitmap(targetBitmap, scaledW, scaledH, true)
+                }.getOrNull()
+                if (created != null && created !== targetBitmap) {
+                    scaledBitmap = created
+                    created
+                } else {
+                    targetBitmap
+                }
+            } else {
+                targetBitmap
+            }
+            val recW = recognitionBitmap.width.coerceAtLeast(1)
+            val recH = recognitionBitmap.height.coerceAtLeast(1)
+
+            val inputImage = InputImage.fromBitmap(recognitionBitmap, 0)
+            val recognizer = recognizerLease.acquire()
+            acquired = true
             val visionText = Tasks.await(
                 recognizer.process(inputImage),
                 timeoutMs.coerceIn(1_000L, MAX_RECOGNIZE_TIMEOUT_MS),
@@ -72,15 +102,27 @@ class MlKitChineseOcrEngine(
                         val rect = line.boundingBox ?: continue
                         val text = line.text.trim()
                         if (text.isEmpty()) continue
+                        val rawBounds = UiBounds(
+                            left = rect.left,
+                            top = rect.top,
+                            right = rect.right,
+                            bottom = rect.bottom,
+                        )
+                        val mappedBack = if (recW != origW || recH != origH) {
+                            OcrCoordinateMapper.mapBounds(
+                                raw = rawBounds,
+                                frameWidth = recW,
+                                frameHeight = recH,
+                                displayWidth = origW,
+                                displayHeight = origH,
+                            )
+                        } else {
+                            rawBounds
+                        }
                         rawBlocks.add(
                             OcrRawBlock(
                                 text = text,
-                                bounds = UiBounds(
-                                    left = rect.left,
-                                    top = rect.top,
-                                    right = rect.right,
-                                    bottom = rect.bottom,
-                                ),
+                                bounds = mappedBack,
                                 confidence = line.confidence,
                             ),
                         )
@@ -89,15 +131,27 @@ class MlKitChineseOcrEngine(
                     val rect = block.boundingBox ?: continue
                     val text = block.text.trim()
                     if (text.isEmpty()) continue
+                    val rawBounds = UiBounds(
+                        left = rect.left,
+                        top = rect.top,
+                        right = rect.right,
+                        bottom = rect.bottom,
+                    )
+                    val mappedBack = if (recW != origW || recH != origH) {
+                        OcrCoordinateMapper.mapBounds(
+                            raw = rawBounds,
+                            frameWidth = recW,
+                            frameHeight = recH,
+                            displayWidth = origW,
+                            displayHeight = origH,
+                        )
+                    } else {
+                        rawBounds
+                    }
                     rawBlocks.add(
                         OcrRawBlock(
                             text = text,
-                            bounds = UiBounds(
-                                left = rect.left,
-                                top = rect.top,
-                                right = rect.right,
-                                bottom = rect.bottom,
-                            ),
+                            bounds = mappedBack,
                         ),
                     )
                 }
@@ -113,6 +167,12 @@ class MlKitChineseOcrEngine(
                 message = "端侧 ML Kit OCR 识别失败：${e.javaClass.simpleName}",
             )
         } finally {
+            if (acquired) {
+                recognizerLease.release()
+            }
+            if (scaledBitmap != null && !scaledBitmap.isRecycled) {
+                runCatching { scaledBitmap.recycle() }
+            }
             if (decodedBitmap != null && !decodedBitmap.isRecycled) {
                 runCatching { decodedBitmap.recycle() }
             }
@@ -120,15 +180,13 @@ class MlKitChineseOcrEngine(
     }
 
     fun close() {
-        synchronized(this) {
-            runCatching { cachedRecognizer?.close() }
-            cachedRecognizer = null
-        }
+        recognizerLease.close(shutdownScheduler = true)
     }
 
     companion object {
         const val ENGINE_NAME = "mlkit-chinese-ondevice"
         const val DEFAULT_RECOGNIZE_TIMEOUT_MS = 8_000L
         const val MAX_RECOGNIZE_TIMEOUT_MS = 30_000L
+        const val DEFAULT_IDLE_TIMEOUT_MS = IdleResourceLease.DEFAULT_IDLE_TIMEOUT_MS
     }
 }

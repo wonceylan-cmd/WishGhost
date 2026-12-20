@@ -330,6 +330,12 @@ class SensitiveSessionGrantManager(
         before - grants.size
     }
 
+    fun invalidateVirtualDisplays(): Int = synchronized(lock) {
+        val before = grants.size
+        grants.keys.removeIf { it.displayId > 0 }
+        before - grants.size
+    }
+
     fun clearAll(): Int = synchronized(lock) {
         val count = grants.size
         grants.clear()
@@ -727,6 +733,19 @@ class SensitiveConfirmationGate(
                 ErrorCodes.OK,
                 false,
                 "虚拟屏 display_id=$displayId 销毁，已失效 $cleared 项会话级敏感授权",
+            )
+        }
+        return cleared
+    }
+
+    fun invalidateVirtualDisplaySessions(reason: String): Int {
+        val cleared = sessionGrantManager?.invalidateVirtualDisplays() ?: 0
+        if (cleared > 0) {
+            auditLogger?.invoke(
+                "confirm.session.clear",
+                ErrorCodes.OK,
+                false,
+                "虚拟屏会话已清理，失效 $cleared 项会话级敏感授权（reason=$reason）",
             )
         }
         return cleared

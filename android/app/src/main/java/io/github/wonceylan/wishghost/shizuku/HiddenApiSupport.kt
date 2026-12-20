@@ -9,6 +9,7 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import android.view.InputDevice
 import android.view.InputEvent
 import android.view.KeyCharacterMap
@@ -18,7 +19,10 @@ import io.github.wonceylan.wishghost.guard.ErrorCodes
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.lsposed.hiddenapibypass.HiddenApiBypass
+import java.lang.reflect.Field
 import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -34,7 +38,17 @@ object HiddenApiSupport {
     const val DISPLAY_IME_POLICY_LOCAL = 0
     const val DISPLAY_IME_POLICY_FALLBACK_DISPLAY = 1
     const val DISPLAY_IME_POLICY_HIDE = 2
+    const val IME_POLICY_MODE_LOCAL = "local"
+    const val IME_POLICY_MODE_HIDE = "hide"
+    const val DEFAULT_VIRTUAL_DISPLAY_IME_POLICY = DISPLAY_IME_POLICY_LOCAL
+    const val DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE = IME_POLICY_MODE_LOCAL
+    // android.app.ActivityManager.MOVE_TASK_NO_USER_ACTION (0x00000002)：
+    // 切换虚拟屏任务栈顶时不向当前焦点屏（Display 0）派发 onUserLeaveHint 等用户离开事件。
+    internal const val MOVE_TASK_NO_USER_ACTION = 0x00000002
+    internal const val DEFAULT_FOCUS_BOUNCE_SETTLE_MS = 40L
     private const val DEFAULT_TASK_QUERY_LIMIT = 50
+    private const val BINDER_DUMP_MAX_BYTES = 64 * 1024
+    private const val BINDER_DUMP_TIMEOUT_MS = 250L
 
     data class DisplayForegroundWindow(
         val packageName: String?,
@@ -88,6 +102,8 @@ object HiddenApiSupport {
         val applied: Boolean,
         val policy: Int? = null,
         val policyName: String? = null,
+        val requestedPolicy: Int? = null,
+        val requestedPolicyName: String? = null,
         val degraded: Boolean = false,
         val fallbackApplied: Boolean = false,
         val api: String? = null,
@@ -141,7 +157,340 @@ object HiddenApiSupport {
         val focusedDisplayIdBefore: Int? = null,
         val focusedDisplayIdAfter: Int? = null,
         val attempts: List<FocusRestoreAttempt> = emptyList(),
+        val imeHealthyAfter: Boolean? = null,
+        val imeConnectionHealthyAfter: Boolean? = null,
+        val imeInputShownPreserved: Boolean? = null,
+        val imeDesyncDetected: Boolean = false,
+        val imeInputShownAfter: Boolean? = null,
     )
+
+    @Serializable
+    data class FocusBounceAttempt(
+        val strategy: String,
+        @SerialName("away_ok") val awayOk: Boolean,
+        @SerialName("back_ok") val backOk: Boolean,
+        @SerialName("away_api") val awayApi: String? = null,
+        @SerialName("back_api") val backApi: String? = null,
+        @SerialName("away_error") val awayError: String? = null,
+        @SerialName("back_error") val backError: String? = null,
+        @SerialName("focused_display_during_bounce") val focusedDisplayDuringBounce: Int? = null,
+        @SerialName("focused_display_id_after") val focusedDisplayIdAfter: Int? = null,
+        @SerialName("ime_display_id_after") val imeDisplayIdAfter: Int? = null,
+    )
+
+    data class ImeBindingRecoveryOutcome(
+        val virtualDisplayId: Int,
+        val attempted: Boolean,
+        val recovered: Boolean,
+        val degraded: Boolean,
+        val triggerReason: String? = null,
+        val regularRestoreAttempted: Boolean = false,
+        val regularRestoreSucceeded: Boolean = false,
+        val regularRestoreOutcome: FocusRestoreOutcome? = null,
+        val bounceTriggered: Boolean = false,
+        val bounceTriggerReason: String? = null,
+        val bounceSucceeded: Boolean = false,
+        val bounceStrategy: String? = null,
+        val bounceError: String? = null,
+        val bounceAttempts: List<FocusBounceAttempt> = emptyList(),
+        val skippedReason: String? = null,
+        val stateBefore: MainDisplayFocusAndImeState? = null,
+        val stateAfter: MainDisplayFocusAndImeState? = null,
+    )
+
+    data class FocusedRootTaskRecord(
+        val taskId: Int,
+        val displayId: Int?,
+        val packageName: String?,
+    )
+
+    data class ImeFocusSnapshot(
+        val imeDisplayId: Int? = null,
+        val imeFocusedWindowPackage: String? = null,
+        val imeFocusedWindowPresent: Boolean? = null,
+        val imeBoundToMethod: Boolean? = null,
+        val imeInputShown: Boolean? = null,
+        val imeShowRequested: Boolean? = null,
+    ) {
+        val hasAnySignal: Boolean
+            get() = imeDisplayId != null ||
+                imeFocusedWindowPackage != null ||
+                imeFocusedWindowPresent != null ||
+                imeBoundToMethod != null ||
+                imeInputShown != null ||
+                imeShowRequested != null
+    }
+
+    data class MainDisplayFocusAndImeState(
+        val focusedDisplayId: Int? = null,
+        val focusedRootTaskId: Int? = null,
+        val focusedRootTaskDisplayId: Int? = null,
+        val focusedRootTaskPackage: String? = null,
+        val focusedWindowPackage: String? = null,
+        val ime: ImeFocusSnapshot? = null,
+    ) {
+        val hasAnySignal: Boolean
+            get() = focusedDisplayId != null ||
+                focusedRootTaskId != null ||
+                focusedRootTaskDisplayId != null ||
+                focusedWindowPackage != null ||
+                ime?.hasAnySignal == true
+    }
+
+    data class MainDisplayFocusEvaluation(
+        val healthy: Boolean,
+        val driftDetected: Boolean,
+        val imeDesynced: Boolean,
+        val reason: String? = null,
+        val focusDrifted: Boolean = false,
+        val imeConnectionDesynced: Boolean = false,
+        val imeInputShownHidden: Boolean = false,
+        val focusReasons: List<String> = emptyList(),
+        val imeReasons: List<String> = emptyList(),
+    )
+
+    /**
+     * 纯 JVM 可测试的 InputMethodManagerService dump 解析器：
+     * 提取 IMMS 当前绑定的客户端 displayId、mCurFocusedWindow 包名/存在性、mBoundToMethod、mInputShown。
+     * 用于在 focusedDisplayId == 0 时识别「显示焦点仍在主屏但 IME 连接/窗口焦点已失步」的隐蔽场景。
+     */
+    internal object InputMethodDumpParser {
+        private val USER_HEADER_REGEX = Regex("""^\s*User\s+#(\d+):""")
+        private val DISPLAY_ID_REGEX = Regex("""(?:mSelfReportedDisplayId|displayId)=(\d+)""")
+        private val WINDOW_PKG_USER_REGEX = Regex("""Window\{[^}]*\bu\d+\s+([^\s/}]+)""")
+        private val WINDOW_PKG_FALLBACK_REGEX = Regex("""Window\{[^}]*\s([^\s/{}]+)/""")
+        private val EDITOR_PKG_REGEX = Regex("""packageName=([^\s,}]+)""")
+
+        fun parse(dumpOutput: String, currentUserId: Int = 0): ImeFocusSnapshot? {
+            if (dumpOutput.isBlank()) return null
+
+            var imeDisplayIdFromFocusedClient: Int? = null
+            var imeDisplayIdFromCurClient: Int? = null
+            var imeFocusedWindowPackage: String? = null
+            var imeFocusedWindowPresent: Boolean? = null
+            var editorInfoPackage: String? = null
+            var imeBoundToMethod: Boolean? = null
+            var imeInputShown: Boolean? = null
+            var imeShowRequested: Boolean? = null
+
+            var activeUserSection: Int? = null
+            var seenTargetUser = false
+
+            for (rawLine in dumpOutput.lineSequence()) {
+                val userMatch = USER_HEADER_REGEX.find(rawLine)
+                if (userMatch != null) {
+                    val userId = userMatch.groupValues[1].toIntOrNull()
+                    if (seenTargetUser && userId != currentUserId) {
+                        break
+                    }
+                    activeUserSection = userId
+                    if (userId == currentUserId) {
+                        seenTargetUser = true
+                    }
+                    continue
+                }
+                if (activeUserSection != null && activeUserSection != currentUserId) {
+                    continue
+                }
+
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+
+                if (line.contains("mCurFocusedWindowClient=") || line.contains("curFocusedWindowClient=")) {
+                    val after = line.substringAfter("FocusedWindowClient=").trim()
+                    if (after.startsWith("null")) {
+                        if (imeDisplayIdFromFocusedClient == null) {
+                            // null client means no focused client
+                        }
+                    } else {
+                        DISPLAY_ID_REGEX.find(after)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                            imeDisplayIdFromFocusedClient = it
+                        }
+                    }
+                }
+                if (line.contains("mCurClient=") || line.contains("curClient=")) {
+                    val after = if (line.contains("mCurClient=")) {
+                        line.substringAfter("mCurClient=")
+                    } else {
+                        line.substringAfter("curClient=")
+                    }.trim()
+                    DISPLAY_ID_REGEX.find(after)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                        imeDisplayIdFromCurClient = it
+                    }
+                }
+                if (line.contains("mCurFocusedWindow=") || line.contains("curFocusedWindow=")) {
+                    val after = if (line.contains("mCurFocusedWindow=")) {
+                        line.substringAfter("mCurFocusedWindow=")
+                    } else {
+                        line.substringAfter("curFocusedWindow=")
+                    }.trim()
+                    if (after.startsWith("null")) {
+                        imeFocusedWindowPresent = false
+                        imeFocusedWindowPackage = null
+                    } else if (after.contains("Window{")) {
+                        imeFocusedWindowPresent = true
+                        imeFocusedWindowPackage = extractWindowPackage(after)
+                    }
+                }
+                if (line.contains("mCurAttribute=") || line.contains("mCurEditorInfo=") || line.contains("curEditorInfo=")) {
+                    EDITOR_PKG_REGEX.find(line)?.groupValues?.getOrNull(1)?.let { pkg ->
+                        if (pkg != "null") {
+                            editorInfoPackage = pkg
+                        }
+                    }
+                }
+                extractBooleanFlag(line, "mBoundToMethod=", "boundToMethod=")?.let {
+                    imeBoundToMethod = it
+                }
+                extractBooleanFlag(line, "mInputShown=", "inputShown=")?.let {
+                    imeInputShown = it
+                }
+                extractBooleanFlag(line, "mShowRequested=", "showRequested=")?.let {
+                    imeShowRequested = it
+                }
+            }
+
+            val resolvedDisplayId = imeDisplayIdFromFocusedClient ?: imeDisplayIdFromCurClient
+            val resolvedWindowPkg = imeFocusedWindowPackage
+                ?: if (imeFocusedWindowPresent == true) editorInfoPackage else null
+
+            val snapshot = ImeFocusSnapshot(
+                imeDisplayId = resolvedDisplayId,
+                imeFocusedWindowPackage = resolvedWindowPkg,
+                imeFocusedWindowPresent = imeFocusedWindowPresent,
+                imeBoundToMethod = imeBoundToMethod,
+                imeInputShown = imeInputShown,
+                imeShowRequested = imeShowRequested,
+            )
+            return snapshot.takeIf { it.hasAnySignal }
+        }
+
+        private fun extractWindowPackage(windowDesc: String): String? {
+            val fromUserToken = WINDOW_PKG_USER_REGEX.find(windowDesc)?.groupValues?.getOrNull(1)
+            if (!fromUserToken.isNullOrBlank()) return fromUserToken
+            return WINDOW_PKG_FALLBACK_REGEX.find(windowDesc)?.groupValues?.getOrNull(1)
+        }
+
+        private fun extractBooleanFlag(line: String, vararg prefixes: String): Boolean? {
+            for (prefix in prefixes) {
+                val idx = line.indexOf(prefix)
+                if (idx >= 0) {
+                    val valuePart = line.substring(idx + prefix.length).trimStart()
+                    return when {
+                        valuePart.startsWith("true") -> true
+                        valuePart.startsWith("false") -> false
+                        else -> null
+                    }
+                }
+            }
+            return null
+        }
+    }
+
+    fun computeImeInputShownPreserved(before: Boolean?, after: Boolean?): Boolean? {
+        if (before == null || after == null) return null
+        return if (before) after else true
+    }
+
+    /**
+     * 综合评估主屏 Display 0 焦点与 IME 连接/窗口焦点健康度（纯 JVM 可测）：
+     * - 不仅检查 focusedDisplayId == 0，还校验：
+     *   1. ATMS focusedRootTask 是否仍在 Display 0 / 预期 d0TaskId；
+     *   2. WM focusedWindowPackage 是否仍在预期主屏应用；
+     *   3. IMMS 客户端 displayId 是否仍在 Display 0、mCurFocusedWindow 是否丢失或漂移、mBoundToMethod 是否断开；
+     *   4. 焦点异常与 IME 异常分别汇总，不因焦点已漂移而提前 return 跳过 IME 检查；
+     *   5. 当 strictImeInputShownCheck=true 时，若基线原本处于软键盘弹出状态 (imeInputShown==true) 而当前变为 false，
+     *      判定为 IME 失步，防止 focusedDisplayId==0 时提前返回跳过任务级焦点修复，也不掩盖键盘收起。
+     */
+    fun evaluateMainDisplayFocusAndIme(
+        current: MainDisplayFocusAndImeState,
+        baseline: MainDisplayFocusAndImeState? = null,
+        expectedDisplay0TaskId: Int? = null,
+        expectedDisplay0Package: String? = null,
+        strictImeInputShownCheck: Boolean = false,
+    ): MainDisplayFocusEvaluation {
+        val focusReasons = mutableListOf<String>()
+        if (current.focusedDisplayId != null && current.focusedDisplayId != DEFAULT_DISPLAY_ID) {
+            focusReasons += "focused_display_remained_${current.focusedDisplayId}"
+        }
+        if (current.focusedRootTaskDisplayId != null && current.focusedRootTaskDisplayId != DEFAULT_DISPLAY_ID) {
+            focusReasons += "focused_root_task_display_${current.focusedRootTaskDisplayId}"
+        }
+        val validExpectedTaskId = expectedDisplay0TaskId?.takeIf { it > 0 }
+        if (validExpectedTaskId != null &&
+            current.focusedRootTaskId != null &&
+            current.focusedRootTaskId != validExpectedTaskId
+        ) {
+            focusReasons += "focused_root_task_mismatch(expected=$validExpectedTaskId,actual=${current.focusedRootTaskId})"
+        }
+        val cleanExpectedPkg = expectedDisplay0Package?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanExpectedPkg != null &&
+            !current.focusedWindowPackage.isNullOrBlank() &&
+            !current.focusedWindowPackage.equals(cleanExpectedPkg, ignoreCase = true)
+        ) {
+            focusReasons += "focused_window_mismatch(expected=$cleanExpectedPkg,actual=${current.focusedWindowPackage})"
+        }
+
+        val imeConnectionReasons = mutableListOf<String>()
+        var imeInputShownHidden = false
+        val curIme = current.ime
+        val baseIme = baseline?.ime
+        val resolvedExpectedPkg = cleanExpectedPkg
+            ?: baseIme?.imeFocusedWindowPackage?.trim()?.takeIf { it.isNotEmpty() }
+        if (curIme != null) {
+            if (curIme.imeDisplayId != null && curIme.imeDisplayId != DEFAULT_DISPLAY_ID) {
+                imeConnectionReasons += "ime_client_on_display_${curIme.imeDisplayId}"
+            }
+            if (baseIme?.imeFocusedWindowPresent == true && curIme.imeFocusedWindowPresent == false) {
+                imeConnectionReasons += "ime_focused_window_lost"
+            }
+            if (resolvedExpectedPkg != null &&
+                !curIme.imeFocusedWindowPackage.isNullOrBlank() &&
+                !curIme.imeFocusedWindowPackage.equals(resolvedExpectedPkg, ignoreCase = true)
+            ) {
+                imeConnectionReasons += "ime_focused_window_mismatch(expected=$resolvedExpectedPkg,actual=${curIme.imeFocusedWindowPackage})"
+            }
+            if ((baseIme?.imeBoundToMethod == true || baseIme?.imeFocusedWindowPresent == true) &&
+                curIme.imeBoundToMethod == false
+            ) {
+                imeConnectionReasons += "ime_unbound_from_method"
+            }
+            if (baseIme?.imeInputShown == true && curIme.imeInputShown == false) {
+                imeInputShownHidden = true
+            }
+        }
+
+        val imeReasons = ArrayList<String>(imeConnectionReasons.size + 1).apply {
+            addAll(imeConnectionReasons)
+            if (strictImeInputShownCheck && imeInputShownHidden) {
+                add("ime_input_hidden_after_baseline_shown")
+            }
+        }
+
+        val focusDrifted = focusReasons.isNotEmpty()
+        val imeConnectionDesynced = imeConnectionReasons.isNotEmpty()
+        val imeDesynced = imeReasons.isNotEmpty()
+        val driftDetected = focusDrifted || imeDesynced
+        val reason = when {
+            focusReasons.isNotEmpty() && imeReasons.isNotEmpty() ->
+                "${focusReasons.first()}; ${imeReasons.first()}"
+            focusReasons.isNotEmpty() -> focusReasons.first()
+            imeReasons.isNotEmpty() -> imeReasons.first()
+            else -> null
+        }
+
+        return MainDisplayFocusEvaluation(
+            healthy = !driftDetected,
+            driftDetected = driftDetected,
+            imeDesynced = imeDesynced,
+            reason = reason,
+            focusDrifted = focusDrifted,
+            imeConnectionDesynced = imeConnectionDesynced,
+            imeInputShownHidden = imeInputShownHidden,
+            focusReasons = focusReasons,
+            imeReasons = imeReasons,
+        )
+    }
 
     // android.view.Display.STATE_* 常量值，避免纯 JVM 单测直接触发 Android stub
     internal const val DISPLAY_STATE_UNKNOWN = 0
@@ -231,16 +580,44 @@ object HiddenApiSupport {
         }.getOrDefault(fallbackValue)
     }
 
+    fun normalizeImePolicyMode(raw: String?): String? {
+        if (raw == null) return DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE
+        val cleaned = raw.trim().lowercase()
+        if (cleaned.isEmpty()) return DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE
+        return when (cleaned) {
+            IME_POLICY_MODE_LOCAL, IME_POLICY_MODE_HIDE -> cleaned
+            else -> null
+        }
+    }
+
+    fun imePolicyValueForMode(mode: String): Int = when (mode) {
+        IME_POLICY_MODE_HIDE -> DISPLAY_IME_POLICY_HIDE
+        else -> DISPLAY_IME_POLICY_LOCAL
+    }
+
+    fun imePolicyNameForValue(policy: Int): String = when (policy) {
+        DISPLAY_IME_POLICY_LOCAL -> "LOCAL"
+        DISPLAY_IME_POLICY_FALLBACK_DISPLAY -> "FALLBACK_DISPLAY"
+        DISPLAY_IME_POLICY_HIDE -> "HIDE"
+        else -> "UNKNOWN($policy)"
+    }
+
     /**
-     * 将虚拟屏 IME 策略设为 DISPLAY_IME_POLICY_HIDE (2)，彻底禁止虚拟屏聚焦时输入法在主屏或虚拟屏弹出；
-     * 仅当目标 ROM 明确拒绝 HIDE(2)（例如 IllegalArgumentException）时，才尝试降级到 DISPLAY_IME_POLICY_LOCAL (0)。
+     * 将虚拟屏 IME 策略设为可配置的默认策略（v0.4.24 起默认 DISPLAY_IME_POLICY_LOCAL (0)，
+     * 为虚拟屏建立独立 IME 上下文以从源头隔离虚拟屏填字对主屏 InputConnection 的污染；保留 HIDE (2) 可切换回退）。
+     * 仅当目标 ROM 明确拒绝首选策略（IllegalArgumentException）时，才尝试降级到备选策略；
      * 成功、降级、失败与异常详情均结构化返回并进入日志/诊断字段，绝不静默吞掉。
-     * 注：display.input 走无障碍 ACTION_SET_TEXT（失败回退剪贴板粘贴），不依赖软键盘。
      */
-    fun setDisplayImePolicyForVirtualDisplay(displayId: Int): DisplayImePolicyOutcome {
+    fun setDisplayImePolicyForVirtualDisplay(
+        displayId: Int,
+        preferredPolicy: Int = DEFAULT_VIRTUAL_DISPLAY_IME_POLICY,
+    ): DisplayImePolicyOutcome {
+        val requestedName = imePolicyNameForValue(preferredPolicy)
         if (displayId <= DEFAULT_DISPLAY_ID) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = preferredPolicy,
+                requestedPolicyName = requestedName,
                 degraded = true,
                 error = "invalid_display_id:$displayId",
             )
@@ -248,6 +625,8 @@ object HiddenApiSupport {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = preferredPolicy,
+                requestedPolicyName = requestedName,
                 degraded = true,
                 error = "sdk_below_r:${Build.VERSION.SDK_INT}",
             )
@@ -260,6 +639,8 @@ object HiddenApiSupport {
             val unwrapped = (t as? InvocationTargetException)?.targetException ?: t
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = preferredPolicy,
+                requestedPolicyName = requestedName,
                 degraded = true,
                 error = "getWindowManagerService_failed:${unwrapped.javaClass.simpleName}:${unwrapped.message ?: "unknown"}",
             )
@@ -268,6 +649,7 @@ object HiddenApiSupport {
             displayId = displayId,
             wm = wm,
             sdkInt = Build.VERSION.SDK_INT,
+            preferredPolicy = preferredPolicy,
             policyFieldResolver = ::resolveWindowManagerImePolicy,
         )
     }
@@ -282,11 +664,25 @@ object HiddenApiSupport {
         displayId: Int,
         wm: Any?,
         sdkInt: Int = Build.VERSION_CODES.R,
+        preferredPolicy: Int = DEFAULT_VIRTUAL_DISPLAY_IME_POLICY,
         policyFieldResolver: (fieldName: String, fallbackValue: Int) -> Int = { _, fallback -> fallback },
     ): DisplayImePolicyOutcome {
+        val useHidePrimary = preferredPolicy == DISPLAY_IME_POLICY_HIDE
+        val primaryFieldName = if (useHidePrimary) "DISPLAY_IME_POLICY_HIDE" else "DISPLAY_IME_POLICY_LOCAL"
+        val primaryDefault = if (useHidePrimary) DISPLAY_IME_POLICY_HIDE else DISPLAY_IME_POLICY_LOCAL
+        val primaryName = if (useHidePrimary) "HIDE" else "LOCAL"
+        val fallbackFieldName = if (useHidePrimary) "DISPLAY_IME_POLICY_LOCAL" else "DISPLAY_IME_POLICY_HIDE"
+        val fallbackDefault = if (useHidePrimary) DISPLAY_IME_POLICY_LOCAL else DISPLAY_IME_POLICY_HIDE
+        val fallbackName = if (useHidePrimary) "LOCAL" else "HIDE"
+        val primaryTag = primaryName.lowercase()
+        val fallbackTag = fallbackName.lowercase()
+        val requestedPolicyVal = policyFieldResolver(primaryFieldName, primaryDefault)
+
         if (displayId <= DEFAULT_DISPLAY_ID) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = true,
                 error = "invalid_display_id:$displayId",
             )
@@ -294,6 +690,8 @@ object HiddenApiSupport {
         if (sdkInt < Build.VERSION_CODES.R) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = true,
                 error = "sdk_below_r:$sdkInt",
             )
@@ -301,6 +699,8 @@ object HiddenApiSupport {
         if (wm == null) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = true,
                 error = "window_manager_service_null",
             )
@@ -315,14 +715,15 @@ object HiddenApiSupport {
         } catch (t: Throwable) {
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = true,
                 error = "setDisplayImePolicy_method_unavailable:${t.javaClass.simpleName}:${t.message ?: "unknown"}",
             )
         }
 
-        val hidePolicy = policyFieldResolver("DISPLAY_IME_POLICY_HIDE", DISPLAY_IME_POLICY_HIDE)
         val primaryErr = try {
-            invokeUnwrapped(method, wm, arrayOf(displayId, hidePolicy))
+            invokeUnwrapped(method, wm, arrayOf(displayId, requestedPolicyVal))
             null
         } catch (t: Throwable) {
             t
@@ -330,19 +731,21 @@ object HiddenApiSupport {
         if (primaryErr == null) {
             return DisplayImePolicyOutcome(
                 applied = true,
-                policy = hidePolicy,
-                policyName = "HIDE",
+                policy = requestedPolicyVal,
+                policyName = primaryName,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = false,
                 fallbackApplied = false,
-                api = "IWindowManager.setDisplayImePolicy(HIDE)",
+                api = "IWindowManager.setDisplayImePolicy($primaryName)",
             )
         }
 
         val primaryReason = "${primaryErr.javaClass.simpleName}:${primaryErr.message ?: "unknown"}"
         if (primaryErr is IllegalArgumentException) {
-            val localPolicy = policyFieldResolver("DISPLAY_IME_POLICY_LOCAL", DISPLAY_IME_POLICY_LOCAL)
+            val fallbackPolicyVal = policyFieldResolver(fallbackFieldName, fallbackDefault)
             val fallbackErr = try {
-                invokeUnwrapped(method, wm, arrayOf(displayId, localPolicy))
+                invokeUnwrapped(method, wm, arrayOf(displayId, fallbackPolicyVal))
                 null
             } catch (t: Throwable) {
                 t
@@ -350,30 +753,36 @@ object HiddenApiSupport {
             if (fallbackErr == null) {
                 return DisplayImePolicyOutcome(
                     applied = true,
-                    policy = localPolicy,
-                    policyName = "LOCAL",
+                    policy = fallbackPolicyVal,
+                    policyName = fallbackName,
+                    requestedPolicy = requestedPolicyVal,
+                    requestedPolicyName = primaryName,
                     degraded = true,
                     fallbackApplied = true,
-                    api = "IWindowManager.setDisplayImePolicy(LOCAL)",
-                    error = "hide_rejected($primaryReason); fallback_to_local_ok",
+                    api = "IWindowManager.setDisplayImePolicy($fallbackName)",
+                    error = "${primaryTag}_rejected($primaryReason); fallback_to_${fallbackTag}_ok",
                 )
             }
             val fallbackReason = "${fallbackErr.javaClass.simpleName}:${fallbackErr.message ?: "unknown"}"
             return DisplayImePolicyOutcome(
                 applied = false,
+                requestedPolicy = requestedPolicyVal,
+                requestedPolicyName = primaryName,
                 degraded = true,
                 fallbackApplied = false,
                 api = "IWindowManager.setDisplayImePolicy",
-                error = "hide_failed($primaryReason); local_fallback_failed($fallbackReason)",
+                error = "${primaryTag}_failed($primaryReason); ${fallbackTag}_fallback_failed($fallbackReason)",
             )
         }
 
         return DisplayImePolicyOutcome(
             applied = false,
+            requestedPolicy = requestedPolicyVal,
+            requestedPolicyName = primaryName,
             degraded = true,
             fallbackApplied = false,
             api = "IWindowManager.setDisplayImePolicy",
-            error = "hide_failed($primaryReason)",
+            error = "${primaryTag}_failed($primaryReason)",
         )
     }
 
@@ -957,23 +1366,20 @@ object HiddenApiSupport {
     }
 
     /**
-     * 尝试恢复主屏 Display 0 焦点（供 display.launch focus_mode="restore_main_focus"/"launch_behind_restore" 调用）。
+     * 尝试恢复主屏 Display 0 焦点与 IME 窗口连接（供 display.launch / display.destroy 调用）。
      *
-     * 依次评估：
-     * 1. IWindowManager.setFocusedDisplay(0)
-     * 2. IActivityTaskManager.setFocusedDisplay(0)
-     * 3. IActivityTaskManager.setFocusedRootTask(d0TaskId)
-     * 4. IActivityTaskManager.setFocusedTask(d0TaskId)
-     * 5. IActivityManager.setFocusedTask(d0TaskId)
-     * 6. IActivityTaskManager.moveTaskToFront(d0TaskId, displayId=0)（仅操作已有 taskId，不触发 startActivityFromRecents，避免误拉新任务）
-     * 7. IActivityManager.moveTaskToFront(d0TaskId, displayId=0)
-     *
-     * 任一方法抛出异常或不可用均记录至 attempts 后继续尝试后续方法，绝不因为前一个失败就放弃后面的；
-     * 若全部失败则显式返回 restored=false, degraded=true，不抛异常、不阻断 launch。
+     * 关键改进（避免 focusedDisplayId==0 假阳性提前返回）：
+     * - 仅检查 focusedDisplayId==0 会把「Display 0 仍为焦点屏，但任务焦点/IMMS 绑定已失步」误判为成功，
+     *   导致 IWindowManager.setFocusedDisplay(0)（在 mTopFocusedDisplayId 本就为 0 时是空操作）后直接返回，
+     *   永远走不到后方的任务级窗口重聚焦（setFocusedRootTask / setFocusedTask / moveTaskToFront）。
+     * - 因此恢复评估同时校验：focusedDisplayId、ATMS focusedRootTask、WM focusedWindowPackage、
+     *   以及 IMMS 客户端 displayId / mCurFocusedWindow / mBoundToMethod /（对 setFocusedDisplay 空操作候选额外校验 mInputShown）。
+     * - 整个过程仅调整 WindowManager/ATMS 焦点，绝不对主屏输入框执行 ACTION_FOCUS，绝不强行弹软键盘，绝不弹窗。
      */
     fun restoreMainDisplayFocus(
         display0TaskId: Int?,
         display0Package: String?,
+        baselineState: MainDisplayFocusAndImeState? = null,
     ): FocusRestoreOutcome {
         ensureExempted()
         val wm = getWindowManagerService()
@@ -991,6 +1397,15 @@ object HiddenApiSupport {
                     setLaunchDisplayId(DEFAULT_DISPLAY_ID)
                 }.toBundle()
             },
+            baselineState = baselineState,
+            mainDisplayStateProbe = {
+                getMainDisplayFocusAndImeStateWithServices(
+                    wm = wm,
+                    atm = atm,
+                    am = am,
+                    imeSnapshotProvider = ::queryImeFocusSnapshot,
+                )
+            },
         )
     }
 
@@ -1002,16 +1417,32 @@ object HiddenApiSupport {
         am: Any?,
         focusedDisplayProbe: (() -> Int?)? = null,
         optionsBundleProvider: () -> Bundle? = { null },
+        baselineState: MainDisplayFocusAndImeState? = null,
+        mainDisplayStateProbe: (() -> MainDisplayFocusAndImeState?)? = null,
     ): FocusRestoreOutcome {
-        val focusedBefore = runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
+        val stateBefore = runCatching { mainDisplayStateProbe?.invoke() }.getOrNull()
+        val focusedBefore = stateBefore?.focusedDisplayId ?: runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
         val attempts = mutableListOf<FocusRestoreAttempt>()
         val validTaskId = display0TaskId?.takeIf { it > 0 }
+        var lastEvaluatedState: MainDisplayFocusAndImeState? = stateBefore
+        var anyImeDesyncDetected = false
 
-        fun probeAfter(): Int? = runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
+        fun probeCurrentState(): MainDisplayFocusAndImeState {
+            val fullState = runCatching { mainDisplayStateProbe?.invoke() }.getOrNull()
+            if (fullState != null) {
+                lastEvaluatedState = fullState
+                return fullState
+            }
+            val displayId = runCatching { focusedDisplayProbe?.invoke() }.getOrNull()
+            val fallbackState = MainDisplayFocusAndImeState(focusedDisplayId = displayId)
+            lastEvaluatedState = fallbackState
+            return fallbackState
+        }
 
         fun evaluateAttemptResult(
             apiName: String,
             callErr: Throwable?,
+            requireStrictImeInputShown: Boolean = false,
         ): Boolean {
             if (callErr != null) {
                 attempts += FocusRestoreAttempt(
@@ -1021,20 +1452,35 @@ object HiddenApiSupport {
                 )
                 return false
             }
-            val after = probeAfter()
-            if (after != null && after != DEFAULT_DISPLAY_ID) {
+            val currentState = probeCurrentState()
+            val eval = evaluateMainDisplayFocusAndIme(
+                current = currentState,
+                baseline = baselineState,
+                expectedDisplay0TaskId = validTaskId,
+                expectedDisplay0Package = display0Package,
+                strictImeInputShownCheck = true,
+            )
+            if (eval.imeDesynced) {
+                anyImeDesyncDetected = true
+            }
+            val attemptHealthy = if (requireStrictImeInputShown) {
+                eval.healthy
+            } else {
+                !eval.focusDrifted && !eval.imeConnectionDesynced
+            }
+            if (!attemptHealthy) {
                 attempts += FocusRestoreAttempt(
                     api = apiName,
                     ok = false,
-                    error = "focused_display_remained_$after",
-                    focusedDisplayIdAfter = after,
+                    error = eval.reason ?: "focus_restore_unhealthy",
+                    focusedDisplayIdAfter = currentState.focusedDisplayId,
                 )
                 return false
             }
             attempts += FocusRestoreAttempt(
                 api = apiName,
                 ok = true,
-                focusedDisplayIdAfter = after,
+                focusedDisplayIdAfter = currentState.focusedDisplayId,
             )
             return true
         }
@@ -1057,7 +1503,9 @@ object HiddenApiSupport {
                 val err = runCatching {
                     invokeUnwrapped(m1, service, arrayOf(DEFAULT_DISPLAY_ID))
                 }.exceptionOrNull()
-                return evaluateAttemptResult(apiName, err)
+                // setFocusedDisplay(0) 在主屏本就为 topFocusedDisplay 时为空操作；
+                // 若存在 IME 失步（包括软键盘在基线弹出后异常退出），必须继续走任务级聚焦重同步。
+                return evaluateAttemptResult(apiName, err, requireStrictImeInputShown = true)
             }
             val m2 = runCatching {
                 service.javaClass.getMethod(
@@ -1070,7 +1518,7 @@ object HiddenApiSupport {
                 val err = runCatching {
                     invokeUnwrapped(m2, service, arrayOf(DEFAULT_DISPLAY_ID, true))
                 }.exceptionOrNull()
-                return evaluateAttemptResult("$svcName.setFocusedDisplay(0,true)", err)
+                return evaluateAttemptResult("$svcName.setFocusedDisplay(0,true)", err, requireStrictImeInputShown = true)
             }
             attempts += FocusRestoreAttempt(
                 api = apiName,
@@ -1114,7 +1562,7 @@ object HiddenApiSupport {
             val err = runCatching {
                 invokeUnwrapped(method, service, arrayOf(validTaskId))
             }.exceptionOrNull()
-            return evaluateAttemptResult(apiName, err)
+            return evaluateAttemptResult(apiName, err, requireStrictImeInputShown = false)
         }
 
         fun tryMoveTaskToFrontDisplay0(svcName: String, service: Any?, bundle: Bundle?): Boolean {
@@ -1150,9 +1598,13 @@ object HiddenApiSupport {
             }.getOrNull()
             if (m5 != null) {
                 val err = runCatching {
-                    invokeUnwrapped(m5, service, arrayOf(null, FakeContext.PACKAGE_NAME, validTaskId, 0, bundle))
+                    invokeUnwrapped(
+                        m5,
+                        service,
+                        arrayOf(null, FakeContext.PACKAGE_NAME, validTaskId, MOVE_TASK_NO_USER_ACTION, bundle),
+                    )
                 }.exceptionOrNull()
-                if (evaluateAttemptResult("$baseApi(5,task=$validTaskId,d0)", err)) {
+                if (evaluateAttemptResult("$baseApi(5,task=$validTaskId,d0)", err, requireStrictImeInputShown = false)) {
                     return true
                 }
             }
@@ -1166,9 +1618,9 @@ object HiddenApiSupport {
             }.getOrNull()
             if (m3 != null) {
                 val err = runCatching {
-                    invokeUnwrapped(m3, service, arrayOf(validTaskId, 0, bundle))
+                    invokeUnwrapped(m3, service, arrayOf(validTaskId, MOVE_TASK_NO_USER_ACTION, bundle))
                 }.exceptionOrNull()
-                return evaluateAttemptResult("$baseApi(3,task=$validTaskId,d0)", err)
+                return evaluateAttemptResult("$baseApi(3,task=$validTaskId,d0)", err, requireStrictImeInputShown = false)
             }
             if (m5 == null) {
                 attempts += FocusRestoreAttempt(
@@ -1210,6 +1662,25 @@ object HiddenApiSupport {
         }
 
         if (succeededApi != null) {
+            val finalState = lastEvaluatedState ?: probeCurrentState()
+            val finalEval = evaluateMainDisplayFocusAndIme(
+                current = finalState,
+                baseline = baselineState,
+                expectedDisplay0TaskId = validTaskId,
+                expectedDisplay0Package = display0Package,
+                strictImeInputShownCheck = true,
+            )
+            val imePresent = finalState.ime != null
+            val connectionHealthyAfter = if (imePresent) {
+                !finalEval.focusDrifted && !finalEval.imeConnectionDesynced
+            } else {
+                null
+            }
+            val inputShownPreserved = computeImeInputShownPreserved(
+                before = baselineState?.ime?.imeInputShown,
+                after = finalState.ime?.imeInputShown,
+            )
+            val imeHealthyAfter = if (imePresent) finalEval.healthy else null
             return FocusRestoreOutcome(
                 attempted = true,
                 restored = true,
@@ -1220,9 +1691,32 @@ object HiddenApiSupport {
                 focusedDisplayIdBefore = focusedBefore,
                 focusedDisplayIdAfter = focusedAfter,
                 attempts = attempts,
+                imeHealthyAfter = imeHealthyAfter,
+                imeConnectionHealthyAfter = connectionHealthyAfter,
+                imeInputShownPreserved = inputShownPreserved,
+                imeDesyncDetected = anyImeDesyncDetected || finalEval.imeDesynced,
+                imeInputShownAfter = finalState.ime?.imeInputShown,
             )
         }
 
+        val finalState = probeCurrentState()
+        val finalEval = evaluateMainDisplayFocusAndIme(
+            current = finalState,
+            baseline = baselineState,
+            expectedDisplay0TaskId = validTaskId,
+            expectedDisplay0Package = display0Package,
+            strictImeInputShownCheck = true,
+        )
+        val imePresent = finalState.ime != null
+        val connectionHealthyAfter = if (imePresent) {
+            !finalEval.focusDrifted && !finalEval.imeConnectionDesynced
+        } else {
+            null
+        }
+        val inputShownPreserved = computeImeInputShownPreserved(
+            before = baselineState?.ime?.imeInputShown,
+            after = finalState.ime?.imeInputShown,
+        )
         val errSummary = attempts.joinToString("; ") { "${it.api}:${it.error ?: "failed"}" }
             .ifEmpty { "no_restore_method_succeeded" }
         return FocusRestoreOutcome(
@@ -1234,9 +1728,567 @@ object HiddenApiSupport {
             display0TaskIdBefore = display0TaskId,
             display0PackageBefore = display0Package,
             focusedDisplayIdBefore = focusedBefore,
-            focusedDisplayIdAfter = probeAfter(),
+            focusedDisplayIdAfter = finalState.focusedDisplayId,
             attempts = attempts,
+            imeHealthyAfter = if (imePresent) finalEval.healthy else null,
+            imeConnectionHealthyAfter = connectionHealthyAfter,
+            imeInputShownPreserved = inputShownPreserved,
+            imeDesyncDetected = anyImeDesyncDetected || finalEval.imeDesynced,
+            imeInputShownAfter = finalState.ime?.imeInputShown,
         )
+    }
+
+    /**
+     * 恢复主屏 IME 绑定（供 display.input 填后发现绑定漂移时调用）：
+     * 1. 先常规重聚焦主屏任务（restoreMainDisplayFocusWithServices）；
+     * 2. 仅当常规恢复无效且绑定仍漂移（例如主屏本已是焦点屏被系统短路、绑定仍在虚拟屏）时，
+     *    触发受控 Focus Bounce（短暂将焦点切到虚拟屏再切回主屏，强迫主屏应用收到窗口焦点变化合法夺回绑定）；
+     * 3. 无论 Bounce 成功与否，finally 中始终兜底把焦点切回 Display 0，绝不把焦点留在虚拟屏，
+     *    绝不对主屏输入框执行 ACTION_FOCUS，绝不强弹软键盘，绝不弹窗。
+     */
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: MainDisplayFocusAndImeState? = null,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean = false,
+    ): ImeBindingRecoveryOutcome {
+        ensureExempted()
+        val wm = getWindowManagerService()
+        val atm = getActivityTaskManagerService()
+        val am = getActivityManagerService()
+        val vdTaskId = if (virtualDisplayId > DEFAULT_DISPLAY_ID) {
+            listTasksForDisplay(virtualDisplayId).firstOrNull { it.isForeground }?.taskId
+                ?: listTasksForDisplay(virtualDisplayId).firstOrNull()?.taskId
+        } else {
+            null
+        }
+        return recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = virtualDisplayId,
+            virtualDisplayTaskId = vdTaskId,
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            wm = wm,
+            atm = atm,
+            am = am,
+            focusedDisplayProbe = { getFocusedDisplayIdWithService(wm) },
+            optionsBundleProvider = {
+                ActivityOptions.makeBasic().apply {
+                    setLaunchDisplayId(DEFAULT_DISPLAY_ID)
+                }.toBundle()
+            },
+            vdOptionsBundleProvider = {
+                ActivityOptions.makeBasic().apply {
+                    setLaunchDisplayId(virtualDisplayId)
+                }.toBundle()
+            },
+            baselineState = baselineState,
+            mainDisplayStateProbe = {
+                getMainDisplayFocusAndImeStateWithServices(
+                    wm = wm,
+                    atm = atm,
+                    am = am,
+                    imeSnapshotProvider = ::queryImeFocusSnapshot,
+                )
+            },
+            allowFocusBounce = allowFocusBounce,
+            bounceOnImeInputHidden = bounceOnImeInputHidden,
+        )
+    }
+
+    internal fun recoverMainDisplayImeBindingWithServices(
+        virtualDisplayId: Int,
+        virtualDisplayTaskId: Int?,
+        display0TaskId: Int?,
+        display0Package: String?,
+        wm: Any?,
+        atm: Any?,
+        am: Any?,
+        focusedDisplayProbe: (() -> Int?)? = null,
+        optionsBundleProvider: () -> Bundle? = { null },
+        vdOptionsBundleProvider: () -> Bundle? = { null },
+        baselineState: MainDisplayFocusAndImeState? = null,
+        mainDisplayStateProbe: (() -> MainDisplayFocusAndImeState?)? = null,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean = false,
+        sleepMs: (Long) -> Unit = { durationMs ->
+            if (durationMs > 0L) {
+                try {
+                    Thread.sleep(durationMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        },
+        bounceSettleMs: Long = DEFAULT_FOCUS_BOUNCE_SETTLE_MS,
+    ): ImeBindingRecoveryOutcome {
+        fun probeState(): MainDisplayFocusAndImeState {
+            return runCatching { mainDisplayStateProbe?.invoke() }.getOrNull()
+                ?: MainDisplayFocusAndImeState(
+                    focusedDisplayId = runCatching { focusedDisplayProbe?.invoke() }.getOrNull(),
+                )
+        }
+
+        val validD0TaskId = display0TaskId?.takeIf { it > 0 }
+        val stateBefore = probeState()
+        val evalBefore = evaluateMainDisplayFocusAndIme(
+            current = stateBefore,
+            baseline = baselineState,
+            expectedDisplay0TaskId = validD0TaskId,
+            expectedDisplay0Package = display0Package,
+            strictImeInputShownCheck = true,
+        )
+        val hasBindingDriftBefore = evalBefore.focusDrifted || evalBefore.imeConnectionDesynced
+        val imeInputHiddenTriggeredBefore = bounceOnImeInputHidden && evalBefore.imeInputShownHidden
+        if (!hasBindingDriftBefore && !imeInputHiddenTriggeredBefore) {
+            return ImeBindingRecoveryOutcome(
+                virtualDisplayId = virtualDisplayId,
+                attempted = false,
+                recovered = true,
+                degraded = false,
+                skippedReason = "no_binding_drift",
+                stateBefore = stateBefore,
+                stateAfter = stateBefore,
+            )
+        }
+
+        val triggerReason = if (hasBindingDriftBefore) {
+            evalBefore.reason ?: "ime_binding_drift"
+        } else {
+            "ime_input_hidden_after_baseline_shown"
+        }
+
+        // 1. 存在焦点/IME连接漂移时，先执行常规重聚焦主屏任务；
+        //    若仅存在软键盘显隐未保留（焦点与连接均已在主屏），跳过无效常规恢复直接进入 Focus Bounce。
+        val regularOutcome: FocusRestoreOutcome?
+        val stateAfterRegular: MainDisplayFocusAndImeState
+        val evalAfterRegular: MainDisplayFocusEvaluation
+        val strictPostRegularCheck = bounceOnImeInputHidden && allowFocusBounce
+        if (hasBindingDriftBefore) {
+            regularOutcome = restoreMainDisplayFocusWithServices(
+                display0TaskId = validD0TaskId,
+                display0Package = display0Package,
+                wm = wm,
+                atm = atm,
+                am = am,
+                focusedDisplayProbe = focusedDisplayProbe,
+                optionsBundleProvider = optionsBundleProvider,
+                baselineState = baselineState,
+                mainDisplayStateProbe = mainDisplayStateProbe,
+            )
+            stateAfterRegular = probeState()
+            evalAfterRegular = evaluateMainDisplayFocusAndIme(
+                current = stateAfterRegular,
+                baseline = baselineState,
+                expectedDisplay0TaskId = validD0TaskId,
+                expectedDisplay0Package = display0Package,
+                strictImeInputShownCheck = strictPostRegularCheck,
+            )
+            val regularRecovered = if (strictPostRegularCheck) {
+                evalAfterRegular.healthy
+            } else {
+                !evalAfterRegular.focusDrifted && !evalAfterRegular.imeConnectionDesynced
+            }
+            if (regularRecovered) {
+                return ImeBindingRecoveryOutcome(
+                    virtualDisplayId = virtualDisplayId,
+                    attempted = true,
+                    recovered = true,
+                    degraded = false,
+                    triggerReason = triggerReason,
+                    regularRestoreAttempted = true,
+                    regularRestoreSucceeded = true,
+                    regularRestoreOutcome = regularOutcome,
+                    bounceTriggered = false,
+                    stateBefore = stateBefore,
+                    stateAfter = stateAfterRegular,
+                )
+            }
+        } else {
+            regularOutcome = null
+            stateAfterRegular = stateBefore
+            evalAfterRegular = evalBefore
+        }
+
+        // 2. 常规恢复无效或仅显隐未保留时，按需触发受控 Focus Bounce
+        val bounceTriggerReason = when {
+            !hasBindingDriftBefore && imeInputHiddenTriggeredBefore ->
+                "ime_input_hidden_rebuild_connection:ime_input_hidden_after_baseline_shown"
+            stateAfterRegular.focusedDisplayId == DEFAULT_DISPLAY_ID && evalAfterRegular.imeConnectionDesynced ->
+                "main_display_already_focused_short_circuit:${evalAfterRegular.imeReasons.joinToString(",")}"
+            strictPostRegularCheck && !evalAfterRegular.focusDrifted && !evalAfterRegular.imeConnectionDesynced && evalAfterRegular.imeInputShownHidden ->
+                "regular_restore_ime_input_still_hidden:ime_input_hidden_after_baseline_shown"
+            else ->
+                "regular_restore_ineffective:${evalAfterRegular.reason ?: "binding_still_drifted"}"
+        }
+
+        if (!allowFocusBounce) {
+            return ImeBindingRecoveryOutcome(
+                virtualDisplayId = virtualDisplayId,
+                attempted = true,
+                recovered = false,
+                degraded = true,
+                triggerReason = triggerReason,
+                regularRestoreAttempted = hasBindingDriftBefore,
+                regularRestoreSucceeded = false,
+                regularRestoreOutcome = regularOutcome,
+                bounceTriggered = false,
+                bounceTriggerReason = bounceTriggerReason,
+                bounceError = "focus_bounce_disabled",
+                stateBefore = stateBefore,
+                stateAfter = stateAfterRegular,
+            )
+        }
+
+        val bounceAttempts = mutableListOf<FocusBounceAttempt>()
+        var latestState = stateAfterRegular
+        var bounceSucceeded = false
+        var succeededStrategy: String? = null
+        val bounceErrors = mutableListOf<String>()
+
+        fun invokeSetFocusedDisplay(svcName: String, service: Any?, targetDisplayId: Int): Pair<String, Throwable?>? {
+            if (service == null) return null
+            val m1 = runCatching {
+                service.javaClass.getMethod("setFocusedDisplay", Int::class.javaPrimitiveType)
+            }.getOrNull()
+            if (m1 != null) {
+                val err = runCatching { invokeUnwrapped(m1, service, arrayOf(targetDisplayId)) }.exceptionOrNull()
+                return "$svcName.setFocusedDisplay($targetDisplayId)" to err
+            }
+            val m2 = runCatching {
+                service.javaClass.getMethod(
+                    "setFocusedDisplay",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType,
+                )
+            }.getOrNull()
+            if (m2 != null) {
+                val err = runCatching { invokeUnwrapped(m2, service, arrayOf(targetDisplayId, true)) }.exceptionOrNull()
+                return "$svcName.setFocusedDisplay($targetDisplayId,true)" to err
+            }
+            return null
+        }
+
+        fun invokeFocusTaskAway(taskId: Int): Pair<String, Throwable?>? {
+            val taskCandidates = listOfNotNull(
+                atm?.let { "IActivityTaskManager" to it },
+                am?.let { "IActivityManager" to it },
+            )
+            for ((svcName, service) in taskCandidates) {
+                for (methodName in listOf("setFocusedRootTask", "setFocusedTask")) {
+                    val m = runCatching {
+                        service.javaClass.getMethod(methodName, Int::class.javaPrimitiveType)
+                    }.getOrNull() ?: continue
+                    val err = runCatching { invokeUnwrapped(m, service, arrayOf(taskId)) }.exceptionOrNull()
+                    return "$svcName.$methodName($taskId)" to err
+                }
+            }
+            val vdBundle = runCatching { vdOptionsBundleProvider() }.getOrNull()
+            for ((svcName, service) in taskCandidates) {
+                val m5 = runCatching {
+                    val iAppThreadClass = Class.forName("android.app.IApplicationThread")
+                    service.javaClass.getMethod(
+                        "moveTaskToFront",
+                        iAppThreadClass,
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Bundle::class.java,
+                    )
+                }.getOrNull()
+                if (m5 != null) {
+                    val err = runCatching {
+                        invokeUnwrapped(
+                            m5,
+                            service,
+                            arrayOf(null, FakeContext.PACKAGE_NAME, taskId, MOVE_TASK_NO_USER_ACTION, vdBundle),
+                        )
+                    }.exceptionOrNull()
+                    return "$svcName.moveTaskToFront(5,task=$taskId,d$virtualDisplayId)" to err
+                }
+                val m3 = runCatching {
+                    service.javaClass.getMethod(
+                        "moveTaskToFront",
+                        Int::class.javaPrimitiveType,
+                        Int::class.javaPrimitiveType,
+                        Bundle::class.java,
+                    )
+                }.getOrNull()
+                if (m3 != null) {
+                    val err = runCatching {
+                        invokeUnwrapped(m3, service, arrayOf(taskId, MOVE_TASK_NO_USER_ACTION, vdBundle))
+                    }.exceptionOrNull()
+                    return "$svcName.moveTaskToFront(3,task=$taskId,d$virtualDisplayId)" to err
+                }
+            }
+            return null
+        }
+
+        fun runBounceStrategy(
+            strategyName: String,
+            awayInvoker: () -> Pair<String, Throwable?>?,
+            unavailableReason: String,
+        ): Boolean {
+            val awayCall = awayInvoker()
+            if (awayCall == null) {
+                bounceAttempts += FocusBounceAttempt(
+                    strategy = strategyName,
+                    awayOk = false,
+                    backOk = false,
+                    awayError = unavailableReason,
+                )
+                bounceErrors += "$strategyName:$unavailableReason"
+                return false
+            }
+
+            val (awayApi, awayErr) = awayCall
+            var duringDisplayId: Int? = null
+            var backRestoreOutcome: FocusRestoreOutcome? = null
+            var backErrMessage: String? = null
+            try {
+                if (awayErr != null) {
+                    bounceAttempts += FocusBounceAttempt(
+                        strategy = strategyName,
+                        awayOk = false,
+                        backOk = false,
+                        awayApi = awayApi,
+                        awayError = "${awayErr.javaClass.simpleName}:${awayErr.message ?: "unknown"}",
+                    )
+                    bounceErrors += "$awayApi:${awayErr.javaClass.simpleName}"
+                    return false
+                }
+                if (bounceSettleMs > 0L) {
+                    sleepMs(bounceSettleMs)
+                }
+                duringDisplayId = probeState().focusedDisplayId
+            } finally {
+                if (awayErr == null) {
+                    backRestoreOutcome = runCatching {
+                        restoreMainDisplayFocusWithServices(
+                            display0TaskId = validD0TaskId,
+                            display0Package = display0Package,
+                            wm = wm,
+                            atm = atm,
+                            am = am,
+                            focusedDisplayProbe = focusedDisplayProbe,
+                            optionsBundleProvider = optionsBundleProvider,
+                            baselineState = baselineState,
+                            mainDisplayStateProbe = mainDisplayStateProbe,
+                        )
+                    }.getOrElse { err ->
+                        backErrMessage = "${err.javaClass.simpleName}:${err.message ?: "unknown"}"
+                        null
+                    }
+                }
+            }
+
+            latestState = probeState()
+            val afterBounceEval = evaluateMainDisplayFocusAndIme(
+                current = latestState,
+                baseline = baselineState,
+                expectedDisplay0TaskId = validD0TaskId,
+                expectedDisplay0Package = display0Package,
+                strictImeInputShownCheck = false,
+            )
+            val backOk = (backRestoreOutcome?.restored == true ||
+                (!afterBounceEval.focusDrifted && !afterBounceEval.imeConnectionDesynced)) &&
+                backErrMessage == null
+            val resolvedBackError = backErrMessage
+                ?: if (!backOk) (afterBounceEval.reason ?: backRestoreOutcome?.error ?: "back_restore_failed") else null
+
+            bounceAttempts += FocusBounceAttempt(
+                strategy = strategyName,
+                awayOk = true,
+                backOk = backOk,
+                awayApi = awayApi,
+                backApi = backRestoreOutcome?.api,
+                backError = resolvedBackError,
+                focusedDisplayDuringBounce = duringDisplayId,
+                focusedDisplayIdAfter = latestState.focusedDisplayId,
+                imeDisplayIdAfter = latestState.ime?.imeDisplayId,
+            )
+
+            if (!afterBounceEval.focusDrifted && !afterBounceEval.imeConnectionDesynced) {
+                succeededStrategy = strategyName
+                return true
+            }
+            bounceErrors += "$strategyName:${afterBounceEval.reason ?: resolvedBackError ?: "binding_still_drifted"}"
+            return false
+        }
+
+        // Strategy 1: Display-level focus bounce (focus virtualDisplayId -> settle -> restore Display 0)
+        if (virtualDisplayId > DEFAULT_DISPLAY_ID) {
+            bounceSucceeded = runBounceStrategy(
+                strategyName = "display_focus_bounce",
+                awayInvoker = {
+                    invokeSetFocusedDisplay("IWindowManager", wm, virtualDisplayId)
+                        ?: invokeSetFocusedDisplay("IActivityTaskManager", atm, virtualDisplayId)
+                },
+                unavailableReason = "setFocusedDisplay_unavailable",
+            )
+        }
+
+        // Strategy 2: Task-level focus bounce (focus VD foreground task -> settle -> restore Display 0)
+        if (!bounceSucceeded && virtualDisplayTaskId != null && virtualDisplayTaskId > 0) {
+            bounceSucceeded = runBounceStrategy(
+                strategyName = "task_focus_bounce",
+                awayInvoker = { invokeFocusTaskAway(virtualDisplayTaskId) },
+                unavailableReason = "task_focus_api_unavailable",
+            )
+        }
+
+        return ImeBindingRecoveryOutcome(
+            virtualDisplayId = virtualDisplayId,
+            attempted = true,
+            recovered = bounceSucceeded,
+            degraded = !bounceSucceeded,
+            triggerReason = triggerReason,
+            regularRestoreAttempted = hasBindingDriftBefore,
+            regularRestoreSucceeded = false,
+            regularRestoreOutcome = regularOutcome,
+            bounceTriggered = true,
+            bounceTriggerReason = bounceTriggerReason,
+            bounceSucceeded = bounceSucceeded,
+            bounceStrategy = succeededStrategy,
+            bounceError = if (bounceSucceeded) null else bounceErrors.joinToString("; ").ifEmpty { "bounce_failed" },
+            bounceAttempts = bounceAttempts,
+            stateBefore = stateBefore,
+            stateAfter = latestState,
+        )
+    }
+
+    fun getMainDisplayFocusAndImeState(): MainDisplayFocusAndImeState {
+        ensureExempted()
+        val wm = getWindowManagerService()
+        val atm = getActivityTaskManagerService()
+        val am = getActivityManagerService()
+        return getMainDisplayFocusAndImeStateWithServices(
+            wm = wm,
+            atm = atm,
+            am = am,
+            imeSnapshotProvider = ::queryImeFocusSnapshot,
+        )
+    }
+
+    internal fun getMainDisplayFocusAndImeStateWithServices(
+        wm: Any?,
+        atm: Any?,
+        am: Any?,
+        imeSnapshotProvider: () -> ImeFocusSnapshot? = { null },
+    ): MainDisplayFocusAndImeState {
+        val focusedDisplayId = getFocusedDisplayIdWithService(wm)
+        val focusedRootTask = getFocusedRootTaskInfoWithServices(atm, am)
+        val focusedWindowPkg = getFocusedWindowPackageWithService(wm)
+        val imeSnapshot = runCatching { imeSnapshotProvider() }.getOrNull()
+        return MainDisplayFocusAndImeState(
+            focusedDisplayId = focusedDisplayId,
+            focusedRootTaskId = focusedRootTask?.taskId,
+            focusedRootTaskDisplayId = focusedRootTask?.displayId,
+            focusedRootTaskPackage = focusedRootTask?.packageName,
+            focusedWindowPackage = focusedWindowPkg,
+            ime = imeSnapshot,
+        )
+    }
+
+    internal fun getFocusedRootTaskInfoWithServices(atm: Any?, am: Any?): FocusedRootTaskRecord? {
+        val services = listOfNotNull(atm, am)
+        for (service in services) {
+            for (methodName in listOf("getFocusedRootTaskInfo", "getFocusedStackInfo")) {
+                val m = runCatching { service.javaClass.getMethod(methodName) }.getOrNull() ?: continue
+                val info = runCatching { invokeUnwrapped(m, service, emptyArray()) }.getOrNull() ?: continue
+                val record = extractFocusedRootTaskRecord(info)
+                if (record != null) return record
+            }
+        }
+        return null
+    }
+
+    private fun extractFocusedRootTaskRecord(info: Any): FocusedRootTaskRecord? {
+        val taskId = runCatching {
+            val f = info.javaClass.getField("taskId")
+            f.getInt(info)
+        }.getOrNull() ?: runCatching {
+            val f = info.javaClass.getField("stackId")
+            f.getInt(info)
+        }.getOrNull() ?: return null
+
+        val displayId = runCatching {
+            val f = info.javaClass.getField("displayId")
+            f.getInt(info)
+        }.getOrNull() ?: runCatching {
+            info.javaClass.getMethod("getDisplayId").invoke(info) as? Int
+        }.getOrNull()
+
+        val topActivity = runCatching {
+            info.javaClass.getField("topActivity").get(info) as? ComponentName
+        }.getOrNull()
+
+        return FocusedRootTaskRecord(
+            taskId = taskId,
+            displayId = displayId,
+            packageName = topActivity?.packageName,
+        )
+    }
+
+    internal fun getFocusedWindowPackageWithService(wm: Any?): String? {
+        if (wm == null) return null
+        val m = runCatching { wm.javaClass.getMethod("getFocusedWindowPkg") }.getOrNull() ?: return null
+        return runCatching { invokeUnwrapped(m, wm, emptyArray()) as? String }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    internal fun queryImeFocusSnapshot(): ImeFocusSnapshot? {
+        val dumpText = dumpBinderService(Context.INPUT_METHOD_SERVICE) ?: return null
+        return InputMethodDumpParser.parse(dumpText, currentUserId = resolveCurrentUserId())
+    }
+
+    internal fun dumpBinderService(
+        serviceName: String,
+        args: Array<String> = emptyArray(),
+        timeoutMs: Long = BINDER_DUMP_TIMEOUT_MS,
+    ): String? {
+        val binder = getRawServiceBinder(serviceName) ?: return null
+        val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return null
+        val readFd = pipe[0]
+        val writeFd = pipe[1]
+        val out = java.io.ByteArrayOutputStream()
+        val readerThread = Thread({
+            runCatching {
+                ParcelFileDescriptor.AutoCloseInputStream(readFd).use { input ->
+                    val buf = ByteArray(4096)
+                    var total = 0
+                    while (total < BINDER_DUMP_MAX_BYTES) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        val toWrite = minOf(read, BINDER_DUMP_MAX_BYTES - total)
+                        out.write(buf, 0, toWrite)
+                        total += toWrite
+                    }
+                }
+            }
+        }, "muse-binder-dump-$serviceName").apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            binder.dump(writeFd.fileDescriptor, args)
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { writeFd.close() }
+        }
+
+        runCatching { readerThread.join(timeoutMs) }
+        if (readerThread.isAlive) {
+            runCatching { readFd.close() }
+        }
+        return runCatching { out.toString(Charsets.UTF_8.name()) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     fun getFocusedDisplayId(): Int? {
@@ -1271,6 +2323,8 @@ object HiddenApiSupport {
         var behindApi: String? = null
         var behindFallback = false
         var behindError: String? = null
+        // launch_behind 模式下携带 MOVE_TASK_NO_USER_ACTION，防止主屏当前活动收到伪造的 onUserLeaveHint()
+        val moveFlags = if (launchBehind) MOVE_TASK_NO_USER_ACTION else 0
 
         val primaryBundle = if (launchBehind) {
             try {
@@ -1279,7 +2333,7 @@ object HiddenApiSupport {
                     setLaunchDisplayId(displayId)
                 }
                 behindApplied = true
-                behindApi = "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId"
+                behindApi = "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId+NO_USER_ACTION"
                 opts.toBundle()
             } catch (t: Throwable) {
                 behindFallback = true
@@ -1294,7 +2348,7 @@ object HiddenApiSupport {
             }.toBundle()
         }
 
-        val primaryAttempt = invokeMoveTaskToFrontServices(taskId, primaryBundle)
+        val primaryAttempt = invokeMoveTaskToFrontServices(taskId, primaryBundle, moveFlags)
         if (primaryAttempt != null) {
             return MoveTaskToFrontOutcome(
                 moved = true,
@@ -1311,7 +2365,7 @@ object HiddenApiSupport {
             val fallbackBundle = ActivityOptions.makeBasic().apply {
                 setLaunchDisplayId(displayId)
             }.toBundle()
-            val fallbackAttempt = invokeMoveTaskToFrontServices(taskId, fallbackBundle)
+            val fallbackAttempt = invokeMoveTaskToFrontServices(taskId, fallbackBundle, moveFlags)
             if (fallbackAttempt != null) {
                 return MoveTaskToFrontOutcome(
                     moved = true,
@@ -1338,17 +2392,18 @@ object HiddenApiSupport {
     private fun invokeMoveTaskToFrontServices(
         taskId: Int,
         optionsBundle: Bundle?,
+        flags: Int = 0,
     ): String? {
         val atm = getActivityTaskManagerService()
         if (atm != null) {
-            if (invokeMoveTaskToFront5Arg(atm, taskId, optionsBundle)) return "IActivityTaskManager.moveTaskToFront(5)"
+            if (invokeMoveTaskToFront5Arg(atm, taskId, optionsBundle, flags)) return "IActivityTaskManager.moveTaskToFront(5)"
             if (invokeStartActivityFromRecents(atm, taskId, optionsBundle)) return "IActivityTaskManager.startActivityFromRecents"
         }
 
         val am = getActivityManagerService()
         if (am != null) {
-            if (invokeMoveTaskToFront5Arg(am, taskId, optionsBundle)) return "IActivityManager.moveTaskToFront(5)"
-            if (invokeMoveTaskToFront3Arg(am, taskId, optionsBundle)) return "IActivityManager.moveTaskToFront(3)"
+            if (invokeMoveTaskToFront5Arg(am, taskId, optionsBundle, flags)) return "IActivityManager.moveTaskToFront(5)"
+            if (invokeMoveTaskToFront3Arg(am, taskId, optionsBundle, flags)) return "IActivityManager.moveTaskToFront(3)"
             if (invokeStartActivityFromRecents(am, taskId, optionsBundle)) return "IActivityManager.startActivityFromRecents"
         }
         return null
@@ -1358,6 +2413,7 @@ object HiddenApiSupport {
         service: Any,
         taskId: Int,
         optionsBundle: Bundle?,
+        flags: Int = 0,
     ): Boolean {
         return runCatching {
             val iAppThreadClass = Class.forName("android.app.IApplicationThread")
@@ -1369,7 +2425,7 @@ object HiddenApiSupport {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java,
             )
-            invokeUnwrapped(method, service, arrayOf(null, FakeContext.PACKAGE_NAME, taskId, 0, optionsBundle))
+            invokeUnwrapped(method, service, arrayOf(null, FakeContext.PACKAGE_NAME, taskId, flags, optionsBundle))
             true
         }.getOrDefault(false)
     }
@@ -1378,6 +2434,7 @@ object HiddenApiSupport {
         service: Any,
         taskId: Int,
         optionsBundle: Bundle?,
+        flags: Int = 0,
     ): Boolean {
         return runCatching {
             val method = service.javaClass.getMethod(
@@ -1386,7 +2443,7 @@ object HiddenApiSupport {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java,
             )
-            invokeUnwrapped(method, service, arrayOf(taskId, 0, optionsBundle))
+            invokeUnwrapped(method, service, arrayOf(taskId, flags, optionsBundle))
             true
         }.getOrDefault(false)
     }
@@ -1515,10 +2572,12 @@ object HiddenApiSupport {
         if (displayId <= DEFAULT_DISPLAY_ID) {
             throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止向主屏或无效 displayId=$displayId 注入输入事件")
         }
-        val method = runCatching {
-            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
-        }.getOrElse {
-            event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+        val method = gestureReflectionCache.getOrResolveMethod(InputEvent::class.java, "setDisplayId") {
+            runCatching {
+                InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            }.getOrElse {
+                event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+            }
         }
         invokeUnwrapped(method, event, arrayOf(displayId))
     }
@@ -1526,25 +2585,45 @@ object HiddenApiSupport {
     private fun injectInputEvent(event: InputEvent, mode: Int = INJECT_INPUT_EVENT_MODE_ASYNC): Boolean {
         val manager = getInputManagerInstance()
             ?: throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 无法获取 InputManagerGlobal/InputManager 实例")
-        val method = runCatching {
-            manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-        }.getOrElse {
-            manager.javaClass.getDeclaredMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-                .apply { isAccessible = true }
+        val method = gestureReflectionCache.getOrResolveMethod(manager.javaClass, "injectInputEvent") {
+            runCatching {
+                manager.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+            }.getOrElse {
+                manager.javaClass.getDeclaredMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+            }
         }
         return (invokeUnwrapped(method, manager, arrayOf(event, mode)) as? Boolean) ?: false
     }
 
     private fun getInputManagerInstance(): Any? {
+        cachedInputManagerInstance?.let { return it }
+        return synchronized(inputManagerCacheLock) {
+            cachedInputManagerInstance?.let { return@synchronized it }
+            val instance = resolveInputManagerInstanceUncached()
+            if (instance != null) {
+                cachedInputManagerInstance = instance
+            }
+            instance
+        }
+    }
+
+    private fun resolveInputManagerInstanceUncached(): Any? {
         val global = runCatching {
             val cls = Class.forName("android.hardware.input.InputManagerGlobal")
-            cls.getMethod("getInstance").invoke(null)
+            val m = gestureReflectionCache.getOrResolveMethod(cls, "getInstance") {
+                cls.getMethod("getInstance")
+            }
+            m.invoke(null)
         }.getOrNull()
         if (global != null) return global
 
         return runCatching {
             val cls = Class.forName("android.hardware.input.InputManager")
-            cls.getMethod("getInstance").invoke(null)
+            val m = gestureReflectionCache.getOrResolveMethod(cls, "getInstance") {
+                cls.getMethod("getInstance")
+            }
+            m.invoke(null)
         }.getOrNull()
     }
 
@@ -1839,11 +2918,17 @@ object HiddenApiSupport {
         return getSystemServiceStub(Context.APP_OPS_SERVICE, "com.android.internal.app.IAppOpsService")
     }
 
-    private fun getSystemServiceStub(serviceName: String, interfaceName: String): Any? {
+    private fun getRawServiceBinder(serviceName: String): IBinder? {
         return runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
-            val binder = smClass.getMethod("getService", String::class.java)
-                .invoke(null, serviceName) as? IBinder ?: return null
+            smClass.getMethod("getService", String::class.java)
+                .invoke(null, serviceName) as? IBinder
+        }.getOrNull()
+    }
+
+    private fun getSystemServiceStub(serviceName: String, interfaceName: String): Any? {
+        return runCatching {
+            val binder = getRawServiceBinder(serviceName) ?: return null
             val stubClass = Class.forName("$interfaceName\$Stub")
             stubClass.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
         }.getOrNull()
@@ -1854,6 +2939,12 @@ object HiddenApiSupport {
             ActivityManager::class.java.getMethod("getCurrentUser").invoke(null) as? Int
         }.getOrNull() ?: 0
     }
+
+    private val gestureReflectionCache = ReflectionMemberCache()
+    private val inputManagerCacheLock = Any()
+
+    @Volatile
+    private var cachedInputManagerInstance: Any? = null
 
     internal fun invokeUnwrappedPublic(
         method: java.lang.reflect.Method,
@@ -1872,4 +2963,51 @@ object HiddenApiSupport {
             throw (e.targetException ?: e)
         }
     }
+}
+
+/**
+ * 线程安全的反射 Method / Field 缓存，避免高频手势注入路径重复执行反射查找。
+ */
+internal class ReflectionMemberCache {
+    private data class CacheKey(
+        val ownerClass: Class<*>,
+        val memberKey: String,
+    )
+
+    private val methodCache = ConcurrentHashMap<CacheKey, Method>()
+    private val fieldCache = ConcurrentHashMap<CacheKey, Field>()
+    private val resolveLock = Any()
+
+    fun getOrResolveMethod(
+        ownerClass: Class<*>,
+        memberKey: String,
+        resolver: () -> Method,
+    ): Method {
+        val key = CacheKey(ownerClass, memberKey)
+        methodCache[key]?.let { return it }
+        return synchronized(resolveLock) {
+            methodCache[key]?.let { return@synchronized it }
+            resolver().also { resolved ->
+                methodCache[key] = resolved
+            }
+        }
+    }
+
+    fun getOrResolveField(
+        ownerClass: Class<*>,
+        memberKey: String,
+        resolver: () -> Field,
+    ): Field {
+        val key = CacheKey(ownerClass, memberKey)
+        fieldCache[key]?.let { return it }
+        return synchronized(resolveLock) {
+            fieldCache[key]?.let { return@synchronized it }
+            resolver().also { resolved ->
+                fieldCache[key] = resolved
+            }
+        }
+    }
+
+    fun methodCacheSize(): Int = methodCache.size
+    fun fieldCacheSize(): Int = fieldCache.size
 }

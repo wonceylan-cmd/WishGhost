@@ -7,6 +7,9 @@ import android.content.SharedPreferences
  * 主动上报事件独立单调递增序号存储器（与 task.request / task.response 的 seq 完全隔离）。
  */
 interface EventSeqStore {
+    val sendLock: Any
+        get() = this
+
     fun nextSeq(): Long
     fun currentSeq(): Long
 }
@@ -19,6 +22,7 @@ class InMemoryEventSeqStore(
 ) : EventSeqStore {
 
     private val lock = Any()
+    override val sendLock: Any = Any()
     private var lastSeq: Long = initialSeq.coerceAtLeast(0L)
 
     override fun nextSeq(): Long = synchronized(lock) {
@@ -39,6 +43,7 @@ class SharedPrefsEventSeqStore(
 ) : EventSeqStore {
 
     private val lock = Any()
+    override val sendLock: Any = Any()
     private val prefs: SharedPreferences = context.applicationContext
         .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private var lastSeq: Long = prefs.getLong(prefsKey, 0L).coerceAtLeast(0L)

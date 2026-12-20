@@ -56,11 +56,17 @@ sealed class DisplayInputResult {
     data class Success(
         val displayId: Int,
         val textLength: Int,
+        val inputPath: String? = null,
+        val targetWasFocused: Boolean? = null,
+        val selectionPath: String? = null,
     ) : DisplayInputResult()
 
     data class Failure(
         val errorCode: String,
         val message: String,
+        val inputPath: String? = null,
+        val targetWasFocused: Boolean? = null,
+        val selectionPath: String? = null,
     ) : DisplayInputResult()
 }
 
@@ -103,8 +109,9 @@ interface ClipboardBridge {
 /**
  * 虚拟屏无障碍填字辅助器（纯 Kotlin 逻辑，与 Android Framework 解耦，便于 JVM 单元测试）：
  * - 在虚拟屏所有窗口根节点下扫描可编辑节点，优先已聚焦，其次面积最大者；
- * - 对目标节点先执行 ACTION_CLICK / ACTION_FOCUS 聚焦并等待 300ms，再执行 ACTION_SET_TEXT；
- * - ACTION_SET_TEXT 失败时回退剪贴板粘贴 ACTION_PASTE（用后清空剪贴板）；
+ * - 优先直接执行 ACTION_SET_TEXT，成功即返回（避免无条件 ACTION_CLICK/ACTION_FOCUS 抢走主屏输入法焦点）；
+ * - 直接 ACTION_SET_TEXT 失败时，才降级执行聚焦（非已聚焦节点执行 ACTION_CLICK/ACTION_FOCUS 后重试 ACTION_SET_TEXT）
+ *   与剪贴板粘贴 ACTION_PASTE（用后清空剪贴板）；
  * - 密码框与黑名单节点始终硬拒绝。
  */
 object VirtualDisplayInputHelper {
@@ -112,6 +119,11 @@ object VirtualDisplayInputHelper {
     const val DEFAULT_FOCUS_WAIT_MS = 300L
     const val DEFAULT_PASTE_SETTLE_WAIT_MS = 100L
     const val DEFAULT_INPUT_MAX_NODES_PER_WINDOW = 2000
+    const val INPUT_PATH_DIRECT_SET_TEXT = "direct_set_text"
+    const val INPUT_PATH_CLICK_FOCUS_FALLBACK = "click_focus_fallback"
+    const val INPUT_PATH_PASTE_FALLBACK = "paste_fallback"
+    const val SELECTION_PATH_FOCUS_INPUT = "FOCUS_INPUT"
+    const val SELECTION_PATH_WINDOW_SCAN = "WINDOW_SCAN"
     private const val MAX_SCAN_NODES_CAP = 5000
 
     private val PASSWORD_FIELD_KEYWORDS = listOf(
@@ -144,6 +156,7 @@ object VirtualDisplayInputHelper {
         pasteSettleWaitMs: Long = DEFAULT_PASTE_SETTLE_WAIT_MS,
         sleepMs: (Long) -> Unit = ::defaultSleepMs,
         clipboardBridge: ClipboardBridge? = null,
+        allowFocusFallback: Boolean = true,
     ): DisplayInputResult {
         return findAndInputAcrossWindows(
             displayId = displayId,
@@ -154,6 +167,7 @@ object VirtualDisplayInputHelper {
             pasteSettleWaitMs = pasteSettleWaitMs,
             sleepMs = sleepMs,
             clipboardBridge = clipboardBridge,
+            allowFocusFallback = allowFocusFallback,
         )
     }
 
@@ -166,6 +180,7 @@ object VirtualDisplayInputHelper {
         pasteSettleWaitMs: Long = DEFAULT_PASTE_SETTLE_WAIT_MS,
         sleepMs: (Long) -> Unit = ::defaultSleepMs,
         clipboardBridge: ClipboardBridge? = null,
+        allowFocusFallback: Boolean = true,
     ): DisplayInputResult {
         data class QueueItem(
             val node: AccessibleNodeLike,
@@ -229,6 +244,7 @@ object VirtualDisplayInputHelper {
                 ?: return DisplayInputResult.Failure(
                     errorCode = ErrorCodes.ERR_FOCUS_NOT_EDITABLE,
                     message = "虚拟屏 displayId=$displayId 当前无聚焦或可编辑的输入节点",
+                    selectionPath = SELECTION_PATH_WINDOW_SCAN,
                 )
 
             return inputIntoNode(
@@ -239,6 +255,9 @@ object VirtualDisplayInputHelper {
                 pasteSettleWaitMs = pasteSettleWaitMs,
                 sleepMs = sleepMs,
                 clipboardBridge = clipboardBridge,
+                alreadyFocused = selected.isFocused,
+                allowFocusFallback = allowFocusFallback,
+                selectionPath = SELECTION_PATH_WINDOW_SCAN,
             )
         } finally {
             while (queue.isNotEmpty()) {
@@ -261,51 +280,103 @@ object VirtualDisplayInputHelper {
         pasteSettleWaitMs: Long = DEFAULT_PASTE_SETTLE_WAIT_MS,
         sleepMs: (Long) -> Unit = ::defaultSleepMs,
         clipboardBridge: ClipboardBridge? = null,
+        alreadyFocused: Boolean = target.isFocused,
+        allowFocusFallback: Boolean = true,
+        selectionPath: String? = null,
     ): DisplayInputResult {
+        val targetWasFocused = target.isFocused
         if (SecurityBlacklist.isPackageBlacklisted(target.packageName) ||
             SecurityBlacklist.isSelfPackage(target.packageName)
         ) {
             return DisplayInputResult.Failure(
                 errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
                 message = "目标输入框所属应用命中安全黑名单，拒绝在虚拟屏填入文本",
+                targetWasFocused = targetWasFocused,
+                selectionPath = selectionPath,
             )
         }
         if (isPasswordNode(target)) {
             return DisplayInputResult.Failure(
                 errorCode = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
                 message = "目标输入框为密码框，拒绝在虚拟屏填入文本",
+                targetWasFocused = targetWasFocused,
+                selectionPath = selectionPath,
             )
         }
 
-        // 先尝试点击与请求焦点，等待界面进入可输入状态
-        target.performClick()
-        target.performFocus()
-        if (focusWaitMs > 0L) {
-            sleepMs(focusWaitMs)
-        }
+        // 先刷新并再次硬校验黑名单与密码框，防止节点动态切换成密码输入类型
         runCatching { target.refresh() }
-
-        // 聚焦后再次硬校验黑名单与密码框，防止动态切换成密码输入类型
         if (SecurityBlacklist.isPackageBlacklisted(target.packageName) ||
             SecurityBlacklist.isSelfPackage(target.packageName)
         ) {
             return DisplayInputResult.Failure(
                 errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
                 message = "目标输入框所属应用命中安全黑名单，拒绝在虚拟屏填入文本",
+                targetWasFocused = targetWasFocused,
+                selectionPath = selectionPath,
             )
         }
         if (isPasswordNode(target)) {
             return DisplayInputResult.Failure(
                 errorCode = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
                 message = "目标输入框为密码框，拒绝在虚拟屏填入文本",
+                targetWasFocused = targetWasFocused,
+                selectionPath = selectionPath,
             )
         }
 
+        // 优先直接执行 ACTION_SET_TEXT，避免无条件 ACTION_CLICK/ACTION_FOCUS 顶掉主屏输入法焦点
         if (target.performSetText(text)) {
-            return DisplayInputResult.Success(displayId = displayId, textLength = text.length)
+            return DisplayInputResult.Success(
+                displayId = displayId,
+                textLength = text.length,
+                inputPath = INPUT_PATH_DIRECT_SET_TEXT,
+                targetWasFocused = targetWasFocused,
+                selectionPath = selectionPath,
+            )
         }
 
-        // ACTION_SET_TEXT 失败时回退剪贴板粘贴 ACTION_PASTE（用后强制清空剪贴板）
+        // 直接填字失败时，仅在允许点击聚焦降级且节点尚未聚焦时，尝试点击聚焦并等待后重试 ACTION_SET_TEXT
+        if (!alreadyFocused && allowFocusFallback) {
+            target.performClick()
+            target.performFocus()
+            if (focusWaitMs > 0L) {
+                sleepMs(focusWaitMs)
+            }
+            runCatching { target.refresh() }
+
+            // 聚焦后再次硬校验黑名单与密码框，防止动态切换成密码输入类型
+            if (SecurityBlacklist.isPackageBlacklisted(target.packageName) ||
+                SecurityBlacklist.isSelfPackage(target.packageName)
+            ) {
+                return DisplayInputResult.Failure(
+                    errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
+                    message = "目标输入框所属应用命中安全黑名单，拒绝在虚拟屏填入文本",
+                    targetWasFocused = targetWasFocused,
+                    selectionPath = selectionPath,
+                )
+            }
+            if (isPasswordNode(target)) {
+                return DisplayInputResult.Failure(
+                    errorCode = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
+                    message = "目标输入框为密码框，拒绝在虚拟屏填入文本",
+                    targetWasFocused = targetWasFocused,
+                    selectionPath = selectionPath,
+                )
+            }
+
+            if (target.performSetText(text)) {
+                return DisplayInputResult.Success(
+                    displayId = displayId,
+                    textLength = text.length,
+                    inputPath = INPUT_PATH_CLICK_FOCUS_FALLBACK,
+                    targetWasFocused = targetWasFocused,
+                    selectionPath = selectionPath,
+                )
+            }
+        }
+
+        // ACTION_SET_TEXT 仍失败时回退剪贴板粘贴 ACTION_PASTE（用后强制清空剪贴板）
         if (clipboardBridge != null) {
             val clipPrepared = runCatching { clipboardBridge.setText(text) }.getOrDefault(false)
             if (clipPrepared) {
@@ -314,7 +385,13 @@ object VirtualDisplayInputHelper {
                         if (pasteSettleWaitMs > 0L) {
                             sleepMs(pasteSettleWaitMs)
                         }
-                        return DisplayInputResult.Success(displayId = displayId, textLength = text.length)
+                        return DisplayInputResult.Success(
+                            displayId = displayId,
+                            textLength = text.length,
+                            inputPath = INPUT_PATH_PASTE_FALLBACK,
+                            targetWasFocused = targetWasFocused,
+                            selectionPath = selectionPath,
+                        )
                     }
                 } finally {
                     runCatching { clipboardBridge.clear() }
@@ -322,9 +399,12 @@ object VirtualDisplayInputHelper {
             }
         }
 
+        val failSuffix = if (!alreadyFocused && !allowFocusFallback) "（已禁用点击聚焦降级）" else ""
         return DisplayInputResult.Failure(
             errorCode = ErrorCodes.ERR_ACTION_FAILED,
-            message = "虚拟屏 displayId=$displayId ACTION_SET_TEXT 与剪贴板粘贴均失败",
+            message = "虚拟屏 displayId=$displayId ACTION_SET_TEXT 与剪贴板粘贴均失败$failSuffix",
+            targetWasFocused = targetWasFocused,
+            selectionPath = selectionPath,
         )
     }
 

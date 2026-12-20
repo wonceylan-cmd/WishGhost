@@ -396,4 +396,21 @@ object ExecutorRuntimeState {
     }
 
     fun getDisplayWindow(displayId: Int): Pair<String?, String?>? = displayWindows[displayId]
+
+    fun clearDisplayWindow(displayId: Int) {
+        if (displayId > 0) {
+            displayWindows.remove(displayId)
+        }
+    }
+
+    fun clearVirtualDisplayWindows(): Int {
+        val keys = displayWindows.keys.filter { it > 0 }
+        var removed = 0
+        for (key in keys) {
+            if (displayWindows.remove(key) != null) {
+                removed++
+            }
+        }
+        return removed
+    }
 }

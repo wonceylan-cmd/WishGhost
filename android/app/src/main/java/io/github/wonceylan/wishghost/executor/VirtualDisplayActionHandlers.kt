@@ -18,7 +18,9 @@ import io.github.wonceylan.wishghost.ocr.OnDeviceOcrEngine
 import java.util.concurrent.ConcurrentHashMap
 import io.github.wonceylan.wishghost.service.DisplayInputResult
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
+import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.FocusedInputMetadata
+import io.github.wonceylan.wishghost.service.MainDisplayOverlayBounceOutcome
 import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
 import io.github.wonceylan.wishghost.service.UiBounds
 import io.github.wonceylan.wishghost.service.UiNodeSnapshot
@@ -26,6 +28,8 @@ import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
 import io.github.wonceylan.wishghost.service.UiTreeExtractor
 import io.github.wonceylan.wishghost.shizuku.HiddenApiSupport
+import io.github.wonceylan.wishghost.shizuku.ImeBindingRecoveryReport
+import io.github.wonceylan.wishghost.shizuku.MainDisplayFocusAndImeReport
 import io.github.wonceylan.wishghost.shizuku.MuseShizukuServiceCore
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
 import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
@@ -35,6 +39,7 @@ import io.github.wonceylan.wishghost.shizuku.VirtualDisplayLaunchResult
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
@@ -82,17 +87,7 @@ class VirtualDisplayActionHandlers(
         ExecutorRuntimeState.currentAccessibilityService()?.inspectDisplayWindow(displayId)
             ?: WindowGuardResult.Allowed
     },
-    private val displayInputProvider: (displayId: Int, text: String) -> DisplayInputResult = { displayId, text ->
-        val service = ExecutorRuntimeState.currentAccessibilityService()
-        if (service == null) {
-            DisplayInputResult.Failure(
-                errorCode = ErrorCodes.ERR_ACCESSIBILITY_INACTIVE,
-                message = "无障碍服务未开启或尚未绑定，无法在虚拟屏执行文本输入",
-            )
-        } else {
-            service.performDisplayInput(displayId = displayId, text = text)
-        }
-    },
+    private val displayInputProvider: ((displayId: Int, text: String) -> DisplayInputResult)? = null,
     private val onVirtualDisplayCreated: (Int) -> Unit = {},
     private val onVirtualDisplayDestroyed: (Int) -> Unit = {},
     private val snapshotRegistry: UiSnapshotRegistry = ExecutorRuntimeState.uiSnapshotRegistry,
@@ -104,14 +99,37 @@ class VirtualDisplayActionHandlers(
     private val ocrEngine: OnDeviceOcrEngine? = null,
     private val displayFrameProvider: ((displayId: Int, displayWidth: Int, displayHeight: Int) -> OcrImageFrame?)? = null,
     private val auditLogger: (action: String, resultCode: String, summary: String) -> Unit = { _, _, _ -> },
+    private val displayInputWithOptionsProvider: ((displayId: Int, text: String, allowFocusFallback: Boolean) -> DisplayInputResult)? = null,
+    private val sleepMs: (Long) -> Unit = { durationMs ->
+        if (durationMs > 0L) {
+            try {
+                Thread.sleep(durationMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    },
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    private val mainDisplayOverlayBounceProvider: ((durationMs: Long) -> MainDisplayOverlayBounceOutcome)? = null,
 ) : VirtualDisplayActionExecutor {
 
     private val displayDimensions = ConcurrentHashMap<Int, Pair<Int, Int>>()
+    private val bounceCooldownLock = Any()
+    private var lastBounceAtMs: Long? = null
 
     private val json = Json {
         encodeDefaults = true
         explicitNulls = false
     }
+
+    fun clearVirtualDisplayState(reason: String = "shizuku_user_service_lost") {
+        displayDimensions.clear()
+        snapshotRegistry.clearVirtualDisplays()
+        sensitiveConfirmGate?.invalidateVirtualDisplaySessions(reason)
+        ExecutorRuntimeState.clearVirtualDisplayWindows()
+    }
+
+    internal fun trackedDisplayDimensions(displayId: Int): Pair<Int, Int>? = displayDimensions[displayId]
 
     override fun executeVirtualDisplayAction(action: String, params: JsonObject): ActionExecutionOutcome {
         if (isPausedProvider()) {
@@ -189,7 +207,16 @@ class VirtualDisplayActionHandlers(
             true
         }
 
-        return when (val result = shizukuOps.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)) {
+        val imePolicyMode = if (params.hasNonNull("ime_policy")) {
+            val raw = params.strictStringParam("ime_policy")
+                ?: return invalidParams(action, "ime_policy 若提供则必须为字符串（local 或 hide）")
+            HiddenApiSupport.normalizeImePolicyMode(raw)
+                ?: return invalidParams(action, "ime_policy 仅支持 local 或 hide，收到: $raw")
+        } else {
+            HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE
+        }
+
+        return when (val result = shizukuOps.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus, imePolicyMode)) {
             is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result)
             is ShizukuOperationResult.Success -> {
                 val createReport = result.value
@@ -210,6 +237,9 @@ class VirtualDisplayActionHandlers(
                     append(", policy=").append(createReport.imePolicy ?: -1)
                     if (!createReport.imePolicyName.isNullOrBlank()) {
                         append("(").append(createReport.imePolicyName).append(")")
+                    }
+                    if (!createReport.imePolicyRequested.isNullOrBlank()) {
+                        append(", requested=").append(createReport.imePolicyRequested)
                     }
                     append(", degraded=").append(createReport.imePolicyDegraded)
                     append(", fallback=").append(createReport.imePolicyFallbackApplied)
@@ -247,6 +277,9 @@ class VirtualDisplayActionHandlers(
                                 if (createReport.imePolicyName != null) {
                                     put("policy_name", createReport.imePolicyName)
                                 }
+                                if (createReport.imePolicyRequested != null) {
+                                    put("requested_policy", createReport.imePolicyRequested)
+                                }
                                 put("degraded", createReport.imePolicyDegraded)
                                 put("fallback_applied", createReport.imePolicyFallbackApplied)
                                 if (createReport.imePolicyApi != null) {
@@ -266,6 +299,7 @@ class VirtualDisplayActionHandlers(
 
     private fun handleDestroy(params: JsonObject): ActionExecutionOutcome {
         val action = "display.destroy"
+        val startedAtMs = nowMsProvider()
         val displayId = parseRequiredVirtualDisplayId(action, params)
             ?: return invalidDisplayIdOutcome(action, params)
 
@@ -279,6 +313,10 @@ class VirtualDisplayActionHandlers(
         return when (val result = shizukuOps.destroyVirtualDisplayWithReport(displayId, migrateTasks)) {
             is ShizukuOperationResult.Failure -> {
                 if (result.code == ErrorCodes.ERR_INVALID_PARAMS) {
+                    displayDimensions.remove(displayId)
+                    snapshotRegistry.clearDisplay(displayId)
+                    sensitiveConfirmGate?.invalidateDisplaySession(displayId)
+                    ExecutorRuntimeState.clearDisplayWindow(displayId)
                     onVirtualDisplayDestroyed(displayId)
                 }
                 shizukuFailureOutcome(action, result)
@@ -288,6 +326,7 @@ class VirtualDisplayActionHandlers(
                 displayDimensions.remove(displayId)
                 snapshotRegistry.clearDisplay(displayId)
                 sensitiveConfirmGate?.invalidateDisplaySession(displayId)
+                ExecutorRuntimeState.clearDisplayWindow(displayId)
                 onVirtualDisplayDestroyed(displayId)
 
                 if (report.migrationAttempted || report.migrationDegraded ||
@@ -317,13 +356,33 @@ class VirtualDisplayActionHandlers(
                     runCatching { auditLogger(ACTION_DISPLAY_MIGRATE_TASKS, migrateCode, migrateSummary) }
                 }
 
+                val finishedAtMs = nowMsProvider()
+                val durationMs = (finishedAtMs - startedAtMs).coerceAtLeast(0L)
+                val resolvedDisplay0Pkg = report.display0PackageAfter ?: report.display0PackageBefore
+                val resolvedImeDisplayId = report.imeDisplayIdAfter ?: report.imeDisplayIdBefore
+                val resolvedImeWindowPkg = report.imeFocusedWindowPackageAfter ?: report.imeFocusedWindowPackageBefore
+                val resolvedImeBound = report.imeBoundToMethodAfter ?: report.imeBoundToMethodBefore
+                val resolvedImeShown = report.imeInputShownAfter ?: report.imeInputShownBefore
+                val obsAuditSuffix = buildFocusImeAuditSuffix(
+                    durationMs = durationMs,
+                    startedAtMs = startedAtMs,
+                    finishedAtMs = finishedAtMs,
+                    focusedDisplayBefore = report.focusedDisplayIdBefore,
+                    focusedDisplayAfter = report.focusedDisplayIdAfter,
+                    display0Package = resolvedDisplay0Pkg,
+                    imeDisplayId = resolvedImeDisplayId,
+                    imeFocusedWindowPackage = resolvedImeWindowPkg,
+                    imeBoundToMethod = resolvedImeBound,
+                    imeInputShown = resolvedImeShown,
+                )
+
                 val destroyAuditSummary = when {
                     report.migrationDegraded ->
-                        "display.destroy 成功（任务回迁降级）：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=${report.failedTaskIds.size}, reason=${report.migrationError ?: "unknown"}"
+                        "display.destroy 成功（任务回迁降级）：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=${report.failedTaskIds.size}, reason=${report.migrationError ?: "unknown"}$obsAuditSuffix"
                     report.migrationAttempted ->
-                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=0, api=${report.migrationApi ?: "unknown"}, d0_fg_restored=${report.display0ForegroundRestored}"
+                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=${report.migratedTaskIds.size}, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, failed=0, api=${report.migrationApi ?: "unknown"}, d0_fg_restored=${report.display0ForegroundRestored}$obsAuditSuffix"
                     else ->
-                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=0, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}"
+                        "display.destroy 成功：display_id=$displayId, policy=${report.migratePolicy}, migrated=0, destroyed=${report.destroyedTasks.size}, skipped=${report.skippedTasks.size}, d0_fg_restored=${report.display0ForegroundRestored}$obsAuditSuffix"
                 }
 
                 ActionExecutionOutcome(
@@ -333,6 +392,9 @@ class VirtualDisplayActionHandlers(
                     data = buildJsonObject {
                         put("display_id", displayId)
                         put("destroyed", true)
+                        put("started_at_ms", startedAtMs)
+                        put("finished_at_ms", finishedAtMs)
+                        put("duration_ms", durationMs)
                         put("migrate_policy", report.migratePolicy)
                         put("migration_attempted", report.migrationAttempted)
                         put("migrated_task_count", report.migratedTaskIds.size)
@@ -378,6 +440,59 @@ class VirtualDisplayActionHandlers(
                         if (report.display0ForegroundActualTaskId != null) {
                             put("display0_foreground_actual_task_id", report.display0ForegroundActualTaskId)
                         }
+                        put("display0_focus_restored", report.display0FocusRestored)
+                        put("display0_focus_recheck_drifted", report.display0FocusRecheckDrifted)
+                        if (report.focusedDisplayIdBefore != null) {
+                            put("focused_display_id_before", report.focusedDisplayIdBefore)
+                        }
+                        if (report.focusedDisplayIdAfter != null) {
+                            put("focused_display_id_after", report.focusedDisplayIdAfter)
+                        }
+                        if (report.display0PackageBefore != null) {
+                            put("display0_package_before", report.display0PackageBefore)
+                        }
+                        if (report.display0PackageAfter != null) {
+                            put("display0_package_after", report.display0PackageAfter)
+                        }
+                        if (resolvedDisplay0Pkg != null) {
+                            put("display0_package", resolvedDisplay0Pkg)
+                        }
+                        if (report.imeDisplayIdBefore != null) {
+                            put("ime_display_id_before", report.imeDisplayIdBefore)
+                        }
+                        if (report.imeDisplayIdAfter != null) {
+                            put("ime_display_id_after", report.imeDisplayIdAfter)
+                        }
+                        if (resolvedImeDisplayId != null) {
+                            put("ime_display_id", resolvedImeDisplayId)
+                        }
+                        if (report.imeFocusedWindowPackageBefore != null) {
+                            put("ime_focused_window_package_before", report.imeFocusedWindowPackageBefore)
+                        }
+                        if (report.imeFocusedWindowPackageAfter != null) {
+                            put("ime_focused_window_package_after", report.imeFocusedWindowPackageAfter)
+                        }
+                        if (resolvedImeWindowPkg != null) {
+                            put("ime_focused_window_package", resolvedImeWindowPkg)
+                        }
+                        if (report.imeBoundToMethodBefore != null) {
+                            put("ime_bound_to_method_before", report.imeBoundToMethodBefore)
+                        }
+                        if (report.imeBoundToMethodAfter != null) {
+                            put("ime_bound_to_method_after", report.imeBoundToMethodAfter)
+                        }
+                        if (resolvedImeBound != null) {
+                            put("ime_bound_to_method", resolvedImeBound)
+                        }
+                        if (report.imeInputShownBefore != null) {
+                            put("ime_input_shown_before", report.imeInputShownBefore)
+                        }
+                        if (report.imeInputShownAfter != null) {
+                            put("ime_input_shown_after", report.imeInputShownAfter)
+                        }
+                        if (resolvedImeShown != null) {
+                            put("ime_input_shown", resolvedImeShown)
+                        }
                     },
                     auditSummary = destroyAuditSummary,
                 )
@@ -410,6 +525,7 @@ class VirtualDisplayActionHandlers(
 
     private fun handleLaunch(params: JsonObject): ActionExecutionOutcome {
         val action = "display.launch"
+        val startedAtMs = nowMsProvider()
         val displayId = parseRequiredVirtualDisplayId(action, params)
             ?: return invalidDisplayIdOutcome(action, params)
 
@@ -507,6 +623,21 @@ class VirtualDisplayActionHandlers(
                     }
                     runCatching { auditLogger(ACTION_DISPLAY_FOCUS_POLICY, focusAuditCode, focusAuditSummary) }
                 }
+                val finishedAtMs = nowMsProvider()
+                val switchAppBounce = evaluateAndRunSwitchAppBounceAfterLaunch(
+                    displayId = displayId,
+                    packageName = packageName,
+                    report = report,
+                )
+                val finalFinishedAtMs = nowMsProvider().coerceAtLeast(finishedAtMs)
+                val durationMs = (finalFinishedAtMs - startedAtMs).coerceAtLeast(0L)
+                val resolvedDisplay0Pkg = report.display0PackageAfter ?: report.display0PackageBefore
+                val resolvedImeDisplayId = report.imeDisplayIdAfter ?: report.imeDisplayIdBefore
+                val resolvedImeWindowPkg = report.imeFocusedWindowPackageAfter ?: report.imeFocusedWindowPackageBefore
+                val resolvedImeBound = report.imeBoundToMethodAfter ?: report.imeBoundToMethodBefore
+                val resolvedImeShown = switchAppBounce.imeInputShownAfter
+                    ?: report.imeInputShownAfter
+                    ?: report.imeInputShownBefore
                 ActionExecutionOutcome(
                     ok = true,
                     code = ErrorCodes.OK,
@@ -519,9 +650,56 @@ class VirtualDisplayActionHandlers(
                         }
                         put("keep_task_on_destroy", keepTaskOnDestroy)
                         put("focus_mode", report.focusMode)
+                        put("started_at_ms", startedAtMs)
+                        put("finished_at_ms", finalFinishedAtMs)
+                        put("duration_ms", durationMs)
+                        if (report.launchApi != null) {
+                            put("launch_api", report.launchApi)
+                        }
+                        put("task_reused", report.taskReused)
+                        if (report.focusedDisplayIdBefore != null) {
+                            put("focused_display_id_before", report.focusedDisplayIdBefore)
+                        }
+                        if (report.focusedDisplayIdAfter != null) {
+                            put("focused_display_id_after", report.focusedDisplayIdAfter)
+                        }
+                        if (resolvedDisplay0Pkg != null) {
+                            put("display0_package", resolvedDisplay0Pkg)
+                        }
+                        if (resolvedImeDisplayId != null) {
+                            put("ime_display_id", resolvedImeDisplayId)
+                        }
+                        if (resolvedImeWindowPkg != null) {
+                            put("ime_focused_window_package", resolvedImeWindowPkg)
+                        }
+                        if (resolvedImeBound != null) {
+                            put("ime_bound_to_method", resolvedImeBound)
+                        }
+                        if (resolvedImeShown != null) {
+                            put("ime_input_shown", resolvedImeShown)
+                        }
+                        put("switch_app_bounce_triggered", switchAppBounce.triggered)
+                        put("switch_app_bounce_reason", switchAppBounce.reason)
+                        if (switchAppBounce.skipReason != null) {
+                            put("switch_app_bounce_skip_reason", switchAppBounce.skipReason)
+                        }
+                        put("switch_app_bounce_delay_ms", switchAppBounce.delayMs)
+                        if (switchAppBounce.succeeded != null) {
+                            put("switch_app_bounce_succeeded", switchAppBounce.succeeded)
+                        }
                         put("focus", launchReportToJson(report))
+                        put("switch_app_bounce", switchAppBounce.toJsonObject())
                     },
-                    auditSummary = buildLaunchAuditSummary(displayId, packageName, keepTaskOnDestroy, report),
+                    auditSummary = buildLaunchAuditSummary(
+                        displayId = displayId,
+                        packageName = packageName,
+                        keepTaskOnDestroy = keepTaskOnDestroy,
+                        report = report,
+                        switchAppBounce = switchAppBounce,
+                        startedAtMs = startedAtMs,
+                        finishedAtMs = finalFinishedAtMs,
+                        durationMs = durationMs,
+                    ),
                 )
             }
         }
@@ -572,11 +750,56 @@ class VirtualDisplayActionHandlers(
         if (report.display0PackageBefore != null) {
             put("display0_package_before", report.display0PackageBefore)
         }
+        if (report.display0PackageAfter != null) {
+            put("display0_package_after", report.display0PackageAfter)
+        }
         if (report.focusedDisplayIdBefore != null) {
             put("focused_display_id_before", report.focusedDisplayIdBefore)
         }
         if (report.focusedDisplayIdAfter != null) {
             put("focused_display_id_after", report.focusedDisplayIdAfter)
+        }
+        if (report.imeDisplayIdBefore != null) {
+            put("ime_display_id_before", report.imeDisplayIdBefore)
+        }
+        if (report.imeDisplayIdAfter != null) {
+            put("ime_display_id_after", report.imeDisplayIdAfter)
+        }
+        if (report.imeFocusedWindowPackageBefore != null) {
+            put("ime_focused_window_package_before", report.imeFocusedWindowPackageBefore)
+        }
+        if (report.imeFocusedWindowPackageAfter != null) {
+            put("ime_focused_window_package_after", report.imeFocusedWindowPackageAfter)
+        }
+        if (report.imeBoundToMethodBefore != null) {
+            put("ime_bound_to_method_before", report.imeBoundToMethodBefore)
+        }
+        if (report.imeBoundToMethodAfter != null) {
+            put("ime_bound_to_method_after", report.imeBoundToMethodAfter)
+        }
+        if (report.focusDriftDetected != null) {
+            put("focus_drift_detected", report.focusDriftDetected)
+        }
+        if (report.imeDesyncDetected != null) {
+            put("ime_desync_detected", report.imeDesyncDetected)
+        }
+        if (report.imeHealthyAfter != null) {
+            put("ime_healthy_after", report.imeHealthyAfter)
+        }
+        if (report.imeConnectionHealthyAfter != null) {
+            put("ime_connection_healthy_after", report.imeConnectionHealthyAfter)
+        }
+        if (report.imeInputShownPreserved != null) {
+            put("ime_input_shown_preserved", report.imeInputShownPreserved)
+        }
+        if (report.imeInputShownBefore != null) {
+            put("ime_input_shown_before", report.imeInputShownBefore)
+        }
+        if (report.imeInputShownAfter != null) {
+            put("ime_input_shown_after", report.imeInputShownAfter)
+        }
+        if (report.moveTaskToFront != null) {
+            put("move_task_to_front", report.moveTaskToFront)
         }
         put(
             "restore_attempts",
@@ -605,11 +828,18 @@ class VirtualDisplayActionHandlers(
         packageName: String,
         keepTaskOnDestroy: Boolean,
         report: VirtualDisplayLaunchResult,
+        switchAppBounce: SwitchAppBounceReport? = null,
+        startedAtMs: Long? = null,
+        finishedAtMs: Long? = null,
+        durationMs: Long? = null,
     ): String = buildString {
         append("display.launch 成功：display_id=").append(displayId)
         append(", pkg=").append(packageName)
         append(", keep_task_on_destroy=").append(keepTaskOnDestroy)
         append(", focus_mode=").append(report.focusMode)
+        if (report.launchApi != null) {
+            append(", launch_api=").append(report.launchApi)
+        }
         if (report.taskReused) {
             append(", reused=true")
         }
@@ -624,7 +854,37 @@ class VirtualDisplayActionHandlers(
             if (report.restoreApi != null) {
                 append(", restore_api=").append(report.restoreApi)
             }
+        } else if (report.restoreApi != null) {
+            append(", restore_api=").append(report.restoreApi)
         }
+        if (report.focusDriftDetected != null) {
+            append(", focus_drift=").append(report.focusDriftDetected)
+        }
+        if (report.imeDesyncDetected != null) {
+            append(", ime_desync=").append(report.imeDesyncDetected)
+        }
+        if (switchAppBounce != null && switchAppBounce.moveTaskToFront) {
+            append(", switch_bounce_triggered=").append(switchAppBounce.triggered)
+            append(", switch_bounce_reason=").append(switchAppBounce.reason)
+            append(", switch_bounce_delay_ms=").append(switchAppBounce.delayMs)
+            if (switchAppBounce.succeeded != null) {
+                append(", switch_bounce_succeeded=").append(switchAppBounce.succeeded)
+            }
+        }
+        append(
+            buildFocusImeAuditSuffix(
+                durationMs = durationMs,
+                startedAtMs = startedAtMs,
+                finishedAtMs = finishedAtMs,
+                focusedDisplayBefore = report.focusedDisplayIdBefore,
+                focusedDisplayAfter = report.focusedDisplayIdAfter,
+                display0Package = report.display0PackageAfter ?: report.display0PackageBefore,
+                imeDisplayId = report.imeDisplayIdAfter ?: report.imeDisplayIdBefore,
+                imeFocusedWindowPackage = report.imeFocusedWindowPackageAfter ?: report.imeFocusedWindowPackageBefore,
+                imeBoundToMethod = report.imeBoundToMethodAfter ?: report.imeBoundToMethodBefore,
+                imeInputShown = switchAppBounce?.imeInputShownAfter ?: report.imeInputShownAfter ?: report.imeInputShownBefore,
+            ),
+        )
     }
 
     private fun handleTasks(params: JsonObject): ActionExecutionOutcome {
@@ -798,135 +1058,37 @@ class VirtualDisplayActionHandlers(
         checkDisplayWindowGuard(action, displayId)?.let { return it }
 
         if (x != null && y != null) {
-            // 虚拟屏坐标点按兜底检查：若虚拟屏界面树可用，按坐标命中节点执行硬拒绝与主屏敏感词弹窗确认
-            var confirmedByUser = false
-            var confirmAuditSuffix = ""
-            val treeCapture = runCatching {
-                displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES)
-            }.getOrNull()
-            if (treeCapture is UiTreeCaptureResult.Success) {
-                val hitNode = SensitiveConfirmationPolicy.findDeepestNodeAt(treeCapture.payload.nodes, x, y)
-                if (hitNode != null) {
-                    if (passwordHandoffCoordinator != null) {
-                        when (
-                            val handoffDecision = PasswordHandoffPolicy.evaluateNode(
-                                foregroundPackage = treeCapture.payload.packageName,
-                                foregroundClassName = treeCapture.payload.activityClassName,
-                                nodePackageName = treeCapture.payload.packageName,
-                                isPassword = hitNode.password,
-                                isEditable = hitNode.editable,
-                                className = hitNode.className,
-                                viewIdResourceName = hitNode.viewId,
-                                labelText = hitNode.text,
-                                contentDescription = hitNode.contentDescription,
-                            )
-                        ) {
-                            is HandoffTriggerDecision.HardDeny -> {
-                                return blockedOutcome(
-                                    action = action,
-                                    code = handoffDecision.code,
-                                    reason = handoffDecision.reason,
-                                    displayId = displayId,
-                                )
-                            }
-                            is HandoffTriggerDecision.TriggerHandoff -> {
-                                val outcome = passwordHandoffCoordinator.performHandoff(
-                                    action = action,
-                                    packageName = handoffDecision.packageName,
-                                    reason = handoffDecision.reason,
-                                    displayId = displayId,
-                                )
-                                return passwordHandoffCoordinator.toActionOutcome(action, outcome)
-                            }
-                            HandoffTriggerDecision.NotApplicable -> Unit
-                        }
+            val trackedWindow = ExecutorRuntimeState.getDisplayWindow(displayId)
+            var tapWakeAudit: WakeInjectionAudit? = null
+            return CoordTapCoordinator.executeCoordsTap(
+                action = action,
+                displayId = displayId,
+                x = x,
+                y = y,
+                registry = snapshotRegistry,
+                expectedPackageName = trackedWindow?.first,
+                expectedActivityClassName = trackedWindow?.second,
+                liveTreeProvider = { displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES) },
+                dispatchGesture = {
+                    val (result, wakeAudit) = executeShizukuInjectionWithLazyWake(action, displayId) {
+                        shizukuOps.injectTap(displayId, x, y)
                     }
-
-                    val hardBlocked = hitNode.password ||
-                        hitNode.redacted ||
-                        OperationSafetyGuard.isSensitiveTargetNode(
-                            isPassword = hitNode.password,
-                            viewIdResourceName = hitNode.viewId,
-                            className = hitNode.className,
-                            text = hitNode.text,
-                            contentDescription = hitNode.contentDescription,
-                        )
-                    if (hardBlocked) {
-                        return blockedSensitiveNodeOutcome(
-                            action = action,
-                            displayId = displayId,
-                            reason = "虚拟屏目标坐标命中敏感支付/密码/验证码保护规则，拒绝执行 display.tap",
-                        )
+                    tapWakeAudit = wakeAudit
+                    when (result) {
+                        is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result, wakeAudit)
+                        is ShizukuOperationResult.Success -> null
                     }
-                    if (sensitiveConfirmGate != null) {
-                        val pageTitle = UiTreeExtractor.extractPageTitle(treeCapture.payload.nodes)
-                        when (
-                            val confirm = sensitiveConfirmGate.checkAndConfirmWithContext(
-                                action = action,
-                                displayId = displayId,
-                                packageName = treeCapture.payload.packageName,
-                                activityClassName = treeCapture.payload.activityClassName,
-                                pageTitle = pageTitle,
-                                textCandidates = listOf(hitNode.text, hitNode.contentDescription),
-                            )
-                        ) {
-                            is ConfirmationGateDecision.Rejected -> {
-                                return ActionExecutionOutcome(
-                                    ok = false,
-                                    code = confirm.errorCode,
-                                    message = confirm.message,
-                                    data = buildJsonObject {
-                                        put("display_id", displayId)
-                                        put("mode", "coords")
-                                        put("confirmation_required", true)
-                                        put("confirmed", false)
-                                    },
-                                    auditSummary = confirm.auditSummary,
-                                    localRequiresApproval = true,
-                                )
-                            }
-                            is ConfirmationGateDecision.Approved -> {
-                                confirmedByUser = true
-                                confirmAuditSuffix = ", ${confirm.auditTag}"
-                            }
-                            is ConfirmationGateDecision.BypassedByWhitelist -> {
-                                confirmAuditSuffix = ", whitelist_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                            }
-                            is ConfirmationGateDecision.BypassedBySessionGrant -> {
-                                confirmAuditSuffix = ", session_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                            }
-                            ConfirmationGateDecision.NotSensitive,
-                            ConfirmationGateDecision.BypassedByLocalSetting,
-                            -> Unit
-                        }
-                    }
-                }
-            }
-
-            val (result, wakeAudit) = executeShizukuInjectionWithLazyWake(action, displayId) {
-                shizukuOps.injectTap(displayId, x, y)
-            }
-            return when (result) {
-                is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result, wakeAudit)
-                is ShizukuOperationResult.Success -> ActionExecutionOutcome(
-                    ok = true,
-                    code = ErrorCodes.OK,
-                    message = "success",
-                    data = buildJsonObject {
-                        put("display_id", displayId)
-                        put("mode", "coords")
-                        put("x", x.toDouble())
-                        put("y", y.toDouble())
-                        if (confirmedByUser) {
-                            put("confirmation_required", true)
-                            put("confirmed", true)
-                        }
-                        put("wake", wakeAudit.toJsonObject())
-                    },
-                    auditSummary = "display.tap 成功：display_id=$displayId, (${x.toInt()},${y.toInt()})$confirmAuditSuffix${wakeAudit.auditSuffix}",
-                    localRequiresApproval = confirmedByUser,
-                )
-            }
+                },
+                extraSuccessData = {
+                    tapWakeAudit?.let { put("wake", it.toJsonObject()) }
+                },
+                includeDisplayIdInData = true,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                passwordHandoffCoordinator = passwordHandoffCoordinator,
+                successAuditBuilder = { _, confirmAuditSuffix ->
+                    "display.tap 成功：display_id=$displayId, (${x.toInt()},${y.toInt()})$confirmAuditSuffix${tapWakeAudit?.auditSuffix.orEmpty()}"
+                },
+            )
         }
 
         if (!refQuery.isNullOrEmpty()) {
@@ -974,7 +1136,13 @@ class VirtualDisplayActionHandlers(
             }
         }
 
-        val payload = when (val capture = displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES)) {
+        val trackedWindowForLookup = ExecutorRuntimeState.getDisplayWindow(displayId)
+        val reusedExpectTree = ExpectTreeReuseContext.getFreshTree(
+            displayId = displayId,
+            expectedPackageName = trackedWindowForLookup?.first,
+            expectedActivityClassName = trackedWindowForLookup?.second,
+        )
+        val payload = reusedExpectTree ?: when (val capture = displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES)) {
             is UiTreeCaptureResult.Blocked -> {
                 return ActionExecutionOutcome(
                     ok = false,
@@ -1257,105 +1425,56 @@ class VirtualDisplayActionHandlers(
 
         checkDisplayWindowGuard(action, displayId)?.let { return it }
 
-        var confirmedByUser = false
-        var confirmAuditSuffix = ""
-        val treeCapture = runCatching {
-            displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES)
-        }.getOrNull()
-        if (treeCapture is UiTreeCaptureResult.Success) {
-            val hitNode = SensitiveConfirmationPolicy.findDeepestNodeAt(treeCapture.payload.nodes, x, y)
-            if (hitNode != null) {
-                val hardBlocked = hitNode.password ||
-                    hitNode.redacted ||
-                    OperationSafetyGuard.isSensitiveTargetNode(
-                        isPassword = hitNode.password,
-                        viewIdResourceName = hitNode.viewId,
-                        className = hitNode.className,
-                        text = hitNode.text,
-                        contentDescription = hitNode.contentDescription,
-                    )
-                if (hardBlocked) {
-                    return blockedSensitiveNodeOutcome(
-                        action = action,
-                        displayId = displayId,
-                        reason = "虚拟屏目标坐标命中敏感支付/密码/验证码保护规则，拒绝执行 display.long_press",
-                    )
+        val trackedWindow = ExecutorRuntimeState.getDisplayWindow(displayId)
+        var longPressWakeAudit: WakeInjectionAudit? = null
+        return CoordTapCoordinator.executeCoordsTap(
+            action = action,
+            displayId = displayId,
+            x = x,
+            y = y,
+            registry = snapshotRegistry,
+            expectedPackageName = trackedWindow?.first,
+            expectedActivityClassName = trackedWindow?.second,
+            liveTreeProvider = { displayTreeProvider(displayId, UiTreeExtractor.DEFAULT_MAX_NODES) },
+            dispatchGesture = {
+                val (result, wakeAudit) = executeShizukuInjectionWithLazyWake(action, displayId) {
+                    shizukuOps.injectLongPress(displayId, x, y, durationMs)
                 }
-                if (sensitiveConfirmGate != null) {
-                    when (
-                        val confirm = sensitiveConfirmGate.checkAndConfirm(
-                            action = action,
-                            displayId = displayId,
-                            packageName = treeCapture.payload.packageName,
-                            hitNode.text,
-                            hitNode.contentDescription,
-                        )
-                    ) {
-                        is ConfirmationGateDecision.Rejected -> {
-                            return ActionExecutionOutcome(
-                                ok = false,
-                                code = confirm.errorCode,
-                                message = confirm.message,
-                                data = buildJsonObject {
-                                    put("display_id", displayId)
-                                    put("confirmation_required", true)
-                                    put("confirmed", false)
-                                },
-                                auditSummary = confirm.auditSummary,
-                                localRequiresApproval = true,
-                            )
-                        }
-                        is ConfirmationGateDecision.Approved -> {
-                            confirmedByUser = true
-                            confirmAuditSuffix = ", ${confirm.auditTag}"
-                        }
-                        is ConfirmationGateDecision.BypassedByWhitelist -> {
-                            confirmAuditSuffix = ", whitelist_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                        }
-                        is ConfirmationGateDecision.BypassedBySessionGrant -> {
-                            confirmAuditSuffix = ", session_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                        }
-                        ConfirmationGateDecision.NotSensitive,
-                        ConfirmationGateDecision.BypassedByLocalSetting,
-                        -> Unit
-                    }
+                longPressWakeAudit = wakeAudit
+                when (result) {
+                    is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result, wakeAudit)
+                    is ShizukuOperationResult.Success -> null
                 }
-            }
-        }
-
-        val (result, wakeAudit) = executeShizukuInjectionWithLazyWake(action, displayId) {
-            shizukuOps.injectLongPress(displayId, x, y, durationMs)
-        }
-        return when (result) {
-            is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result, wakeAudit)
-            is ShizukuOperationResult.Success -> ActionExecutionOutcome(
-                ok = true,
-                code = ErrorCodes.OK,
-                message = "success",
-                data = buildJsonObject {
-                    put("display_id", displayId)
-                    put("x", x.toDouble())
-                    put("y", y.toDouble())
-                    put("duration_ms", durationMs)
-                    if (confirmedByUser) {
-                        put("confirmation_required", true)
-                        put("confirmed", true)
-                    }
-                    put("wake", wakeAudit.toJsonObject())
-                },
-                auditSummary = "display.long_press 成功：display_id=$displayId, (${x.toInt()},${y.toInt()}), ${durationMs}ms$confirmAuditSuffix${wakeAudit.auditSuffix}",
-                localRequiresApproval = confirmedByUser,
-            )
-        }
+            },
+            modeLabel = null,
+            extraSuccessData = {
+                put("duration_ms", durationMs)
+                longPressWakeAudit?.let { put("wake", it.toJsonObject()) }
+            },
+            includeDisplayIdInData = true,
+            sensitiveConfirmGate = sensitiveConfirmGate,
+            passwordHandoffCoordinator = passwordHandoffCoordinator,
+            successAuditBuilder = { _, confirmAuditSuffix ->
+                "display.long_press 成功：display_id=$displayId, (${x.toInt()},${y.toInt()}), ${durationMs}ms$confirmAuditSuffix${longPressWakeAudit?.auditSuffix.orEmpty()}"
+            },
+        )
     }
 
     private fun handleInput(params: JsonObject): ActionExecutionOutcome {
         val action = "display.input"
+        val startedAtMs = nowMsProvider()
         val displayId = parseRequiredVirtualDisplayId(action, params)
             ?: return invalidDisplayIdOutcome(action, params)
 
         val text = params.strictStringParam("text")
             ?: return invalidParams(action, "display.input 缺少有效的 text 字符串参数")
+
+        val allowFocusFallback = if (params.hasNonNull("allow_focus_fallback")) {
+            params.strictBooleanParam("allow_focus_fallback")
+                ?: return invalidParams(action, "display.input 参数 allow_focus_fallback 若提供则必须为布尔值")
+        } else {
+            true
+        }
 
         checkDisplayWindowGuard(action, displayId)?.let { guardOutcome ->
             return guardOutcome.copy(
@@ -1407,6 +1526,11 @@ class VirtualDisplayActionHandlers(
             }
         }
 
+        val baselineProbe = when (val probeRes = runCatching { shizukuOps.probeMainDisplayFocusAndIme() }.getOrNull()) {
+            is ShizukuOperationResult.Success -> probeRes.value.takeIf { it.available }
+            else -> null
+        }
+
         val (result, wakeAudit) = executeInjectionWithLazyWake(
             triggerAction = action,
             displayId = displayId,
@@ -1414,34 +1538,1110 @@ class VirtualDisplayActionHandlers(
             isRetryableFailure = { res ->
                 res is DisplayInputResult.Failure && res.errorCode in RETRYABLE_INPUT_FAILURE_CODES
             },
-            inject = { displayInputProvider(displayId, text) },
+            inject = { invokeDisplayInput(displayId, text, allowFocusFallback) },
         )
+
+        val imeFocusAudit = runInputImeRechecksAndRecovery(
+            displayId = displayId,
+            textLength = text.length,
+            baseline = baselineProbe,
+        )
+        val finishedAtMs = nowMsProvider()
+        val durationMs = (finishedAtMs - startedAtMs).coerceAtLeast(0L)
+        val resolvedFocusedBefore = imeFocusAudit.baseline?.focusedDisplayId
+        val resolvedFocusedAfter = imeFocusAudit.finalState?.focusedDisplayId
+        val resolvedDisplay0Pkg = imeFocusAudit.finalState?.display0Package
+            ?: imeFocusAudit.finalState?.focusedWindowPackage
+            ?: imeFocusAudit.baseline?.display0Package
+            ?: imeFocusAudit.baseline?.focusedWindowPackage
+        val resolvedImeDisplayId = imeFocusAudit.finalState?.imeDisplayId
+            ?: imeFocusAudit.baseline?.imeDisplayId
+        val resolvedImeWindowPkg = imeFocusAudit.finalState?.imeFocusedWindowPackage
+            ?: imeFocusAudit.baseline?.imeFocusedWindowPackage
+        val resolvedImeBound = imeFocusAudit.finalState?.imeBoundToMethod
+            ?: imeFocusAudit.baseline?.imeBoundToMethod
+        val resolvedImeShown = imeFocusAudit.finalState?.imeInputShown
+            ?: imeFocusAudit.baseline?.imeInputShown
+        val inputTimingAuditSuffix = buildFocusImeAuditSuffix(
+            durationMs = durationMs,
+            startedAtMs = startedAtMs,
+            finishedAtMs = finishedAtMs,
+            focusedDisplayBefore = resolvedFocusedBefore,
+            focusedDisplayAfter = resolvedFocusedAfter,
+            display0Package = resolvedDisplay0Pkg,
+            imeDisplayId = resolvedImeDisplayId,
+            imeFocusedWindowPackage = resolvedImeWindowPkg,
+            imeBoundToMethod = resolvedImeBound,
+            imeInputShown = resolvedImeShown,
+        )
+
+        fun JsonObjectBuilder.putInputCommonDiagnostics(
+            inputPath: String?,
+            targetWasFocused: Boolean?,
+            selectionPath: String?,
+        ) {
+            put("display_id", displayId)
+            put("text_length", text.length)
+            put("allow_focus_fallback", allowFocusFallback)
+            put("started_at_ms", startedAtMs)
+            put("finished_at_ms", finishedAtMs)
+            put("duration_ms", durationMs)
+            if (!inputPath.isNullOrBlank()) {
+                put("input_path", inputPath)
+            }
+            if (targetWasFocused != null) {
+                put("target_was_focused", targetWasFocused)
+            }
+            if (!selectionPath.isNullOrBlank()) {
+                put("selection_path", selectionPath)
+            }
+            if (resolvedFocusedBefore != null) {
+                put("focused_display_id_before", resolvedFocusedBefore)
+            }
+            if (resolvedFocusedAfter != null) {
+                put("focused_display_id_after", resolvedFocusedAfter)
+            }
+            if (resolvedDisplay0Pkg != null) {
+                put("display0_package", resolvedDisplay0Pkg)
+            }
+            if (resolvedImeDisplayId != null) {
+                put("ime_display_id", resolvedImeDisplayId)
+            }
+            if (resolvedImeWindowPkg != null) {
+                put("ime_focused_window_package", resolvedImeWindowPkg)
+            }
+            if (resolvedImeBound != null) {
+                put("ime_bound_to_method", resolvedImeBound)
+            }
+            if (resolvedImeShown != null) {
+                put("ime_input_shown", resolvedImeShown)
+            }
+            put("wake", wakeAudit.toJsonObject())
+            put("ime_focus", imeFocusAudit.toJsonObject())
+        }
+
         return when (result) {
             is DisplayInputResult.Success -> ActionExecutionOutcome(
                 ok = true,
                 code = ErrorCodes.OK,
                 message = "success",
                 data = buildJsonObject {
-                    put("display_id", displayId)
-                    put("text_length", text.length)
-                    put("wake", wakeAudit.toJsonObject())
+                    putInputCommonDiagnostics(
+                        inputPath = result.inputPath,
+                        targetWasFocused = result.targetWasFocused,
+                        selectionPath = result.selectionPath,
+                    )
                 },
-                // 审计摘要严格只记录长度，绝不记录输入文本明文
-                auditSummary = "display.input 成功：display_id=$displayId, text_length=${text.length}${wakeAudit.auditSuffix}",
+                // 审计摘要严格只记录长度、填字/命中路径与焦点/IME 状态，绝不记录输入文本明文
+                auditSummary = buildString {
+                    append("display.input 成功：display_id=").append(displayId)
+                    append(", text_length=").append(text.length)
+                    append(", allow_focus_fallback=").append(allowFocusFallback)
+                    if (!result.inputPath.isNullOrBlank()) {
+                        append(", input_path=").append(result.inputPath)
+                    }
+                    if (!result.selectionPath.isNullOrBlank()) {
+                        append(", selection_path=").append(result.selectionPath)
+                    }
+                    if (result.targetWasFocused != null) {
+                        append(", target_was_focused=").append(result.targetWasFocused)
+                    }
+                    append(inputTimingAuditSuffix)
+                    append(imeFocusAudit.auditSuffix)
+                    append(wakeAudit.auditSuffix)
+                },
             )
             is DisplayInputResult.Failure -> ActionExecutionOutcome(
                 ok = false,
                 code = result.errorCode,
                 message = result.message,
                 data = buildJsonObject {
-                    put("display_id", displayId)
-                    put("text_length", text.length)
-                    put("wake", wakeAudit.toJsonObject())
+                    putInputCommonDiagnostics(
+                        inputPath = result.inputPath,
+                        targetWasFocused = result.targetWasFocused,
+                        selectionPath = result.selectionPath,
+                    )
                 },
-                // 审计摘要严格只记录长度，绝不记录输入文本明文
-                auditSummary = "display.input 失败(${result.errorCode})：display_id=$displayId, text_length=${text.length}${wakeAudit.auditSuffix}",
+                // 审计摘要严格只记录长度、填字/命中路径与焦点/IME 状态，绝不记录输入文本明文
+                auditSummary = buildString {
+                    append("display.input 失败(").append(result.errorCode).append(")：display_id=").append(displayId)
+                    append(", text_length=").append(text.length)
+                    append(", allow_focus_fallback=").append(allowFocusFallback)
+                    if (!result.inputPath.isNullOrBlank()) {
+                        append(", input_path=").append(result.inputPath)
+                    }
+                    if (!result.selectionPath.isNullOrBlank()) {
+                        append(", selection_path=").append(result.selectionPath)
+                    }
+                    if (result.targetWasFocused != null) {
+                        append(", target_was_focused=").append(result.targetWasFocused)
+                    }
+                    append(inputTimingAuditSuffix)
+                    append(imeFocusAudit.auditSuffix)
+                    append(wakeAudit.auditSuffix)
+                },
             )
         }
+    }
+
+    private fun invokeDisplayInput(
+        displayId: Int,
+        text: String,
+        allowFocusFallback: Boolean,
+    ): DisplayInputResult {
+        if (displayInputWithOptionsProvider != null) {
+            return displayInputWithOptionsProvider.invoke(displayId, text, allowFocusFallback)
+        }
+        if (displayInputProvider != null) {
+            return displayInputProvider.invoke(displayId, text)
+        }
+        val service = ExecutorRuntimeState.currentAccessibilityService()
+        return if (service == null) {
+            DisplayInputResult.Failure(
+                errorCode = ErrorCodes.ERR_ACCESSIBILITY_INACTIVE,
+                message = "无障碍服务未开启或尚未绑定，无法在虚拟屏执行文本输入",
+            )
+        } else {
+            service.performDisplayInput(
+                displayId = displayId,
+                text = text,
+                allowFocusFallback = allowFocusFallback,
+            )
+        }
+    }
+
+    private data class InputImeStageSnapshot(
+        val delayMs: Long,
+        val probeAvailable: Boolean,
+        val driftDetected: Boolean,
+        val focusDrifted: Boolean?,
+        val imeBindingDrifted: Boolean?,
+        val imeInputShownHidden: Boolean?,
+        val driftReasons: List<String>,
+        val state: MainDisplayFocusAndImeReport?,
+        val recoveryTriggered: Boolean,
+        val recovery: ImeBindingRecoveryReport?,
+    ) {
+        fun toJsonObject(): JsonObject = buildJsonObject {
+            put("delay_ms", delayMs)
+            put("probe_available", probeAvailable)
+            put("drift_detected", driftDetected)
+            if (focusDrifted != null) put("focus_drifted", focusDrifted)
+            if (imeBindingDrifted != null) put("ime_binding_drifted", imeBindingDrifted)
+            if (imeInputShownHidden != null) put("ime_input_shown_hidden", imeInputShownHidden)
+            if (driftReasons.isNotEmpty()) {
+                put("drift_reasons", buildJsonArray { driftReasons.forEach { add(JsonPrimitive(it)) } })
+            }
+            if (state != null) {
+                put("state", focusImeReportToJson(state))
+            }
+            put("recovery_triggered", recoveryTriggered)
+            if (recovery != null) {
+                put("recovery", imeRecoveryReportToJson(recovery))
+            }
+        }
+    }
+
+    private data class InputImeFocusAudit(
+        val probeAvailable: Boolean,
+        val baseline: MainDisplayFocusAndImeReport?,
+        val rechecks: List<InputImeStageSnapshot>,
+        val driftDetected: Boolean,
+        val recoveryTriggered: Boolean,
+        val recoverySucceeded: Boolean?,
+        val bounceTriggered: Boolean,
+        val bounceSucceeded: Boolean?,
+        val bounceTriggerReason: String?,
+        val bounceStrategy: String?,
+        val overlayType: String?,
+        val overlayTriggered: Boolean?,
+        val overlayAdded: Boolean?,
+        val overlayWindowFocused: Boolean?,
+        val overlayRemoved: Boolean?,
+        val overlayDwellMs: Long?,
+        val overlayError: String?,
+        val finalState: MainDisplayFocusAndImeReport?,
+        val finalBindingHealthy: Boolean?,
+        val imeInputShownPreserved: Boolean?,
+        val auditSuffix: String,
+    ) {
+        fun toJsonObject(): JsonObject = buildJsonObject {
+            put("probe_available", probeAvailable)
+            if (baseline != null) {
+                put("baseline", focusImeReportToJson(baseline))
+            }
+            put("rechecks", buildJsonArray { rechecks.forEach { add(it.toJsonObject()) } })
+            put("drift_detected", driftDetected)
+            put("recovery_triggered", recoveryTriggered)
+            if (recoverySucceeded != null) put("recovery_succeeded", recoverySucceeded)
+            put("bounce_triggered", bounceTriggered)
+            if (bounceSucceeded != null) put("bounce_succeeded", bounceSucceeded)
+            if (bounceTriggerReason != null) put("bounce_trigger_reason", bounceTriggerReason)
+            if (bounceStrategy != null) put("bounce_strategy", bounceStrategy)
+            if (overlayType != null) put("overlay_type", overlayType)
+            if (overlayTriggered != null) put("overlay_triggered", overlayTriggered)
+            if (overlayAdded != null) put("overlay_added", overlayAdded)
+            if (overlayWindowFocused != null) put("overlay_window_focused", overlayWindowFocused)
+            if (overlayRemoved != null) put("overlay_removed", overlayRemoved)
+            if (overlayDwellMs != null) put("overlay_dwell_ms", overlayDwellMs)
+            if (overlayError != null) put("overlay_error", overlayError)
+            if (finalState != null) put("final_state", focusImeReportToJson(finalState))
+            if (finalBindingHealthy != null) put("final_binding_healthy", finalBindingHealthy)
+            if (imeInputShownPreserved != null) put("ime_input_shown_preserved", imeInputShownPreserved)
+            baseline?.focusedDisplayId?.let { put("focused_display_id_before", it) }
+            finalState?.focusedDisplayId?.let { put("focused_display_id_after", it) }
+            (baseline?.display0Package ?: baseline?.focusedWindowPackage)?.let { put("display0_package_before", it) }
+            (finalState?.display0Package ?: finalState?.focusedWindowPackage)?.let { put("display0_package_after", it) }
+            baseline?.imeDisplayId?.let { put("ime_display_id_before", it) }
+            finalState?.imeDisplayId?.let { put("ime_display_id_after", it) }
+            baseline?.imeFocusedWindowPackage?.let { put("ime_focused_window_package_before", it) }
+            finalState?.imeFocusedWindowPackage?.let { put("ime_focused_window_package_after", it) }
+            baseline?.imeBoundToMethod?.let { put("ime_bound_to_method_before", it) }
+            finalState?.imeBoundToMethod?.let { put("ime_bound_to_method_after", it) }
+            baseline?.imeInputShown?.let { put("ime_input_shown_before", it) }
+            finalState?.imeInputShown?.let { put("ime_input_shown_after", it) }
+        }
+    }
+
+    private fun isSameMainDisplayTaskAndPackage(
+        baseline: MainDisplayFocusAndImeReport,
+        current: MainDisplayFocusAndImeReport,
+    ): Boolean {
+        val baseTaskId = baseline.display0TaskId?.takeIf { it > 0 }
+        val curTaskId = current.display0TaskId?.takeIf { it > 0 }
+        if (baseTaskId != null && curTaskId != null && baseTaskId != curTaskId) {
+            return false
+        }
+        val basePkg = baseline.display0Package?.trim()?.takeIf { it.isNotEmpty() }
+            ?: baseline.focusedWindowPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val curD0Pkg = current.display0Package?.trim()?.takeIf { it.isNotEmpty() }
+        if (basePkg != null && curD0Pkg != null && !basePkg.equals(curD0Pkg, ignoreCase = true)) {
+            return false
+        }
+        if (curTaskId == null &&
+            baseTaskId != null &&
+            (current.focusedRootTaskDisplayId == null || current.focusedRootTaskDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID) &&
+            current.focusedRootTaskId != null &&
+            current.focusedRootTaskId > 0 &&
+            current.focusedRootTaskId != baseTaskId
+        ) {
+            return false
+        }
+        if (curD0Pkg == null &&
+            basePkg != null &&
+            (current.focusedDisplayId == null || current.focusedDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID) &&
+            !current.focusedWindowPackage.isNullOrBlank() &&
+            !current.focusedWindowPackage.equals(basePkg, ignoreCase = true)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    private data class SwitchAppBounceReport(
+        val evaluated: Boolean,
+        val moveTaskToFront: Boolean,
+        val triggered: Boolean,
+        val succeeded: Boolean? = null,
+        val reason: String,
+        val skipReason: String? = null,
+        val delayMs: Long = 0L,
+        val cooldownMs: Long = SWITCH_APP_BOUNCE_COOLDOWN_MS,
+        val cooldownRemainingMs: Long? = null,
+        val strategy: String? = null,
+        val overlayType: String? = null,
+        val overlayAdded: Boolean? = null,
+        val overlayWindowFocused: Boolean? = null,
+        val overlayRemoved: Boolean? = null,
+        val overlayDwellMs: Long? = null,
+        val overlayForceRemoved: Boolean? = null,
+        val overlayForceRemoveReason: String? = null,
+        val overlayError: String? = null,
+        val imeInputShownAfter: Boolean? = null,
+        val imeInputShownPreservedAfter: Boolean? = null,
+    ) {
+        fun toJsonObject(): JsonObject = buildJsonObject {
+            put("evaluated", evaluated)
+            put("move_task_to_front", moveTaskToFront)
+            put("triggered", triggered)
+            if (succeeded != null) put("succeeded", succeeded)
+            put("reason", reason)
+            if (skipReason != null) put("skip_reason", skipReason)
+            put("delay_ms", delayMs)
+            put("cooldown_ms", cooldownMs)
+            if (cooldownRemainingMs != null) put("cooldown_remaining_ms", cooldownRemainingMs)
+            if (strategy != null) put("strategy", strategy)
+            if (overlayType != null) put("overlay_type", overlayType)
+            if (overlayAdded != null) put("overlay_added", overlayAdded)
+            if (overlayWindowFocused != null) put("overlay_window_focused", overlayWindowFocused)
+            if (overlayRemoved != null) put("overlay_removed", overlayRemoved)
+            if (overlayDwellMs != null) put("overlay_dwell_ms", overlayDwellMs)
+            if (overlayForceRemoved != null) put("overlay_force_removed", overlayForceRemoved)
+            if (overlayForceRemoveReason != null) put("overlay_force_remove_reason", overlayForceRemoveReason)
+            if (overlayError != null) put("overlay_error", overlayError)
+            if (imeInputShownAfter != null) put("ime_input_shown_after", imeInputShownAfter)
+            if (imeInputShownPreservedAfter != null) put("ime_input_shown_preserved_after", imeInputShownPreservedAfter)
+        }
+    }
+
+    private fun recordBounceTimestamp(timestampMs: Long = nowMsProvider()) {
+        synchronized(bounceCooldownLock) {
+            lastBounceAtMs = timestampMs
+        }
+    }
+
+    private fun cooldownRemainingMs(nowMs: Long): Long {
+        val last = synchronized(bounceCooldownLock) { lastBounceAtMs } ?: return 0L
+        val elapsed = (nowMs - last).coerceAtLeast(0L)
+        return if (elapsed <= SWITCH_APP_BOUNCE_COOLDOWN_MS) {
+            (SWITCH_APP_BOUNCE_COOLDOWN_MS - elapsed) + 1L
+        } else {
+            0L
+        }
+    }
+
+    private fun isReportMainDisplayFocusRestored(report: VirtualDisplayLaunchResult): Boolean {
+        if (report.focusedDisplayIdAfter != HiddenApiSupport.DEFAULT_DISPLAY_ID) return false
+        if (report.restoreAttempted && !report.restoreSucceeded) return false
+        if (report.imeDisplayIdAfter != null && report.imeDisplayIdAfter != HiddenApiSupport.DEFAULT_DISPLAY_ID) return false
+        if (report.imeConnectionHealthyAfter == false) return false
+        return true
+    }
+
+    private fun evaluateAndRunSwitchAppBounceAfterLaunch(
+        displayId: Int,
+        packageName: String,
+        report: VirtualDisplayLaunchResult,
+    ): SwitchAppBounceReport {
+        val hadMoveTaskToFront = report.moveTaskToFront
+            ?: (report.launchApi?.contains("moveTaskToFront", ignoreCase = true) == true)
+        if (!hadMoveTaskToFront) {
+            return SwitchAppBounceReport(
+                evaluated = false,
+                moveTaskToFront = false,
+                triggered = false,
+                reason = "no_move_task_to_front",
+                skipReason = "no_move_task_to_front",
+                delayMs = 0L,
+            )
+        }
+
+        // 门控1：仅当基线键盘已打开 (ime_input_shown_before == true) 时才触发补救；
+        // 不再要求 ime_input_shown_preserved == true（切应用 moveTaskToFront 收掉键盘时正是需要弹回的场景）；
+        // 基线未打开键盘 (false) 或未知 (null) 时绝不触发、绝不强弹。
+        if (report.imeInputShownBefore != true) {
+            val skipReason = if (report.imeInputShownBefore == false) {
+                "baseline_keyboard_not_shown"
+            } else {
+                "baseline_keyboard_unknown"
+            }
+            return SwitchAppBounceReport(
+                evaluated = true,
+                moveTaskToFront = true,
+                triggered = false,
+                reason = skipReason,
+                skipReason = skipReason,
+                delayMs = 0L,
+            )
+        }
+
+        // 门控2：距上次 Bounce 冷却 > 500ms 防抖
+        val cooldownBeforeDelay = cooldownRemainingMs(nowMsProvider())
+        if (cooldownBeforeDelay > 0L) {
+            return SwitchAppBounceReport(
+                evaluated = true,
+                moveTaskToFront = true,
+                triggered = false,
+                reason = "cooldown_active",
+                skipReason = "cooldown_active",
+                delayMs = 0L,
+                cooldownRemainingMs = cooldownBeforeDelay,
+            )
+        }
+
+        // 门控3（前置确认）：确认主屏 Display 0 已恢复焦点，避免与未恢复状态撞车
+        if (!isReportMainDisplayFocusRestored(report)) {
+            return SwitchAppBounceReport(
+                evaluated = true,
+                moveTaskToFront = true,
+                triggered = false,
+                reason = "main_display_focus_not_restored",
+                skipReason = "main_display_focus_not_restored",
+                delayMs = 0L,
+            )
+        }
+
+        // 延迟约 100ms 事后补救，避免在 moveTaskToFront 刚发出瞬间撞车
+        val delayStartedAtMs = nowMsProvider()
+        runCatching { sleepMs(SWITCH_APP_BOUNCE_DELAY_MS) }
+        val elapsedDelayMs = (nowMsProvider() - delayStartedAtMs).coerceAtLeast(0L)
+        val reportedDelayMs = if (elapsedDelayMs > 0L) elapsedDelayMs else SWITCH_APP_BOUNCE_DELAY_MS
+
+        // 门控3（延迟后复核）：若探针可用，再次确认主屏 Display 0 仍持有焦点
+        val postDelayProbe = when (val probeRes = runCatching { shizukuOps.probeMainDisplayFocusAndIme() }.getOrNull()) {
+            is ShizukuOperationResult.Success -> probeRes.value.takeIf { it.available }
+            else -> null
+        }
+        if (postDelayProbe != null) {
+            val mainDisplayFocusedAfterDelay = postDelayProbe.focusedDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID &&
+                (postDelayProbe.focusedRootTaskDisplayId == null ||
+                    postDelayProbe.focusedRootTaskDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID) &&
+                (postDelayProbe.imeDisplayId == null ||
+                    postDelayProbe.imeDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID)
+            if (!mainDisplayFocusedAfterDelay) {
+                return SwitchAppBounceReport(
+                    evaluated = true,
+                    moveTaskToFront = true,
+                    triggered = false,
+                    reason = "main_display_focus_not_restored",
+                    skipReason = "main_display_focus_not_restored",
+                    delayMs = reportedDelayMs,
+                )
+            }
+        }
+
+        // 门控2（并发二次校验）：确保延迟期间没有刚触发过 Bounce
+        val cooldownAfterDelay = cooldownRemainingMs(nowMsProvider())
+        if (cooldownAfterDelay > 0L) {
+            return SwitchAppBounceReport(
+                evaluated = true,
+                moveTaskToFront = true,
+                triggered = false,
+                reason = "cooldown_active",
+                skipReason = "cooldown_active",
+                delayMs = reportedDelayMs,
+                cooldownRemainingMs = cooldownAfterDelay,
+            )
+        }
+
+        // 门控4：复用 MainDisplayOverlayBounceHelper（1x1 透明悬浮窗，拿焦点后 <=100ms 强制移除 + finally/超时熔断）
+        val overlayOutcome = runCatching {
+            invokeMainDisplayOverlayBounce(
+                durationMs = MainDisplayOverlayBounceOutcome.MIN_DWELL_MS,
+                maxPostFocusDwellMs = MainDisplayOverlayBounceOutcome.MAX_POST_FOCUS_DWELL_MS,
+            )
+        }.getOrElse { err ->
+            MainDisplayOverlayBounceOutcome(
+                overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+                triggered = true,
+                added = false,
+                removed = false,
+                error = "overlay_exception:${err.javaClass.simpleName}:${err.message ?: "unknown"}",
+            )
+        }
+
+        val postBounceProbe = when (val probeRes = runCatching { shizukuOps.probeMainDisplayFocusAndIme() }.getOrNull()) {
+            is ShizukuOperationResult.Success -> probeRes.value.takeIf { it.available }
+            else -> null
+        }
+        val imeShownAfterBounce = postBounceProbe?.imeInputShown
+        val preservedAfterBounce = HiddenApiSupport.computeImeInputShownPreserved(
+            before = report.imeInputShownBefore,
+            after = imeShownAfterBounce,
+        )
+
+        val triggerReason = when (report.imeInputShownAfter) {
+            false -> "move_task_to_front_baseline_ime_hidden_remediation"
+            true -> "move_task_to_front_preserved_ime_remediation"
+            null -> "move_task_to_front_baseline_ime_remediation"
+        }
+
+        val recoveryCode = if (overlayOutcome.succeeded) ErrorCodes.OK else AUDIT_RESULT_DEGRADED
+        val recoverySummary = buildString {
+            append("display.ime_recovery ")
+            append(if (recoveryCode == ErrorCodes.OK) "成功" else "降级")
+            append("：scene=switch_app_move_task_to_front")
+            append(", display_id=").append(displayId)
+            append(", pkg=").append(packageName)
+            append(", bounce_triggered=true")
+            append(", bounce_reason=").append(triggerReason)
+            append(", bounce_succeeded=").append(overlayOutcome.succeeded)
+            append(", bounce_strategy=").append(MainDisplayOverlayBounceOutcome.STRATEGY_MAIN_DISPLAY_OVERLAY_BOUNCE)
+            append(", delay_ms=").append(reportedDelayMs)
+            append(", overlay_type=").append(overlayOutcome.overlayType)
+            append(", overlay_added=").append(overlayOutcome.added)
+            append(", overlay_removed=").append(overlayOutcome.removed)
+            if (overlayOutcome.dwellMs != null) {
+                append(", overlay_dwell_ms=").append(overlayOutcome.dwellMs)
+            }
+            if (overlayOutcome.windowFocused != null) {
+                append(", overlay_focused=").append(overlayOutcome.windowFocused)
+            }
+            if (overlayOutcome.forceRemoved) {
+                append(", overlay_force_removed=true")
+                if (!overlayOutcome.forceRemoveReason.isNullOrBlank()) {
+                    append(", overlay_force_reason=").append(overlayOutcome.forceRemoveReason)
+                }
+            }
+            if (!overlayOutcome.error.isNullOrBlank()) {
+                append(", overlay_error=").append(overlayOutcome.error)
+            }
+            if (imeShownAfterBounce != null) {
+                append(", ime_shown_after=").append(imeShownAfterBounce)
+            }
+        }
+        runCatching { auditLogger(ACTION_DISPLAY_IME_RECOVERY, recoveryCode, recoverySummary) }
+
+        return SwitchAppBounceReport(
+            evaluated = true,
+            moveTaskToFront = true,
+            triggered = true,
+            succeeded = overlayOutcome.succeeded,
+            reason = triggerReason,
+            skipReason = null,
+            delayMs = reportedDelayMs,
+            strategy = MainDisplayOverlayBounceOutcome.STRATEGY_MAIN_DISPLAY_OVERLAY_BOUNCE,
+            overlayType = overlayOutcome.overlayType,
+            overlayAdded = overlayOutcome.added,
+            overlayWindowFocused = overlayOutcome.windowFocused,
+            overlayRemoved = overlayOutcome.removed,
+            overlayDwellMs = overlayOutcome.dwellMs,
+            overlayForceRemoved = overlayOutcome.forceRemoved,
+            overlayForceRemoveReason = overlayOutcome.forceRemoveReason,
+            overlayError = overlayOutcome.error,
+            imeInputShownAfter = imeShownAfterBounce,
+            imeInputShownPreservedAfter = preservedAfterBounce,
+        )
+    }
+
+    private fun invokeMainDisplayOverlayBounce(
+        durationMs: Long = MainDisplayOverlayBounceOutcome.DEFAULT_DWELL_MS,
+        maxPostFocusDwellMs: Long? = null,
+    ): MainDisplayOverlayBounceOutcome {
+        return try {
+            mainDisplayOverlayBounceProvider?.let { return it(durationMs) }
+            val service = ExecutorRuntimeState.currentAccessibilityService()
+                ?: return MainDisplayOverlayBounceOutcome(
+                    overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+                    triggered = true,
+                    added = false,
+                    removed = false,
+                    error = ErrorCodes.ERR_ACCESSIBILITY_INACTIVE,
+                )
+            service.flashFocusBounceOverlay(
+                durationMs = durationMs,
+                maxPostFocusDwellMs = maxPostFocusDwellMs,
+            )
+        } finally {
+            recordBounceTimestamp(nowMsProvider())
+        }
+    }
+
+    private fun runInputImeRechecksAndRecovery(
+        displayId: Int,
+        textLength: Int,
+        baseline: MainDisplayFocusAndImeReport?,
+    ): InputImeFocusAudit {
+        if (baseline == null || !baseline.available) {
+            return InputImeFocusAudit(
+                probeAvailable = false,
+                baseline = null,
+                rechecks = emptyList(),
+                driftDetected = false,
+                recoveryTriggered = false,
+                recoverySucceeded = null,
+                bounceTriggered = false,
+                bounceSucceeded = null,
+                bounceTriggerReason = null,
+                bounceStrategy = null,
+                overlayType = null,
+                overlayTriggered = null,
+                overlayAdded = null,
+                overlayWindowFocused = null,
+                overlayRemoved = null,
+                overlayDwellMs = null,
+                overlayError = null,
+                finalState = null,
+                finalBindingHealthy = null,
+                imeInputShownPreserved = null,
+                auditSuffix = "",
+            )
+        }
+
+        val baselineState = baseline.toState()
+        val rechecks = mutableListOf<InputImeStageSnapshot>()
+        var anyBindingDrift = false
+        var anyRecoveryTriggered = false
+        var lastRecoverySucceeded: Boolean? = null
+        var anyBounceTriggered = false
+        var bounceAttemptedInInput = false
+        var lastBounceSucceeded: Boolean? = null
+        var lastBounceTriggerReason: String? = null
+        var lastBounceStrategy: String? = null
+        var lastOverlayType: String? = null
+        var lastOverlayTriggered: Boolean? = null
+        var lastOverlayAdded: Boolean? = null
+        var lastOverlayWindowFocused: Boolean? = null
+        var lastOverlayRemoved: Boolean? = null
+        var lastOverlayDwellMs: Long? = null
+        var lastOverlayError: String? = null
+        var latestStateReport: MainDisplayFocusAndImeReport? = null
+
+        var elapsedMs = 0L
+        for (targetDelayMs in INPUT_RECHECK_DELAYS_MS) {
+            val sleepStep = (targetDelayMs - elapsedMs).coerceAtLeast(0L)
+            if (sleepStep > 0L) {
+                runCatching { sleepMs(sleepStep) }
+                elapsedMs = targetDelayMs
+            }
+
+            val currentReport = when (val probeRes = runCatching { shizukuOps.probeMainDisplayFocusAndIme() }.getOrNull()) {
+                is ShizukuOperationResult.Success -> probeRes.value.takeIf { it.available }
+                else -> null
+            }
+
+            if (currentReport == null) {
+                rechecks += InputImeStageSnapshot(
+                    delayMs = targetDelayMs,
+                    probeAvailable = false,
+                    driftDetected = false,
+                    focusDrifted = null,
+                    imeBindingDrifted = null,
+                    imeInputShownHidden = null,
+                    driftReasons = emptyList(),
+                    state = null,
+                    recoveryTriggered = false,
+                    recovery = null,
+                )
+                continue
+            }
+
+            val sameMainDisplayTask = isSameMainDisplayTaskAndPackage(baseline, currentReport)
+            val eval = if (sameMainDisplayTask) {
+                HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                    current = currentReport.toState(),
+                    baseline = baselineState,
+                    expectedDisplay0TaskId = baseline.display0TaskId,
+                    expectedDisplay0Package = baseline.display0Package,
+                    strictImeInputShownCheck = true,
+                )
+            } else {
+                HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                    current = currentReport.toState(),
+                    baseline = null,
+                    expectedDisplay0TaskId = currentReport.display0TaskId,
+                    expectedDisplay0Package = currentReport.display0Package,
+                    strictImeInputShownCheck = false,
+                )
+            }
+            val bindingDrift = eval.focusDrifted || eval.imeConnectionDesynced
+            val shouldBounceOnImeHidden = targetDelayMs == INPUT_RECHECK_DELAY_150_MS &&
+                sameMainDisplayTask &&
+                baseline.imeInputShown == true &&
+                eval.imeInputShownHidden &&
+                !bounceAttemptedInInput
+            val stageDriftDetected = bindingDrift || shouldBounceOnImeHidden
+            val driftReasons = buildList {
+                addAll(eval.focusReasons)
+                addAll(eval.imeReasons.filter { it != "ime_input_hidden_after_baseline_shown" })
+                if (shouldBounceOnImeHidden) {
+                    add("ime_input_hidden_after_baseline_shown")
+                }
+            }.distinct()
+
+            var recoveryReport: ImeBindingRecoveryReport? = null
+            if (stageDriftDetected) {
+                anyBindingDrift = true
+                anyRecoveryTriggered = true
+                val recoveryBaseline = if (sameMainDisplayTask) baseline else currentReport
+
+                // 1. 仅存在真实焦点/IME连接漂移时，先走常规恢复（关闭 Shizuku 旧切屏 Bounce，仅做焦/任务拉回）
+                var regularReport: ImeBindingRecoveryReport? = null
+                var afterRegularReport: MainDisplayFocusAndImeReport = currentReport
+                var regularFullyResolved = false
+                if (bindingDrift) {
+                    regularReport = when (
+                        val recRes = runCatching {
+                            shizukuOps.recoverMainDisplayImeBinding(
+                                virtualDisplayId = displayId,
+                                baseline = recoveryBaseline,
+                                allowFocusBounce = false,
+                                bounceOnImeInputHidden = false,
+                            )
+                        }.getOrNull()
+                    ) {
+                        is ShizukuOperationResult.Success -> recRes.value
+                        is ShizukuOperationResult.Failure -> ImeBindingRecoveryReport(
+                            virtualDisplayId = displayId,
+                            attempted = true,
+                            recovered = false,
+                            degraded = true,
+                            triggerReason = driftReasons.firstOrNull(),
+                            regularRestoreAttempted = true,
+                            regularRestoreSucceeded = false,
+                            regularRestoreError = "${recRes.code}:${recRes.message}",
+                        )
+                        null -> ImeBindingRecoveryReport(
+                            virtualDisplayId = displayId,
+                            attempted = true,
+                            recovered = false,
+                            degraded = true,
+                            triggerReason = driftReasons.firstOrNull(),
+                            regularRestoreAttempted = true,
+                            regularRestoreSucceeded = false,
+                            regularRestoreError = "exception",
+                        )
+                    }
+                    afterRegularReport = regularReport.stateAfter ?: currentReport
+                    val afterRegularEval = if (sameMainDisplayTask) {
+                        HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                            current = afterRegularReport.toState(),
+                            baseline = baselineState,
+                            expectedDisplay0TaskId = baseline.display0TaskId,
+                            expectedDisplay0Package = baseline.display0Package,
+                            strictImeInputShownCheck = shouldBounceOnImeHidden,
+                        )
+                    } else {
+                        HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                            current = afterRegularReport.toState(),
+                            baseline = null,
+                            expectedDisplay0TaskId = afterRegularReport.display0TaskId,
+                            expectedDisplay0Package = afterRegularReport.display0Package,
+                            strictImeInputShownCheck = false,
+                        )
+                    }
+                    regularFullyResolved = !afterRegularEval.focusDrifted &&
+                        !afterRegularEval.imeConnectionDesynced &&
+                        (!shouldBounceOnImeHidden || !afterRegularEval.imeInputShownHidden)
+                }
+
+                // 2. 常规恢复未完全解决（或仅 150ms 显隐未保留）时，默认使用主屏 Display 0 1x1 透明可聚焦悬浮窗闪现 100-150ms 救活；
+                //    仅当 TYPE_ACCESSIBILITY_OVERLAY 不可用（added=false）时，才回退到旧 Shizuku 切虚拟屏 Bounce 路径。
+                if (regularFullyResolved || bounceAttemptedInInput) {
+                    recoveryReport = regularReport
+                } else {
+                    val afterRegEvalForReason = if (sameMainDisplayTask) {
+                        HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                            current = afterRegularReport.toState(),
+                            baseline = baselineState,
+                            expectedDisplay0TaskId = baseline.display0TaskId,
+                            expectedDisplay0Package = baseline.display0Package,
+                            strictImeInputShownCheck = shouldBounceOnImeHidden,
+                        )
+                    } else {
+                        null
+                    }
+                    val bounceReason = when {
+                        !bindingDrift && shouldBounceOnImeHidden ->
+                            "ime_input_hidden_rebuild_connection:ime_input_hidden_after_baseline_shown"
+                        afterRegularReport.focusedDisplayId == HiddenApiSupport.DEFAULT_DISPLAY_ID &&
+                            afterRegEvalForReason?.imeConnectionDesynced == true ->
+                            "main_display_already_focused_short_circuit:${afterRegEvalForReason.imeReasons.joinToString(",")}"
+                        shouldBounceOnImeHidden && afterRegEvalForReason?.imeInputShownHidden == true ->
+                            "regular_restore_ime_input_still_hidden:ime_input_hidden_after_baseline_shown"
+                        else ->
+                            "regular_restore_ineffective:${afterRegEvalForReason?.reason ?: regularReport?.triggerReason ?: "binding_still_drifted"}"
+                    }
+
+                    val overlayOutcome = runCatching {
+                        invokeMainDisplayOverlayBounce(MainDisplayOverlayBounceOutcome.DEFAULT_DWELL_MS)
+                    }.getOrElse { err ->
+                        MainDisplayOverlayBounceOutcome(
+                            overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+                            triggered = true,
+                            added = false,
+                            removed = false,
+                            error = "overlay_exception:${err.javaClass.simpleName}:${err.message ?: "unknown"}",
+                        )
+                    }
+
+                    if (overlayOutcome.added) {
+                        val postOverlayReport = when (val postRes = runCatching { shizukuOps.probeMainDisplayFocusAndIme() }.getOrNull()) {
+                            is ShizukuOperationResult.Success -> postRes.value.takeIf { it.available } ?: afterRegularReport
+                            else -> afterRegularReport
+                        }
+                        val postEval = if (sameMainDisplayTask) {
+                            HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                                current = postOverlayReport.toState(),
+                                baseline = baselineState,
+                                expectedDisplay0TaskId = baseline.display0TaskId,
+                                expectedDisplay0Package = baseline.display0Package,
+                                strictImeInputShownCheck = false,
+                            )
+                        } else {
+                            HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                                current = postOverlayReport.toState(),
+                                baseline = null,
+                                expectedDisplay0TaskId = postOverlayReport.display0TaskId,
+                                expectedDisplay0Package = postOverlayReport.display0Package,
+                                strictImeInputShownCheck = false,
+                            )
+                        }
+                        val postBindingHealthy = !postEval.focusDrifted && !postEval.imeConnectionDesynced
+                        val bounceOk = overlayOutcome.succeeded && postBindingHealthy
+                        val combinedBounceErr = listOfNotNull(
+                            overlayOutcome.error,
+                            if (!postBindingHealthy) (postEval.reason ?: "post_overlay_binding_unhealthy") else null,
+                        ).takeIf { it.isNotEmpty() }?.joinToString("; ")
+                        recoveryReport = ImeBindingRecoveryReport(
+                            virtualDisplayId = displayId,
+                            attempted = true,
+                            recovered = bounceOk,
+                            degraded = !bounceOk,
+                            triggerReason = driftReasons.firstOrNull(),
+                            regularRestoreAttempted = regularReport?.regularRestoreAttempted ?: false,
+                            regularRestoreSucceeded = regularReport?.regularRestoreSucceeded ?: false,
+                            regularRestoreApi = regularReport?.regularRestoreApi,
+                            regularRestoreError = regularReport?.regularRestoreError,
+                            regularRestoreAttempts = regularReport?.regularRestoreAttempts.orEmpty(),
+                            bounceTriggered = true,
+                            bounceTriggerReason = bounceReason,
+                            bounceSucceeded = bounceOk,
+                            bounceStrategy = MainDisplayOverlayBounceOutcome.STRATEGY_MAIN_DISPLAY_OVERLAY_BOUNCE,
+                            bounceError = combinedBounceErr,
+                            imeInputShownPreserved = HiddenApiSupport.computeImeInputShownPreserved(
+                                before = recoveryBaseline.imeInputShown,
+                                after = postOverlayReport.imeInputShown,
+                            ),
+                            imeInputShownAfter = postOverlayReport.imeInputShown,
+                            overlayType = overlayOutcome.overlayType,
+                            overlayTriggered = overlayOutcome.triggered,
+                            overlayAdded = overlayOutcome.added,
+                            overlayWindowFocused = overlayOutcome.windowFocused,
+                            overlayRemoved = overlayOutcome.removed,
+                            overlayDwellMs = overlayOutcome.dwellMs,
+                            overlayError = overlayOutcome.error,
+                            stateBefore = currentReport,
+                            stateAfter = postOverlayReport,
+                        )
+                    } else {
+                        // 主屏无障碍悬浮窗不可用时，回退至旧 Shizuku 切虚拟屏 Bounce，并完整保留悬浮窗失败原因
+                        val fallbackReport = when (
+                            val recRes = runCatching {
+                                shizukuOps.recoverMainDisplayImeBinding(
+                                    virtualDisplayId = displayId,
+                                    baseline = recoveryBaseline,
+                                    allowFocusBounce = true,
+                                    bounceOnImeInputHidden = shouldBounceOnImeHidden,
+                                )
+                            }.getOrNull()
+                        ) {
+                            is ShizukuOperationResult.Success -> recRes.value
+                            is ShizukuOperationResult.Failure -> ImeBindingRecoveryReport(
+                                virtualDisplayId = displayId,
+                                attempted = true,
+                                recovered = false,
+                                degraded = true,
+                                triggerReason = driftReasons.firstOrNull(),
+                                bounceTriggered = true,
+                                bounceTriggerReason = bounceReason,
+                                bounceSucceeded = false,
+                                bounceError = "${recRes.code}:${recRes.message}",
+                            )
+                            null -> ImeBindingRecoveryReport(
+                                virtualDisplayId = displayId,
+                                attempted = true,
+                                recovered = false,
+                                degraded = true,
+                                triggerReason = driftReasons.firstOrNull(),
+                                bounceTriggered = true,
+                                bounceTriggerReason = bounceReason,
+                                bounceSucceeded = false,
+                                bounceError = "exception",
+                            )
+                        }
+                        val mergedStateAfter = fallbackReport.stateAfter ?: afterRegularReport
+                        recoveryReport = fallbackReport.copy(
+                            imeInputShownAfter = fallbackReport.imeInputShownAfter ?: mergedStateAfter.imeInputShown,
+                            overlayType = overlayOutcome.overlayType,
+                            overlayTriggered = overlayOutcome.triggered,
+                            overlayAdded = overlayOutcome.added,
+                            overlayWindowFocused = overlayOutcome.windowFocused,
+                            overlayRemoved = overlayOutcome.removed,
+                            overlayDwellMs = overlayOutcome.dwellMs,
+                            overlayError = overlayOutcome.error,
+                        )
+                    }
+                }
+
+                lastRecoverySucceeded = recoveryReport?.recovered
+                if (recoveryReport?.bounceTriggered == true) {
+                    anyBounceTriggered = true
+                    bounceAttemptedInInput = true
+                    lastBounceSucceeded = recoveryReport.bounceSucceeded
+                    if (!recoveryReport.bounceTriggerReason.isNullOrBlank()) {
+                        lastBounceTriggerReason = recoveryReport.bounceTriggerReason
+                    }
+                    if (!recoveryReport.bounceStrategy.isNullOrBlank()) {
+                        lastBounceStrategy = recoveryReport.bounceStrategy
+                    }
+                } else if (shouldBounceOnImeHidden) {
+                    bounceAttemptedInInput = true
+                }
+                if (recoveryReport?.overlayTriggered != null) {
+                    lastOverlayType = recoveryReport.overlayType
+                    lastOverlayTriggered = recoveryReport.overlayTriggered
+                    lastOverlayAdded = recoveryReport.overlayAdded
+                    lastOverlayWindowFocused = recoveryReport.overlayWindowFocused
+                    lastOverlayRemoved = recoveryReport.overlayRemoved
+                    lastOverlayDwellMs = recoveryReport.overlayDwellMs
+                    lastOverlayError = recoveryReport.overlayError
+                }
+                latestStateReport = recoveryReport?.stateAfter ?: currentReport
+            } else {
+                latestStateReport = currentReport
+            }
+
+            rechecks += InputImeStageSnapshot(
+                delayMs = targetDelayMs,
+                probeAvailable = true,
+                driftDetected = stageDriftDetected,
+                focusDrifted = eval.focusDrifted,
+                imeBindingDrifted = eval.imeConnectionDesynced,
+                imeInputShownHidden = eval.imeInputShownHidden,
+                driftReasons = driftReasons,
+                state = currentReport,
+                recoveryTriggered = recoveryReport != null,
+                recovery = recoveryReport,
+            )
+        }
+
+        val finalEval = latestStateReport?.let { finalReport ->
+            if (isSameMainDisplayTaskAndPackage(baseline, finalReport)) {
+                HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                    current = finalReport.toState(),
+                    baseline = baselineState,
+                    expectedDisplay0TaskId = baseline.display0TaskId,
+                    expectedDisplay0Package = baseline.display0Package,
+                    strictImeInputShownCheck = false,
+                )
+            } else {
+                HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                    current = finalReport.toState(),
+                    baseline = null,
+                    expectedDisplay0TaskId = finalReport.display0TaskId,
+                    expectedDisplay0Package = finalReport.display0Package,
+                    strictImeInputShownCheck = false,
+                )
+            }
+        }
+        val finalBindingHealthy = finalEval?.let { !it.focusDrifted && !it.imeConnectionDesynced }
+        val imeInputShownPreserved = HiddenApiSupport.computeImeInputShownPreserved(
+            before = baseline.imeInputShown,
+            after = latestStateReport?.imeInputShown,
+        )
+
+        if (anyRecoveryTriggered) {
+            val recoveryCode = if (lastRecoverySucceeded == true && finalBindingHealthy != false) {
+                ErrorCodes.OK
+            } else {
+                AUDIT_RESULT_DEGRADED
+            }
+            val recoveryAuditSummary = buildString {
+                append("display.ime_recovery ")
+                append(if (recoveryCode == ErrorCodes.OK) "成功" else "降级")
+                append("：display_id=").append(displayId)
+                append(", text_length=").append(textLength)
+                append(", recovered=").append(lastRecoverySucceeded)
+                append(", bounce_triggered=").append(anyBounceTriggered)
+                if (anyBounceTriggered) {
+                    append(", bounce_succeeded=").append(lastBounceSucceeded)
+                    if (!lastBounceStrategy.isNullOrBlank()) {
+                        append(", bounce_strategy=").append(lastBounceStrategy)
+                    }
+                    if (!lastBounceTriggerReason.isNullOrBlank()) {
+                        append(", bounce_reason=").append(lastBounceTriggerReason)
+                    }
+                    if (lastOverlayTriggered == true) {
+                        append(", overlay_type=").append(lastOverlayType)
+                        append(", overlay_added=").append(lastOverlayAdded)
+                        append(", overlay_removed=").append(lastOverlayRemoved)
+                        if (lastOverlayDwellMs != null) {
+                            append(", overlay_dwell_ms=").append(lastOverlayDwellMs)
+                        }
+                        if (lastOverlayWindowFocused != null) {
+                            append(", overlay_focused=").append(lastOverlayWindowFocused)
+                        }
+                        if (!lastOverlayError.isNullOrBlank()) {
+                            append(", overlay_error=").append(lastOverlayError)
+                        }
+                    }
+                }
+                append(", ime_shown_after=").append(latestStateReport?.imeInputShown)
+                append(", final_binding_healthy=").append(finalBindingHealthy)
+            }
+            runCatching { auditLogger(ACTION_DISPLAY_IME_RECOVERY, recoveryCode, recoveryAuditSummary) }
+        }
+
+        val recheckAuditPart = if (rechecks.isNotEmpty()) {
+            rechecks.joinToString(",", prefix = ", rechecks=[", postfix = "]") { snap ->
+                val stateLabel = when {
+                    !snap.probeAvailable -> "unavail"
+                    snap.driftDetected -> "drift(rec=${snap.recoveryTriggered})"
+                    else -> "ok"
+                }
+                val imeDisp = snap.state?.imeDisplayId?.let { "@ime=$it" }.orEmpty()
+                val shown = snap.state?.imeInputShown?.let { "/shown=$it" }.orEmpty()
+                "${snap.delayMs}ms:$stateLabel$imeDisp$shown"
+            }
+        } else {
+            ""
+        }
+
+        val suffix = if (anyBindingDrift || anyRecoveryTriggered) {
+            buildString {
+                append(", ime_drift=").append(anyBindingDrift)
+                append(", recovery=").append(anyRecoveryTriggered).append("/").append(lastRecoverySucceeded)
+                if (anyBounceTriggered) {
+                    append(", bounce=").append(lastBounceSucceeded)
+                    if (!lastBounceStrategy.isNullOrBlank()) {
+                        append("(").append(lastBounceStrategy).append(")")
+                    }
+                }
+                append(recheckAuditPart)
+            }
+        } else {
+            ", ime_drift=false$recheckAuditPart"
+        }
+
+        return InputImeFocusAudit(
+            probeAvailable = true,
+            baseline = baseline,
+            rechecks = rechecks,
+            driftDetected = anyBindingDrift,
+            recoveryTriggered = anyRecoveryTriggered,
+            recoverySucceeded = lastRecoverySucceeded,
+            bounceTriggered = anyBounceTriggered,
+            bounceSucceeded = lastBounceSucceeded,
+            bounceTriggerReason = lastBounceTriggerReason,
+            bounceStrategy = lastBounceStrategy,
+            overlayType = lastOverlayType,
+            overlayTriggered = lastOverlayTriggered,
+            overlayAdded = lastOverlayAdded,
+            overlayWindowFocused = lastOverlayWindowFocused,
+            overlayRemoved = lastOverlayRemoved,
+            overlayDwellMs = lastOverlayDwellMs,
+            overlayError = lastOverlayError,
+            finalState = latestStateReport,
+            finalBindingHealthy = finalBindingHealthy,
+            imeInputShownPreserved = imeInputShownPreserved,
+            auditSuffix = suffix,
+        )
+    }
+
+    private fun buildFocusImeAuditSuffix(
+        durationMs: Long?,
+        startedAtMs: Long?,
+        finishedAtMs: Long?,
+        focusedDisplayBefore: Int?,
+        focusedDisplayAfter: Int?,
+        display0Package: String?,
+        imeDisplayId: Int?,
+        imeFocusedWindowPackage: String?,
+        imeBoundToMethod: Boolean?,
+        imeInputShown: Boolean?,
+    ): String = buildString {
+        if (durationMs != null) append(", duration_ms=").append(durationMs)
+        if (startedAtMs != null) append(", started_at_ms=").append(startedAtMs)
+        if (finishedAtMs != null) append(", finished_at_ms=").append(finishedAtMs)
+        if (focusedDisplayBefore != null || focusedDisplayAfter != null) {
+            append(", focused_display=").append(focusedDisplayBefore).append("->").append(focusedDisplayAfter)
+        }
+        if (!display0Package.isNullOrBlank()) append(", d0_pkg=").append(display0Package)
+        if (imeDisplayId != null) append(", ime_display=").append(imeDisplayId)
+        if (!imeFocusedWindowPackage.isNullOrBlank()) append(", ime_win=").append(imeFocusedWindowPackage)
+        if (imeBoundToMethod != null) append(", ime_bound=").append(imeBoundToMethod)
+        if (imeInputShown != null) append(", ime_shown=").append(imeInputShown)
     }
 
     private fun handleSwipe(params: JsonObject): ActionExecutionOutcome {
@@ -1610,15 +2810,30 @@ class VirtualDisplayActionHandlers(
             return invalidParams(action, "display.tree 参数非法：${err.message}")
         }
 
-        return when (val capture = displayTreeProvider(displayId, safeMax)) {
+        val trackedWindow = ExecutorRuntimeState.getDisplayWindow(displayId)
+        val reusedExpectTree = if (safeMax == UiTreeExtractor.DEFAULT_MAX_NODES) {
+            ExpectTreeReuseContext.getFreshTree(
+                displayId = displayId,
+                expectedPackageName = trackedWindow?.first,
+                expectedActivityClassName = trackedWindow?.second,
+            )
+        } else {
+            null
+        }
+        val captureResult = if (reusedExpectTree != null) {
+            UiTreeCaptureResult.Success(reusedExpectTree)
+        } else {
+            displayTreeProvider(displayId, safeMax)
+        }
+        return when (captureResult) {
             is UiTreeCaptureResult.Blocked -> {
-                val data = if (capture.errorCode == ErrorCodes.ERR_BLACKLISTED_PACKAGE ||
-                    capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED
+                val data = if (captureResult.errorCode == ErrorCodes.ERR_BLACKLISTED_PACKAGE ||
+                    captureResult.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED
                 ) {
                     buildJsonObject {
                         put("display_id", displayId)
                         put("blocked", true)
-                        put("fused", capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED)
+                        put("fused", captureResult.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED)
                     }
                 } else {
                     buildJsonObject {
@@ -1627,16 +2842,16 @@ class VirtualDisplayActionHandlers(
                 }
                 ActionExecutionOutcome(
                     ok = false,
-                    code = capture.errorCode,
-                    message = capture.message,
+                    code = captureResult.errorCode,
+                    message = captureResult.message,
                     data = data,
-                    auditSummary = "display.tree 拦截：${capture.errorCode} (display_id=$displayId)",
+                    auditSummary = "display.tree 拦截：${captureResult.errorCode} (display_id=$displayId)",
                 )
             }
             is UiTreeCaptureResult.Success -> {
                 val queryResult = snapshotRegistry.recordAndBuildTreeResult(
                     displayId = displayId,
-                    rawPayload = capture.payload,
+                    rawPayload = captureResult.payload,
                     sinceFingerprint = diffParams.sinceFingerprint,
                     diffRequested = diffParams.diffRequested,
                 )
@@ -2156,7 +3371,12 @@ class VirtualDisplayActionHandlers(
         internal const val ACTION_DISPLAY_IME_POLICY = "display.ime_policy"
         internal const val ACTION_DISPLAY_MIGRATE_TASKS = "display.migrate_tasks"
         internal const val ACTION_DISPLAY_FOCUS_POLICY = "display.focus_policy"
+        internal const val ACTION_DISPLAY_IME_RECOVERY = "display.ime_recovery"
         internal const val AUDIT_RESULT_DEGRADED = "DEGRADED"
+        internal const val INPUT_RECHECK_DELAY_150_MS = 150L
+        internal val INPUT_RECHECK_DELAYS_MS = longArrayOf(0L, INPUT_RECHECK_DELAY_150_MS, 500L)
+        internal const val SWITCH_APP_BOUNCE_DELAY_MS = 100L
+        internal const val SWITCH_APP_BOUNCE_COOLDOWN_MS = 500L
         private val RETRYABLE_SHIZUKU_FAILURE_CODES = setOf(
             ErrorCodes.ERR_GESTURE_FAILED,
             ErrorCodes.ERR_ACTION_FAILED,
@@ -2166,5 +3386,50 @@ class VirtualDisplayActionHandlers(
             ErrorCodes.ERR_ACTION_FAILED,
             ErrorCodes.ERR_NODE_NOT_FOUND,
         )
+
+        private fun focusImeReportToJson(report: MainDisplayFocusAndImeReport): JsonObject = buildJsonObject {
+            put("available", report.available)
+            if (report.focusedDisplayId != null) put("focused_display_id", report.focusedDisplayId)
+            if (report.display0TaskId != null) put("display0_task_id", report.display0TaskId)
+            if (report.display0Package != null) put("display0_package", report.display0Package)
+            if (report.focusedRootTaskId != null) put("focused_root_task_id", report.focusedRootTaskId)
+            if (report.focusedRootTaskDisplayId != null) put("focused_root_task_display_id", report.focusedRootTaskDisplayId)
+            if (report.focusedRootTaskPackage != null) put("focused_root_task_package", report.focusedRootTaskPackage)
+            if (report.focusedWindowPackage != null) put("focused_window_package", report.focusedWindowPackage)
+            if (report.imeDisplayId != null) put("ime_display_id", report.imeDisplayId)
+            if (report.imeFocusedWindowPackage != null) put("ime_focused_window_package", report.imeFocusedWindowPackage)
+            if (report.imeFocusedWindowPresent != null) put("ime_focused_window_present", report.imeFocusedWindowPresent)
+            if (report.imeBoundToMethod != null) put("ime_bound_to_method", report.imeBoundToMethod)
+            if (report.imeInputShown != null) put("ime_input_shown", report.imeInputShown)
+            if (report.imeShowRequested != null) put("ime_show_requested", report.imeShowRequested)
+        }
+
+        private fun imeRecoveryReportToJson(report: ImeBindingRecoveryReport): JsonObject = buildJsonObject {
+            put("virtual_display_id", report.virtualDisplayId)
+            put("attempted", report.attempted)
+            put("recovered", report.recovered)
+            put("degraded", report.degraded)
+            if (report.triggerReason != null) put("trigger_reason", report.triggerReason)
+            put("regular_restore_attempted", report.regularRestoreAttempted)
+            put("regular_restore_succeeded", report.regularRestoreSucceeded)
+            if (report.regularRestoreApi != null) put("regular_restore_api", report.regularRestoreApi)
+            if (report.regularRestoreError != null) put("regular_restore_error", report.regularRestoreError)
+            put("bounce_triggered", report.bounceTriggered)
+            if (report.bounceTriggerReason != null) put("bounce_trigger_reason", report.bounceTriggerReason)
+            put("bounce_succeeded", report.bounceSucceeded)
+            if (report.bounceStrategy != null) put("bounce_strategy", report.bounceStrategy)
+            if (report.bounceError != null) put("bounce_error", report.bounceError)
+            if (report.skippedReason != null) put("skipped_reason", report.skippedReason)
+            if (report.imeInputShownPreserved != null) put("ime_input_shown_preserved", report.imeInputShownPreserved)
+            if (report.imeInputShownAfter != null) put("ime_input_shown_after", report.imeInputShownAfter)
+            if (report.overlayType != null) put("overlay_type", report.overlayType)
+            if (report.overlayTriggered != null) put("overlay_triggered", report.overlayTriggered)
+            if (report.overlayAdded != null) put("overlay_added", report.overlayAdded)
+            if (report.overlayWindowFocused != null) put("overlay_window_focused", report.overlayWindowFocused)
+            if (report.overlayRemoved != null) put("overlay_removed", report.overlayRemoved)
+            if (report.overlayDwellMs != null) put("overlay_dwell_ms", report.overlayDwellMs)
+            if (report.overlayError != null) put("overlay_error", report.overlayError)
+            if (report.stateAfter != null) put("state_after", focusImeReportToJson(report.stateAfter))
+        }
     }
 }

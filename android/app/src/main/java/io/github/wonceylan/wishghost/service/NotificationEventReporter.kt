@@ -53,6 +53,7 @@ class NotificationEventReporter(
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
     private val nowSecProvider: () -> Long = { nowMsProvider() / 1000L },
     private val taskIdFactory: () -> String = { "evt-notif-${UUID.randomUUID()}" },
+    private val sendLock: Any = eventSeqStore.sendLock,
 ) : NotificationEventReporterHook {
 
     private data class PendingPackageNotification(
@@ -66,7 +67,6 @@ class NotificationEventReporter(
     )
 
     private val lock = Any()
-    private val sendLock = Any()
     private val pendingByPackage = HashMap<String, PendingPackageNotification>()
     private val pendingJobs = HashMap<String, Job>()
 

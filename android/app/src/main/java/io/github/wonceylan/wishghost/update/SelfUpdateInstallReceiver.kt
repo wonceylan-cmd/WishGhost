@@ -129,7 +129,7 @@ class SelfUpdateInstallReceiver : BroadcastReceiver() {
             )
 
             val notification = NotificationCompat.Builder(context, UPDATE_CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setSmallIcon(io.github.wonceylan.wishghost.R.drawable.ic_stat_wishghost)
                 .setContentTitle("WishGhost 执行器更新已就绪 ($versionName)")
                 .setContentText("点击打开系统安装确认弹窗")
                 .setPriority(NotificationCompat.PRIORITY_HIGH)

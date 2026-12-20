@@ -198,6 +198,17 @@ class TaskExecutionEngineTest {
                         },
                         auditSummary = "display.switch 成功：display_id=2, task_id=102, pkg=com.xingin.xhs",
                     )
+                    "display.input" -> ActionExecutionOutcome(
+                        ok = true,
+                        code = ErrorCodes.OK,
+                        message = "success",
+                        data = buildJsonObject {
+                            put("display_id", 2)
+                            put("text_length", (params["text"] as? JsonPrimitive)?.content?.length ?: 0)
+                            put("input_path", "direct_set_text")
+                        },
+                        auditSummary = "display.input 成功",
+                    )
                     else -> ActionExecutionOutcome(
                         ok = true,
                         code = ErrorCodes.OK,
@@ -479,7 +490,12 @@ class TaskExecutionEngineTest {
         )
         val vdInputAudit = auditLog.entries.last()
         assertEquals("display.input", vdInputAudit.action)
+        assertEquals(
+            "direct_set_text",
+            (respVdInput.innerJson["data"]?.jsonObject?.get("input_path") as? JsonPrimitive)?.content,
+        )
         assertTrue(vdInputAudit.summary.contains("text_length=${vdInputSecret.length}"))
+        assertTrue(vdInputAudit.summary.contains("input_path=direct_set_text"))
         assertFalse(vdInputAudit.summary.contains(vdInputSecret))
 
         val reqVdLongPress = sendFromBrain(

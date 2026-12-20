@@ -2,6 +2,17 @@
 
 All notable changes to WishGhost are documented in this file.
 
+## [0.4.31]
+
+### Fixed
+- **Virtual display IME `LOCAL` policy**: fixed virtual display input-method (`DISPLAY_IME_POLICY_LOCAL`) handling so virtual-display typing stays isolated and reliable without conflicting with the main-screen IME.
+- **Auto focus bounce on app switching**: added main-display 1x1 overlay focus bounce (`MainDisplayOverlayBounceHelper`) so switching or launching apps on a virtual display automatically bounces focus back to keep the main display responsive.
+- **Portrait text clipping in UI**: fixed portrait layout text truncation/clipping in the Android console UI (`MainActivity`).
+
+### Changed
+- **APK size & performance optimizations (`versionCode = 44`)**: optimized package layout and runtime performance (including idle OCR resource release `IdleResourceLease`, tree-reuse context `ExpectTreeReuseContext`, and reflection caching).
+- **UI polish & monochrome icons**: refreshed the Android app UI styling and added monochrome launcher/status-bar/logo vector drawables (`ic_launcher_monochrome`, `ic_stat_wishghost`, `ic_wishghost_logo`).
+
 ## [0.4.19]
 
 ### Changed

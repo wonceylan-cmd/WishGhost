@@ -61,11 +61,11 @@ class RelayWebSocketClient(
     private var activeConfig: PairingConfig? = null
     private var activeSocket: WebSocket? = null
     private var activeClient: OkHttpClient? = null
+    private var activeClientTlsCaPem: String? = null
     private var activePingIntervalSec: Long = HeartbeatPolicy.SCREEN_ON_WIFI_SECONDS
 
     private var reconnectJob: Job? = null
     private var hibernationJob: Job? = null
-    private var heartbeatReconfigJob: Job? = null
 
     private var reconnectAttempt: Int = 0
     private var isStopped: Boolean = true
@@ -179,6 +179,7 @@ class RelayWebSocketClient(
             activeClient?.dispatcher?.executorService?.shutdown()
             activeClient?.connectionPool?.evictAll()
             activeClient = null
+            activeClientTlsCaPem = null
         }
     }
 
@@ -213,15 +214,23 @@ class RelayWebSocketClient(
             return
         }
 
+        val prevClient = activeClient
         val client = try {
-            buildOkHttpClient(config, targetPingSec)
+            RelayOkHttpClientFactory.buildOrReuse(
+                previousClient = prevClient,
+                previousPingIntervalSec = activePingIntervalSec,
+                previousTlsCaPem = activeClientTlsCaPem,
+                targetPingIntervalSec = targetPingSec,
+                targetTlsCaPem = config.tlsCaPem,
+            )
         } catch (e: Exception) {
             updateStateLocked(ConnectionState.DISCONNECTED, "TLS 配置异常：${e.message}")
             return
         }
 
-        activeClient?.connectionPool?.evictAll()
+        RelayOkHttpClientFactory.retireReplacedClient(prevClient, client)
         activeClient = client
+        activeClientTlsCaPem = config.tlsCaPem?.takeIf { it.isNotBlank() }
         activePingIntervalSec = targetPingSec
 
         val request = Request.Builder()
@@ -237,22 +246,6 @@ class RelayWebSocketClient(
 
         val socket = client.newWebSocket(request, SocketListener(targetPingSec))
         activeSocket = socket
-    }
-
-    private fun buildOkHttpClient(config: PairingConfig, pingIntervalSec: Long): OkHttpClient {
-        val builder = OkHttpClient.Builder()
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .pingInterval(pingIntervalSec, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(false)
-            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.RESTRICTED_TLS))
-
-        config.tlsCaPem?.takeIf { it.isNotBlank() }?.let { pem ->
-            val tls = TlsConfigFactory.buildCustomCaTls(pem)
-            builder.sslSocketFactory(tls.sslSocketFactory, tls.trustManager)
-        }
-        return builder.build()
     }
 
     private inner class SocketListener(
@@ -380,28 +373,11 @@ class RelayWebSocketClient(
                 if (!isHibernating && !deferredScreenOffHibernation && hibernationJob?.isActive != true) {
                     scheduleScreenOffHibernationLocked()
                 }
-                if (state == ConnectionState.CONNECTED && targetPingSec != activePingIntervalSec) {
-                    heartbeatReconfigJob?.cancel()
-                    heartbeatReconfigJob = scope.launch {
-                        delay(HeartbeatPolicy.SCREEN_OFF_RECONFIG_DEBOUNCE_MS)
-                        synchronized(lock) {
-                            if (!isStopped && !ExecutorRuntimeState.isPaused.value &&
-                                !isHibernating && !isScreenInteractive &&
-                                state == ConnectionState.CONNECTED &&
-                                activePingIntervalSec != HeartbeatPolicy.intervalSeconds(false, currentNetworkKind)
-                            ) {
-                                closeActiveSocketLocked("heartbeat_tier_update")
-                                connectLocked()
-                            }
-                        }
-                    }
-                }
+                // 息屏满 300s 本就会进入休眠断连，不再在息屏 15s 时仅为了把 Ping 从 60s 改成 120s 而主动断开重连 WSS
             } else {
                 deferredScreenOffHibernation = false
                 hibernationJob?.cancel()
                 hibernationJob = null
-                heartbeatReconfigJob?.cancel()
-                heartbeatReconfigJob = null
 
                 if (!FollowModePolicy.canReconnectOnScreenOn(
                         followModeState = ExecutorRuntimeState.followModeState.value,
@@ -491,8 +467,6 @@ class RelayWebSocketClient(
         reconnectJob = null
         hibernationJob?.cancel()
         hibernationJob = null
-        heartbeatReconfigJob?.cancel()
-        heartbeatReconfigJob = null
         closeActiveSocketLocked("screen_off_hibernation")
         updateStateLocked(ConnectionState.HIBERNATING_SCREEN_OFF, detail)
     }
@@ -574,8 +548,6 @@ class RelayWebSocketClient(
         reconnectJob = null
         hibernationJob?.cancel()
         hibernationJob = null
-        heartbeatReconfigJob?.cancel()
-        heartbeatReconfigJob = null
     }
 
     private fun updateStateLocked(newState: ConnectionState, detail: String) {
@@ -589,6 +561,52 @@ class RelayWebSocketClient(
             raw.replace(secretToken, "***REDACTED***")
         } else {
             raw.take(120)
+        }
+    }
+}
+
+internal object RelayOkHttpClientFactory {
+
+    fun buildOrReuse(
+        previousClient: OkHttpClient?,
+        previousPingIntervalSec: Long,
+        previousTlsCaPem: String?,
+        targetPingIntervalSec: Long,
+        targetTlsCaPem: String?,
+    ): OkHttpClient {
+        val normalizedPrevPem = previousTlsCaPem?.takeIf { it.isNotBlank() }
+        val normalizedTargetPem = targetTlsCaPem?.takeIf { it.isNotBlank() }
+        if (previousClient != null && normalizedPrevPem == normalizedTargetPem) {
+            if (previousPingIntervalSec == targetPingIntervalSec) {
+                return previousClient
+            }
+            return previousClient.newBuilder()
+                .pingInterval(targetPingIntervalSec, TimeUnit.SECONDS)
+                .build()
+        }
+
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(0, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(targetPingIntervalSec, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(false)
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.RESTRICTED_TLS))
+
+        normalizedTargetPem?.let { pem ->
+            val tls = TlsConfigFactory.buildCustomCaTls(pem)
+            builder.sslSocketFactory(tls.sslSocketFactory, tls.trustManager)
+        }
+        return builder.build()
+    }
+
+    fun retireReplacedClient(oldClient: OkHttpClient?, newClient: OkHttpClient) {
+        if (oldClient == null || oldClient === newClient) return
+        if (oldClient.connectionPool !== newClient.connectionPool) {
+            runCatching { oldClient.connectionPool.evictAll() }
+        }
+        if (oldClient.dispatcher !== newClient.dispatcher) {
+            runCatching { oldClient.dispatcher.executorService.shutdown() }
         }
     }
 }

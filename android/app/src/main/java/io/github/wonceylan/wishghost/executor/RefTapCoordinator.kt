@@ -6,6 +6,7 @@ import io.github.wonceylan.wishghost.guard.HandoffTriggerDecision
 import io.github.wonceylan.wishghost.guard.OperationSafetyGuard
 import io.github.wonceylan.wishghost.guard.PasswordHandoffPolicy
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
+import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
 import io.github.wonceylan.wishghost.service.RefLookupResult
 import io.github.wonceylan.wishghost.service.UiSnapshotProcessor
@@ -199,29 +200,34 @@ internal object RefTapCoordinator {
             is RefLookupResult.Resolved -> lookup
         }
 
-        val livePayload = when (val capture = liveTreeProvider()) {
-            is UiTreeCaptureResult.Blocked -> {
-                return ActionExecutionOutcome(
-                    ok = false,
-                    code = capture.errorCode,
-                    message = capture.message,
-                    data = buildJsonObject {
-                        if (includeDisplayIdInData) put("display_id", displayId)
-                        if (capture.errorCode == ErrorCodes.ERR_BLACKLISTED_PACKAGE ||
-                            capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED
-                        ) {
-                            put("blocked", true)
-                            put("fused", capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED)
-                        }
-                    },
-                    auditSummary = "$action 拦截：${capture.errorCode} (display_id=$displayId, ref=$normalizedRef)",
-                )
-            }
-            is UiTreeCaptureResult.Success -> {
-                if (capture.payload.fingerprint.isBlank()) {
-                    UiSnapshotProcessor.annotateTree(capture.payload)
-                } else {
-                    capture.payload
+        val reusedExpectTree = ExpectTreeReuseContext.getFreshTree(displayId = displayId)
+        val livePayload = if (reusedExpectTree != null) {
+            reusedExpectTree
+        } else {
+            when (val capture = liveTreeProvider()) {
+                is UiTreeCaptureResult.Blocked -> {
+                    return ActionExecutionOutcome(
+                        ok = false,
+                        code = capture.errorCode,
+                        message = capture.message,
+                        data = buildJsonObject {
+                            if (includeDisplayIdInData) put("display_id", displayId)
+                            if (capture.errorCode == ErrorCodes.ERR_BLACKLISTED_PACKAGE ||
+                                capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED
+                            ) {
+                                put("blocked", true)
+                                put("fused", capture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED)
+                            }
+                        },
+                        auditSummary = "$action 拦截：${capture.errorCode} (display_id=$displayId, ref=$normalizedRef)",
+                    )
+                }
+                is UiTreeCaptureResult.Success -> {
+                    if (capture.payload.fingerprint.isBlank()) {
+                        UiSnapshotProcessor.annotateTree(capture.payload)
+                    } else {
+                        capture.payload
+                    }
                 }
             }
         }

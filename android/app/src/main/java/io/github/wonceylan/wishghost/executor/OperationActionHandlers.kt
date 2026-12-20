@@ -185,138 +185,35 @@ class AndroidOperationActionExecutor(
         }
 
         if (x != null && y != null) {
-            // 坐标点按兜底检查：若当前活动窗口界面树可用，按坐标命中节点执行硬拒绝与敏感词确认
-            var confirmedByUser = false
-            var confirmAuditSuffix = ""
-            val treeCapture = runCatching {
-                service.captureActiveWindowTree(maxNodes = UiTreeExtractor.DEFAULT_MAX_NODES)
-            }.getOrNull()
-            if (treeCapture is UiTreeCaptureResult.Success) {
-                val hitNode = SensitiveConfirmationPolicy.findDeepestNodeAt(treeCapture.payload.nodes, x, y)
-                if (hitNode != null) {
-                    if (passwordHandoffCoordinator != null) {
-                        when (
-                            val handoffDecision = PasswordHandoffPolicy.evaluateNode(
-                                foregroundPackage = treeCapture.payload.packageName,
-                                foregroundClassName = treeCapture.payload.activityClassName,
-                                nodePackageName = treeCapture.payload.packageName,
-                                isPassword = hitNode.password,
-                                isEditable = hitNode.editable,
-                                className = hitNode.className,
-                                viewIdResourceName = hitNode.viewId,
-                                labelText = hitNode.text,
-                                contentDescription = hitNode.contentDescription,
-                            )
-                        ) {
-                            is HandoffTriggerDecision.HardDeny -> {
-                                return ActionExecutionOutcome(
-                                    ok = false,
-                                    code = handoffDecision.code,
-                                    message = handoffDecision.reason,
-                                    auditSummary = "$action 拦截：${handoffDecision.code}",
-                                )
-                            }
-                            is HandoffTriggerDecision.TriggerHandoff -> {
-                                val outcome = passwordHandoffCoordinator.performHandoff(
-                                    action = action,
-                                    packageName = handoffDecision.packageName,
-                                    reason = handoffDecision.reason,
-                                    displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
-                                )
-                                return passwordHandoffCoordinator.toActionOutcome(action, outcome)
-                            }
-                            HandoffTriggerDecision.NotApplicable -> Unit
-                        }
+            return CoordTapCoordinator.executeCoordsTap(
+                action = action,
+                displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
+                x = x,
+                y = y,
+                registry = snapshotRegistry,
+                expectedPackageName = ExecutorRuntimeState.foregroundPackage,
+                expectedActivityClassName = ExecutorRuntimeState.foregroundClassName,
+                liveTreeProvider = { service.captureActiveWindowTree(maxNodes = UiTreeExtractor.DEFAULT_MAX_NODES) },
+                dispatchGesture = {
+                    val dispatched = if (isLongPress) {
+                        service.dispatchLongPress(x, y, durationMs)
+                    } else {
+                        service.dispatchTap(x, y)
                     }
-
-                    val hardBlocked = hitNode.password ||
-                        hitNode.redacted ||
-                        OperationSafetyGuard.isSensitiveTargetNode(
-                            isPassword = hitNode.password,
-                            viewIdResourceName = hitNode.viewId,
-                            className = hitNode.className,
-                            text = hitNode.text,
-                            contentDescription = hitNode.contentDescription,
-                        )
-                    if (hardBlocked) {
-                        return ActionExecutionOutcome(
-                            ok = false,
-                            code = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
-                            message = "目标坐标命中敏感支付/密码/验证码保护规则，拒绝执行 $action",
-                            auditSummary = "$action 拦截：${ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED}",
-                        )
+                    if (!dispatched) {
+                        gestureFailed(action, "坐标 ($x, $y) 手势派发失败或被取消")
+                    } else {
+                        null
                     }
-                    if (sensitiveConfirmGate != null) {
-                        val pageTitle = UiTreeExtractor.extractPageTitle(treeCapture.payload.nodes)
-                        when (
-                            val confirm = sensitiveConfirmGate.checkAndConfirmWithContext(
-                                action = action,
-                                displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
-                                packageName = treeCapture.payload.packageName,
-                                activityClassName = treeCapture.payload.activityClassName,
-                                pageTitle = pageTitle,
-                                textCandidates = listOf(hitNode.text, hitNode.contentDescription),
-                            )
-                        ) {
-                            is ConfirmationGateDecision.Rejected -> {
-                                return ActionExecutionOutcome(
-                                    ok = false,
-                                    code = confirm.errorCode,
-                                    message = confirm.message,
-                                    data = buildJsonObject {
-                                        put("mode", "coords")
-                                        put("confirmation_required", true)
-                                        put("confirmed", false)
-                                    },
-                                    auditSummary = confirm.auditSummary,
-                                    localRequiresApproval = true,
-                                )
-                            }
-                            is ConfirmationGateDecision.Approved -> {
-                                confirmedByUser = true
-                                confirmAuditSuffix = ", ${confirm.auditTag}"
-                            }
-                            is ConfirmationGateDecision.BypassedByWhitelist -> {
-                                confirmAuditSuffix = ", whitelist_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                            }
-                            is ConfirmationGateDecision.BypassedBySessionGrant -> {
-                                confirmAuditSuffix = ", session_bypass(${confirm.category.wireName}), ${confirm.auditTag}"
-                            }
-                            ConfirmationGateDecision.NotSensitive,
-                            ConfirmationGateDecision.BypassedByLocalSetting,
-                            -> Unit
-                        }
+                },
+                extraSuccessData = {
+                    if (isLongPress) {
+                        put("duration_ms", durationMs)
                     }
-                }
-            }
-
-            val dispatched = if (isLongPress) {
-                service.dispatchLongPress(x, y, durationMs)
-            } else {
-                service.dispatchTap(x, y)
-            }
-            if (!dispatched) {
-                return gestureFailed(action, "坐标 ($x, $y) 手势派发失败或被取消")
-            }
-            val data = buildJsonObject {
-                put("mode", "coords")
-                put("x", x.toDouble())
-                put("y", y.toDouble())
-                if (isLongPress) {
-                    put("duration_ms", durationMs)
-                }
-                if (confirmedByUser) {
-                    put("confirmation_required", true)
-                    put("confirmed", true)
-                }
-            }
-            return ActionExecutionOutcome(
-                ok = true,
-                code = ErrorCodes.OK,
-                message = "success",
-                data = data,
-                auditSummary = "$action 成功：coords=(${x.toInt()},${y.toInt()})$confirmAuditSuffix",
-                localRequiresApproval = confirmedByUser,
+                },
+                includeDisplayIdInData = false,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                passwordHandoffCoordinator = passwordHandoffCoordinator,
             )
         }
 

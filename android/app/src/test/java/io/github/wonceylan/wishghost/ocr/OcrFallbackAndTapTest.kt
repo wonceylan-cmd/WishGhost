@@ -574,7 +574,15 @@ class OcrFallbackAndTapTest {
                 height: Int,
                 densityDpi: Int,
                 ownFocus: Boolean,
-            ): String = """{"display_id":2,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            ): String = """{"display_id":2,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":0,"ime_policy_name":"LOCAL","ime_policy_degraded":false}"""
+            override fun createVirtualDisplayWithImePolicy(
+                name: String?,
+                width: Int,
+                height: Int,
+                densityDpi: Int,
+                ownFocus: Boolean,
+                imePolicyMode: String?,
+            ): String = """{"display_id":2,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":0,"ime_policy_name":"LOCAL","ime_policy_degraded":false}"""
             override fun launchAppOnDisplayWithFocusMode(
                 packageName: String?,
                 activityName: String?,
@@ -582,6 +590,15 @@ class OcrFallbackAndTapTest {
                 keepTaskOnDestroy: Boolean,
                 focusMode: String?,
             ): String = """{"launched":true,"display_id":$displayId,"package_name":"${packageName ?: ""}","keep_task_on_destroy":$keepTaskOnDestroy,"focus_mode":"${focusMode ?: "launch_behind_restore"}"}"""
+            override fun probeMainDisplayFocusAndIme(): String = """{"available":false}"""
+            override fun recoverMainDisplayImeBinding(virtualDisplayId: Int, baselineJson: String?, allowFocusBounce: Boolean): String =
+                """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false,"skipped_reason":"mock"}"""
+            override fun recoverMainDisplayImeBindingWithOptions(
+                virtualDisplayId: Int,
+                baselineJson: String?,
+                allowFocusBounce: Boolean,
+                bounceOnImeInputHidden: Boolean,
+            ): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false,"skipped_reason":"mock"}"""
         }
 
         val bridge = ShizukuServiceBridge(

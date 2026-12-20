@@ -44,6 +44,7 @@ data class ProgramStep(
     val params: JsonObject = JsonObject(emptyMap()),
     val expect: StepExpectation? = null,
     val label: String? = null,
+    @SerialName("delay_ms") val delayMs: Long? = null,
 )
 
 @Serializable
@@ -52,6 +53,7 @@ data class GuardedProgram(
     val description: String? = null,
     val params: List<ProgramParamDef> = emptyList(),
     val steps: List<ProgramStep>,
+    @SerialName("step_delay_ms") val stepDelayMs: Long = 0L,
 )
 
 @Serializable
@@ -85,6 +87,7 @@ object GuardedProgramParser {
     const val MAX_STEPS = 50
     const val MAX_PARAMS = 32
     const val MAX_EXPECT_TIMEOUT_MS = 15_000L
+    const val MAX_STEP_DELAY_MS = 15_000L
     const val MAX_DESCRIPTION_LENGTH = 256
 
     private val programNameRegex = Regex("^[a-zA-Z0-9._-]{1,64}$")
@@ -146,12 +149,18 @@ object GuardedProgramParser {
             }
         }
 
+        val stepDelayMs = when (val parsedDelay = parseOptionalDelayMs(obj, "program")) {
+            is ProgramValidationResult.Invalid -> return parsedDelay
+            is ProgramValidationResult.Valid -> parsedDelay.value ?: 0L
+        }
+
         return ProgramValidationResult.Valid(
             GuardedProgram(
                 name = nameRaw,
                 description = description,
                 params = parsedParams,
                 steps = steps,
+                stepDelayMs = stepDelayMs,
             ),
         )
     }
@@ -262,14 +271,42 @@ object GuardedProgramParser {
             null
         }
 
+        val delayMs = when (val parsedDelay = parseOptionalDelayMs(obj, "steps[$index]")) {
+            is ProgramValidationResult.Invalid -> return parsedDelay
+            is ProgramValidationResult.Valid -> parsedDelay.value
+        }
+
         return ProgramValidationResult.Valid(
             ProgramStep(
                 action = action,
                 params = stepParams,
                 expect = expect,
                 label = label,
+                delayMs = delayMs,
             ),
         )
+    }
+
+    internal fun parseOptionalDelayMs(
+        obj: JsonObject,
+        ownerLabel: String,
+    ): ProgramValidationResult<Long?> {
+        var resolved: Long? = null
+        for (key in listOf("step_delay_ms", "delay_ms")) {
+            if (obj.containsKey(key) && obj[key] !is JsonNull) {
+                val prim = obj[key] as? JsonPrimitive
+                val parsed = if (prim != null && !prim.isString) prim.longOrNull else null
+                if (parsed == null || parsed !in 0L..MAX_STEP_DELAY_MS) {
+                    return ProgramValidationResult.Invalid(
+                        "$ownerLabel.$key 必须为 0..$MAX_STEP_DELAY_MS 之间的整数",
+                    )
+                }
+                if (resolved == null) {
+                    resolved = parsed
+                }
+            }
+        }
+        return ProgramValidationResult.Valid(resolved)
     }
 
     private fun parseExpect(obj: JsonObject, stepIndex: Int): ProgramValidationResult<StepExpectation> {

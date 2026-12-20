@@ -17,6 +17,7 @@ import io.github.wonceylan.wishghost.ocr.OcrCoordinator
 import io.github.wonceylan.wishghost.ocr.OcrImageFrame
 import io.github.wonceylan.wishghost.ocr.OnDeviceOcrEngine
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
+import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.NotificationListenerStatusHelper
 import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
@@ -286,17 +287,31 @@ class AndroidReadOnlyActionExecutor(
             )
         }
 
-        return when (val capture = service.captureActiveWindowTree(maxNodes = safeMax)) {
+        val reusedExpectTree = if (safeMax == UiTreeExtractor.DEFAULT_MAX_NODES) {
+            ExpectTreeReuseContext.getFreshTree(
+                displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
+                expectedPackageName = ExecutorRuntimeState.foregroundPackage,
+                expectedActivityClassName = ExecutorRuntimeState.foregroundClassName,
+            )
+        } else {
+            null
+        }
+        val captureResult = if (reusedExpectTree != null) {
+            UiTreeCaptureResult.Success(reusedExpectTree)
+        } else {
+            service.captureActiveWindowTree(maxNodes = safeMax)
+        }
+        return when (captureResult) {
             is UiTreeCaptureResult.Blocked -> ActionExecutionOutcome(
                 ok = false,
-                code = capture.errorCode,
-                message = capture.message,
-                auditSummary = "ui.tree 拦截：${capture.errorCode}",
+                code = captureResult.errorCode,
+                message = captureResult.message,
+                auditSummary = "ui.tree 拦截：${captureResult.errorCode}",
             )
             is UiTreeCaptureResult.Success -> {
                 val queryResult = snapshotRegistry.recordAndBuildTreeResult(
                     displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
-                    rawPayload = capture.payload,
+                    rawPayload = captureResult.payload,
                     sinceFingerprint = diffParams.sinceFingerprint,
                     diffRequested = diffParams.diffRequested,
                 )

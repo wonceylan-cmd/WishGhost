@@ -99,9 +99,9 @@ class EncryptedHandoffEventSender(
     private val canSendProvider: () -> Boolean = { true },
     private val nowSecProvider: () -> Long = { System.currentTimeMillis() / 1000L },
     private val taskIdFactory: () -> String = { "evt-ho-${UUID.randomUUID()}" },
+    private val sendLock: Any = eventSeqStore.sendLock,
 ) : HandoffEventSender {
 
-    private val sendLock = Any()
     private val json = Json {
         encodeDefaults = true
         explicitNulls = false

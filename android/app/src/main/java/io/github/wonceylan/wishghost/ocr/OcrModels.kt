@@ -98,6 +98,26 @@ data class ProcessedOcrResult(
  */
 object OcrCoordinateMapper {
 
+    const val DEFAULT_MAX_INPUT_WIDTH_PX = 1080
+
+    fun computeScaledDimensions(
+        srcWidth: Int,
+        srcHeight: Int,
+        maxWidth: Int = DEFAULT_MAX_INPUT_WIDTH_PX,
+    ): Pair<Int, Int> {
+        val safeW = srcWidth.coerceAtLeast(1)
+        val safeH = srcHeight.coerceAtLeast(1)
+        val safeMaxW = maxWidth.coerceAtLeast(1)
+        if (safeW <= safeMaxW) {
+            return safeW to safeH
+        }
+        val targetW = safeMaxW
+        val targetH = ((safeH.toLong() * safeMaxW.toLong()).toDouble() / safeW.toDouble())
+            .roundToInt()
+            .coerceAtLeast(1)
+        return targetW to targetH
+    }
+
     fun mapBounds(
         raw: UiBounds,
         frameWidth: Int,

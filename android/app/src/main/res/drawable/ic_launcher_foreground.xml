@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Soft ambient drop shadow -->
+    <path
+        android:fillColor="#40000000"
+        android:pathData="M33,53 C33,38.5 42,29 54,29 C66,29 75,38.5 75,53 L75,73.5 C75,77.5 71.5,80 68,80 C64.5,80 63,76 61,76 C59,76 57.5,80.5 54,80.5 C50.5,80.5 49,76 47,76 C45,76 43.5,80 40,80 C36.5,80 33,77.5 33,73.5 Z" />
+
+    <!-- Luminous monochrome WishGhost body -->
+    <path android:pathData="M33,51 C33,36.5 42,27 54,27 C66,27 75,36.5 75,51 L75,71.5 C75,75.5 71.5,78 68,78 C64.5,78 63,74 61,74 C59,74 57.5,78.5 54,78.5 C50.5,78.5 49,74 47,74 C45,74 43.5,78 40,78 C36.5,78 33,75.5 33,71.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="54"
+                android:endY="78.5"
+                android:startX="54"
+                android:startY="27"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#F4F4F5" android:offset="0.72" />
+                <item android:color="#E4E4E7" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Calm pill eyes -->
+    <path android:pathData="M46.5,45.5 A2.2,2.2 0 0 1 48.7,47.7 L48.7,51.3 A2.2,2.2 0 0 1 44.3,51.3 L44.3,47.7 A2.2,2.2 0 0 1 46.5,45.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="46.5"
+                android:endY="53.5"
+                android:startX="46.5"
+                android:startY="45.5"
+                android:type="linear">
+                <item android:color="#18181B" android:offset="0.0" />
+                <item android:color="#09090B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:pathData="M61.5,45.5 A2.2,2.2 0 0 1 63.7,47.7 L63.7,51.3 A2.2,2.2 0 0 1 59.3,51.3 L59.3,47.7 A2.2,2.2 0 0 1 61.5,45.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="61.5"
+                android:endY="53.5"
+                android:startX="61.5"
+                android:startY="45.5"
+                android:type="linear">
+                <item android:color="#18181B" android:offset="0.0" />
+                <item android:color="#09090B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Wish 4-point sparkle star -->
+    <path android:pathData="M76.5,25.5 C77.2,29.6 78.4,30.8 82.5,31.5 C78.4,32.2 77.2,33.4 76.5,37.5 C75.8,33.4 74.6,32.2 70.5,31.5 C74.6,30.8 75.8,29.6 76.5,25.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="76.5"
+                android:endY="37.5"
+                android:startX="76.5"
+                android:startY="25.5"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#D4D4D8" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

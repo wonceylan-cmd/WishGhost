@@ -69,10 +69,14 @@ class MuseShizukuUserServiceTest {
         }
         var restoreDisplay0FgProvider: (Int) -> Boolean = { true }
         var restoreMainDisplayFocusProvider: ((Int?, String?) -> HiddenApiSupport.FocusRestoreOutcome)? = null
+        var restoreMainDisplayFocusWithBaselineProvider: ((Int?, String?, HiddenApiSupport.MainDisplayFocusAndImeState?) -> HiddenApiSupport.FocusRestoreOutcome)? = null
         var focusedDisplayIdValue: Int? = null
+        var mainDisplayStateProvider: (() -> HiddenApiSupport.MainDisplayFocusAndImeState?)? = null
         var moveTaskToFrontOutcomeProvider: ((taskId: Int, displayId: Int, launchBehind: Boolean) -> HiddenApiSupport.MoveTaskToFrontOutcome)? = null
         var launchAppOutcomeProvider: ((packageName: String, activityName: String?, displayId: Int, launchBehind: Boolean) -> HiddenApiSupport.LaunchAppOutcome)? = null
         val restoreMainFocusCalls = mutableListOf<Pair<Int?, String?>>()
+        val restoreMainFocusBaselineCalls = mutableListOf<HiddenApiSupport.MainDisplayFocusAndImeState?>()
+        var onMoveTaskToFrontEffect: ((taskId: Int, displayId: Int, launchBehind: Boolean) -> Unit)? = null
         var removeTaskProvider: (Int) -> HiddenApiSupport.RemoveTaskOutcome = {
             HiddenApiSupport.RemoveTaskOutcome(
                 removed = true,
@@ -88,6 +92,7 @@ class MuseShizukuUserServiceTest {
                 api = "IWindowManager.setDisplayImePolicy(HIDE)",
             )
         var onLaunchAppEffect: ((packageName: String, activityName: String?, displayId: Int) -> Unit)? = null
+        var onSleepEffect: ((Long) -> Unit)? = null
         val removedTasks = mutableListOf<Int>()
         val wakeCalls = mutableListOf<Pair<Int, Long>>()
         val eventLog = mutableListOf<String>()
@@ -140,6 +145,7 @@ class MuseShizukuUserServiceTest {
         override fun sleepMs(durationMs: Long) {
             sleepDurations += durationMs
             nowMs += durationMs
+            onSleepEffect?.invoke(durationMs)
         }
 
         override fun createVirtualDisplay(
@@ -226,7 +232,26 @@ class MuseShizukuUserServiceTest {
             )
         }
 
+        override fun restoreMainDisplayFocusWithBaseline(
+            display0TaskId: Int?,
+            display0Package: String?,
+            baselineState: HiddenApiSupport.MainDisplayFocusAndImeState?,
+        ): HiddenApiSupport.FocusRestoreOutcome {
+            restoreMainFocusBaselineCalls += baselineState
+            restoreMainDisplayFocusWithBaselineProvider?.let { custom ->
+                restoreMainFocusCalls += display0TaskId to display0Package
+                eventLog += "restore_main_focus:${display0TaskId ?: "null"}"
+                return custom(display0TaskId, display0Package, baselineState)
+            }
+            return restoreMainDisplayFocus(display0TaskId, display0Package)
+        }
+
         override fun getFocusedDisplayId(): Int? = focusedDisplayIdValue
+
+        override fun getMainDisplayFocusAndImeState(): HiddenApiSupport.MainDisplayFocusAndImeState? {
+            mainDisplayStateProvider?.let { return it() }
+            return focusedDisplayIdValue?.let { HiddenApiSupport.MainDisplayFocusAndImeState(focusedDisplayId = it) }
+        }
 
         override fun removeTask(taskId: Int): HiddenApiSupport.RemoveTaskOutcome {
             eventLog += "remove_task:$taskId"
@@ -264,15 +289,22 @@ class MuseShizukuUserServiceTest {
         ): HiddenApiSupport.MoveTaskToFrontOutcome {
             moveTaskToFrontOutcomeProvider?.let { custom ->
                 movedTasks += taskId to displayId
-                return custom(taskId, displayId, launchBehind)
+                val out = custom(taskId, displayId, launchBehind)
+                if (out.moved) {
+                    onMoveTaskToFrontEffect?.invoke(taskId, displayId, launchBehind)
+                }
+                return out
             }
             val ok = moveTaskToFront(taskId, displayId)
+            if (ok) {
+                onMoveTaskToFrontEffect?.invoke(taskId, displayId, launchBehind)
+            }
             return HiddenApiSupport.MoveTaskToFrontOutcome(
                 moved = ok,
                 api = "IActivityTaskManager.moveTaskToFront(5)",
                 launchBehindRequested = launchBehind,
                 launchBehindApplied = launchBehind,
-                launchBehindApi = if (launchBehind) "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId" else null,
+                launchBehindApi = if (launchBehind) "ActivityOptions.makeTaskLaunchBehind+setLaunchDisplayId+NO_USER_ACTION" else null,
             )
         }
 
@@ -1155,12 +1187,14 @@ class MuseShizukuUserServiceTest {
         assertEquals(50, res1.display0ForegroundTargetTaskId)
         assertEquals(50, res1.display0ForegroundActualTaskId)
         assertEquals(
-            listOf("move:103->0", "move:102->0", "move:101->0", "release:$d1", "restore_d0_fg:50"),
+            listOf("move:103->0", "move:102->0", "move:101->0", "release:$d1", "restore_d0_fg:50", "restore_main_focus:50"),
             backend.eventLog,
         )
+        assertTrue(backend.sleepDurations.contains(MuseShizukuServiceCore.DESTROY_FOCUS_RECHECK_DELAY_MS))
 
-        // 场景 B：3 参 moveTaskToDisplay(onTop=false) 直接落后台，无需恢复主屏前台
+        // 场景 B：3 参 moveTaskToDisplay(onTop=false) 直接落后台，release 后仍执行主屏焦点恢复与 100ms 复查
         backend.eventLog.clear()
+        backend.sleepDurations.clear()
         backend.moveTaskToDisplayProvider = { _, _ ->
             HiddenApiSupport.MoveTaskToDisplayOutcome(
                 moved = true,
@@ -1177,13 +1211,16 @@ class MuseShizukuUserServiceTest {
         assertTrue(res2.destroyed)
         assertTrue(res2.migrationAttempted)
         assertFalse(res2.migrationDegraded)
-        assertFalse(res2.display0ForegroundRestored)
-        assertEquals(null, res2.display0ForegroundVerified)
+        assertTrue(res2.display0ForegroundRestored)
+        assertTrue(res2.display0FocusRestored)
+        assertFalse(res2.display0FocusRecheckDrifted)
+        assertEquals(true, res2.display0ForegroundVerified)
         assertEquals(listOf(202, 201), res2.migratedTaskIds)
         assertEquals(
-            listOf("move:202->0", "move:201->0", "release:$d2"),
+            listOf("move:202->0", "move:201->0", "release:$d2", "restore_main_focus:50"),
             backend.eventLog,
         )
+        assertEquals(listOf(MuseShizukuServiceCore.DESTROY_FOCUS_RECHECK_DELAY_MS), backend.sleepDurations)
     }
 
     @Test
@@ -1237,11 +1274,13 @@ class MuseShizukuUserServiceTest {
     }
 
     @Test
-    fun `setDisplayImePolicyWithService defaults to HIDE(2), falls back to LOCAL(0) only on IllegalArgumentException, and records failures without swallowing`() {
+    fun `setDisplayImePolicyWithService defaults to LOCAL(0), supports configurable HIDE(2), falls back on IllegalArgumentException, and records failures without swallowing`() {
         assertEquals(2, HiddenApiSupport.DISPLAY_IME_POLICY_HIDE)
         assertEquals(0, HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL, HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY)
+        assertEquals("local", HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE)
 
-        // 1. 正常成功设置 DISPLAY_IME_POLICY_HIDE(2)
+        // 1. 默认设置 DISPLAY_IME_POLICY_LOCAL(0)
         val recordedCalls = mutableListOf<Pair<Int, Int>>()
         val okWm = object {
             @Suppress("unused")
@@ -1251,13 +1290,32 @@ class MuseShizukuUserServiceTest {
         }
         val okOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 3, wm = okWm)
         assertTrue(okOutcome.applied)
-        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_HIDE, okOutcome.policy)
-        assertEquals("HIDE", okOutcome.policyName)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL, okOutcome.policy)
+        assertEquals("LOCAL", okOutcome.policyName)
+        assertEquals("LOCAL", okOutcome.requestedPolicyName)
         assertFalse(okOutcome.degraded)
         assertFalse(okOutcome.fallbackApplied)
-        assertEquals(listOf(3 to 2), recordedCalls)
+        assertEquals(listOf(3 to 0), recordedCalls)
 
-        // 2. HIDE(2) 被 ROM 拒绝（IllegalArgumentException）时降级到 LOCAL(0) 并保留原因
+        // 2. 支持显式切换为 HIDE(2)，若 ROM 拒绝 HIDE(2) 则降级到 LOCAL(0) 并保留原因
+        val hideOkCalls = mutableListOf<Pair<Int, Int>>()
+        val hideOkWm = object {
+            @Suppress("unused")
+            fun setDisplayImePolicy(displayId: Int, policy: Int) {
+                hideOkCalls += displayId to policy
+            }
+        }
+        val hideOutcome = HiddenApiSupport.setDisplayImePolicyWithService(
+            displayId = 3,
+            wm = hideOkWm,
+            preferredPolicy = HiddenApiSupport.DISPLAY_IME_POLICY_HIDE,
+        )
+        assertTrue(hideOutcome.applied)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_HIDE, hideOutcome.policy)
+        assertEquals("HIDE", hideOutcome.policyName)
+        assertFalse(hideOutcome.degraded)
+        assertEquals(listOf(3 to 2), hideOkCalls)
+
         val fallbackCalls = mutableListOf<Pair<Int, Int>>()
         val rejectHideWm = object {
             @Suppress("unused")
@@ -1268,14 +1326,40 @@ class MuseShizukuUserServiceTest {
                 }
             }
         }
-        val fbOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 4, wm = rejectHideWm)
+        val fbOutcome = HiddenApiSupport.setDisplayImePolicyWithService(
+            displayId = 4,
+            wm = rejectHideWm,
+            preferredPolicy = HiddenApiSupport.DISPLAY_IME_POLICY_HIDE,
+        )
         assertTrue(fbOutcome.applied)
         assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL, fbOutcome.policy)
         assertEquals("LOCAL", fbOutcome.policyName)
+        assertEquals("HIDE", fbOutcome.requestedPolicyName)
         assertTrue(fbOutcome.degraded)
         assertTrue(fbOutcome.fallbackApplied)
         assertTrue(fbOutcome.error.orEmpty().contains("HIDE not supported"))
         assertEquals(listOf(4 to 2, 4 to 0), fallbackCalls)
+
+        // 2b. 默认 LOCAL(0) 被 ROM 拒绝（IllegalArgumentException）时降级到 HIDE(2) 并保留原因
+        val localRejectedCalls = mutableListOf<Pair<Int, Int>>()
+        val rejectLocalWm = object {
+            @Suppress("unused")
+            fun setDisplayImePolicy(displayId: Int, policy: Int) {
+                localRejectedCalls += displayId to policy
+                if (policy == HiddenApiSupport.DISPLAY_IME_POLICY_LOCAL) {
+                    throw IllegalArgumentException("LOCAL rejected")
+                }
+            }
+        }
+        val localFbOutcome = HiddenApiSupport.setDisplayImePolicyWithService(displayId = 4, wm = rejectLocalWm)
+        assertTrue(localFbOutcome.applied)
+        assertEquals(HiddenApiSupport.DISPLAY_IME_POLICY_HIDE, localFbOutcome.policy)
+        assertEquals("HIDE", localFbOutcome.policyName)
+        assertEquals("LOCAL", localFbOutcome.requestedPolicyName)
+        assertTrue(localFbOutcome.degraded)
+        assertTrue(localFbOutcome.fallbackApplied)
+        assertTrue(localFbOutcome.error.orEmpty().contains("LOCAL rejected"))
+        assertEquals(listOf(4 to 0, 4 to 2), localRejectedCalls)
 
         // 3. SecurityException / null WMS / 方法缺失 / SDK < 30 均显式记录错误，不静默吞掉
         val secWm = object {
@@ -1353,7 +1437,18 @@ class MuseShizukuUserServiceTest {
 
         val res = service.destroyVirtualDisplayWithMigrationInternal(d1, migrateTasks = true)
         assertTrue(res.destroyed)
-        assertEquals(listOf("move:901->0", "release:$d1", "restore_d0_fg:50"), backend.eventLog)
+        assertEquals(
+            listOf(
+                "move:901->0",
+                "release:$d1",
+                "restore_d0_fg:50",
+                "restore_main_focus:50",
+                "restore_d0_fg:50",
+                "restore_main_focus:50",
+            ),
+            backend.eventLog,
+        )
+        assertTrue(res.display0FocusRecheckDrifted)
         assertFalse(res.display0ForegroundRestored)
         assertEquals(false, res.display0ForegroundVerified)
         assertEquals(50, res.display0ForegroundTargetTaskId)
@@ -1416,6 +1511,7 @@ class MuseShizukuUserServiceTest {
                 "remove_task:404",
                 "release:$d1",
                 "restore_d0_fg:50",
+                "restore_main_focus:50",
             ),
             backend.eventLog,
         )
@@ -1609,7 +1705,7 @@ class MuseShizukuUserServiceTest {
         )
         assertTrue(res3.restored)
         assertEquals("IActivityManager.moveTaskToFront(3,task=77,d0)", res3.api)
-        assertEquals(listOf(77 to 0), movedToFront)
+        assertEquals(listOf(77 to HiddenApiSupport.MOVE_TASK_NO_USER_ACTION), movedToFront)
         assertTrue(res3.attempts.any { it.api == "IWindowManager.setFocusedDisplay(0)" && !it.ok && it.error == "focused_display_remained_2" })
 
         // 4. 所有方法都失败且无 d0TaskId -> 返回 degraded=true，记录所有 attempts 且不抛异常
@@ -1647,7 +1743,7 @@ class MuseShizukuUserServiceTest {
             service.launchAppOnDisplayWithReportInternal("com.coloros.calculator", null, displayId, focusMode = "unknown_mode")
         }
 
-        // 2. 未传/空字符串默认使用 launch_behind_restore；显式 default（对照组）不启用 launch_behind 且不恢复主屏焦点
+        // 2. 未传/空字符串默认使用 launch_behind_restore；若未发生焦点漂移，跳过不必要的 restoreMainDisplayFocus 避免拉锯
         var nextTaskId = 800
         backend.onLaunchAppEffect = { pkg, act, dId ->
             backend.displayTasks.getOrPut(dId) { mutableListOf() }
@@ -1657,20 +1753,28 @@ class MuseShizukuUserServiceTest {
         assertTrue(omittedRes.launched)
         assertEquals("launch_behind_restore", omittedRes.focusMode)
         assertTrue(omittedRes.launchBehindRequested)
-        assertTrue(omittedRes.restoreAttempted)
-        assertTrue(omittedRes.restoreSucceeded)
-        assertEquals(listOf(50 to "com.tencent.mm"), backend.restoreMainFocusCalls)
+        assertFalse(omittedRes.restoreAttempted)
+        assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_NO_FOCUS_DRIFT, omittedRes.restoreApi)
+        assertEquals(false, omittedRes.focusDriftDetected)
+        assertTrue(backend.restoreMainFocusCalls.isEmpty())
 
+        // 2b. 同一应用已在虚拟屏前台且未指定新 Activity -> 复用短路，跳过 moveTaskToFront 与焦点恢复
         val blankRes = service.launchAppOnDisplayWithReportInternal("com.coloros.calculator", null, displayId, focusMode = "   ")
         assertTrue(blankRes.launched)
         assertEquals("launch_behind_restore", blankRes.focusMode)
-        assertTrue(blankRes.launchBehindRequested)
-        assertTrue(blankRes.restoreAttempted)
-        assertEquals(2, backend.restoreMainFocusCalls.size)
+        assertTrue(blankRes.taskReused)
+        assertEquals(MuseShizukuServiceCore.LAUNCH_API_ALREADY_FOREGROUND_REUSED, blankRes.launchApi)
+        assertFalse(blankRes.launchBehindRequested)
+        assertFalse(blankRes.restoreAttempted)
+        assertFalse(blankRes.restoreSucceeded)
+        assertFalse(blankRes.restoreDegraded)
+        assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_ALREADY_FOREGROUND, blankRes.restoreApi)
+        assertTrue(backend.restoreMainFocusCalls.isEmpty())
+        assertTrue(backend.movedTasks.isEmpty())
 
         backend.restoreMainFocusCalls.clear()
         val explicitDefaultRes = service.launchAppOnDisplayWithReportInternal(
-            "com.coloros.calculator",
+            "com.example.defaultapp",
             null,
             displayId,
             focusMode = "default",
@@ -1681,7 +1785,11 @@ class MuseShizukuUserServiceTest {
         assertFalse(explicitDefaultRes.restoreAttempted)
         assertTrue(backend.restoreMainFocusCalls.isEmpty())
 
-        // 3. launch_behind 模式：透传 launchBehind=true，且已有任务复用同样透传 launchBehind=true
+        // 3. launch_behind 模式：透传 launchBehind=true；将 calculator 置为后台任务以测试后台切前台复用路径（不短路）
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(899, "com.example.other", "OtherActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(801, "com.coloros.calculator", "MainActivity", isForeground = false),
+        )
         val behindReuse = service.launchAppOnDisplayWithReportInternal(
             "com.coloros.calculator",
             null,
@@ -1693,18 +1801,33 @@ class MuseShizukuUserServiceTest {
         assertTrue(behindReuse.launchBehindRequested)
         assertTrue(behindReuse.launchBehindApplied)
         assertFalse(behindReuse.restoreAttempted)
+        assertEquals(listOf(801 to displayId), backend.movedTasks)
 
-        // 4. restore_main_focus 模式（冷启异步任务轮询）：延迟到第 3 次轮询任务才出现，确认后调用 restoreMainDisplayFocus
+        // 4. restore_main_focus 模式（冷启异步任务轮询）：延迟到第 3 次轮询任务才出现且发生焦点漂移，立即触发 restoreMainDisplayFocus
         var pollCount = 0
         backend.onLaunchAppEffect = null
         backend.listDisplayTasksOverride = { dId ->
             pollCount++
             val base = backend.displayTasks[dId].orEmpty()
             if (pollCount >= 3) {
+                backend.focusedDisplayIdValue = displayId
                 base + HiddenApiSupport.DisplayTaskRecord(802, "com.example.async", "AsyncActivity", true)
             } else {
                 base
             }
+        }
+        backend.restoreMainDisplayFocusProvider = { taskId, pkg ->
+            backend.focusedDisplayIdValue = 0
+            HiddenApiSupport.FocusRestoreOutcome(
+                attempted = true,
+                restored = true,
+                degraded = false,
+                api = "IWindowManager.setFocusedDisplay(0)",
+                display0TaskIdBefore = taskId,
+                display0PackageBefore = pkg,
+                focusedDisplayIdBefore = displayId,
+                focusedDisplayIdAfter = 0,
+            )
         }
         val restoreCold = service.launchAppOnDisplayWithReportInternal(
             "com.example.async",
@@ -1720,12 +1843,14 @@ class MuseShizukuUserServiceTest {
         assertTrue(restoreCold.restoreAttempted)
         assertTrue(restoreCold.restoreSucceeded)
         assertFalse(restoreCold.restoreDegraded)
+        assertEquals(true, restoreCold.focusDriftDetected)
         assertEquals(50, restoreCold.display0TaskIdBefore)
         assertEquals("com.tencent.mm", restoreCold.display0PackageBefore)
         assertEquals(listOf(50 to "com.tencent.mm"), backend.restoreMainFocusCalls)
 
-        // 5. launch_behind_restore + 恢复焦点抛异常 + launch_behind 降级 -> 不阻断 launch 成功
+        // 5. launch_behind_restore + 发生焦点漂移且恢复焦点抛异常 + launch_behind 降级 -> 不阻断 launch 成功
         backend.listDisplayTasksOverride = null
+        backend.focusedDisplayIdValue = 0
         backend.displayTasks[displayId]?.add(
             HiddenApiSupport.DisplayTaskRecord(803, "com.example.combo", "ComboActivity", false),
         )
@@ -1738,6 +1863,9 @@ class MuseShizukuUserServiceTest {
                 launchBehindFallback = true,
                 launchBehindError = "SecurityException:denied",
             )
+        }
+        backend.onMoveTaskToFrontEffect = { _, dId, _ ->
+            backend.focusedDisplayIdValue = dId
         }
         backend.restoreMainDisplayFocusProvider = { _, _ ->
             throw IllegalStateException("wm binder busy")
@@ -1756,6 +1884,1348 @@ class MuseShizukuUserServiceTest {
         assertFalse(comboReuse.restoreSucceeded)
         assertTrue(comboReuse.restoreDegraded)
         assertTrue(comboReuse.restoreError.orEmpty().contains("wm binder busy"))
+    }
+
+    @Test
+    fun `launchAppOnDisplayWithReportInternal short-circuits already foreground reuse and keeps moveTaskToFront for background or explicit activity`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+        }
+        val service = MuseShizukuServiceCore(backend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val displayId = service.createVirtualDisplay("vd-reuse-shortcircuit", 720, 1600, 320)
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(901, "com.larus.nova", "MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(902, "com.coloros.calculator", "CalculatorActivity", isForeground = false),
+        )
+
+        // 1. 已在虚拟屏前台且未指定新 Activity -> 直接复用短路，不调用 moveTaskToFront 与 restoreMainDisplayFocus
+        val shortCircuit = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.larus.nova",
+            activityName = null,
+            displayId = displayId,
+            keepTaskOnDestroy = true,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(shortCircuit.launched)
+        assertTrue(shortCircuit.taskReused)
+        assertEquals(901, shortCircuit.taskId)
+        assertEquals(MuseShizukuServiceCore.LAUNCH_API_ALREADY_FOREGROUND_REUSED, shortCircuit.launchApi)
+        assertFalse(shortCircuit.launchBehindRequested)
+        assertFalse(shortCircuit.restoreAttempted)
+        assertFalse(shortCircuit.restoreSucceeded)
+        assertFalse(shortCircuit.restoreDegraded)
+        assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_ALREADY_FOREGROUND, shortCircuit.restoreApi)
+        assertEquals(0L, shortCircuit.taskAppearanceWaitMs)
+        assertEquals(true, shortCircuit.taskAppearanceConfirmed)
+        assertEquals(0, shortCircuit.focusedDisplayIdBefore)
+        assertEquals(0, shortCircuit.focusedDisplayIdAfter)
+        assertTrue(backend.movedTasks.isEmpty())
+        assertTrue(backend.launchedApps.isEmpty())
+        assertTrue(backend.restoreMainFocusCalls.isEmpty())
+        assertTrue(backend.sleepDurations.isEmpty())
+
+        // 2. 指定了与当前前台一致的 Activity（含短名/相对名/全限定名）-> 同样命中已前台短路，跳过 moveTaskToFront 与焦点恢复
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(901, "com.larus.nova", "com.larus.nova.MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(902, "com.coloros.calculator", "CalculatorActivity", isForeground = false),
+        )
+        listOf(".MainActivity", "com.larus.nova.MainActivity").forEach { matchingAct ->
+            val explicitAct = service.launchAppOnDisplayWithReportInternal(
+                packageName = "com.larus.nova",
+                activityName = matchingAct,
+                displayId = displayId,
+                focusMode = "launch_behind_restore",
+            )
+            assertTrue(explicitAct.launched)
+            assertTrue(explicitAct.taskReused)
+            assertEquals(901, explicitAct.taskId)
+            assertEquals(matchingAct, explicitAct.activityName)
+            assertEquals(MuseShizukuServiceCore.LAUNCH_API_ALREADY_FOREGROUND_REUSED, explicitAct.launchApi)
+            assertFalse(explicitAct.launchBehindRequested)
+            assertFalse(explicitAct.restoreAttempted)
+            assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_ALREADY_FOREGROUND, explicitAct.restoreApi)
+            assertTrue(backend.movedTasks.isEmpty())
+            assertTrue(backend.launchedApps.isEmpty())
+            assertTrue(backend.restoreMainFocusCalls.isEmpty())
+        }
+
+        // 2b. 指定了不同的 Activity -> 不命中短路，走启动路径
+        val differentAct = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.larus.nova",
+            activityName = ".DetailActivity",
+            displayId = displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(differentAct.launched)
+        assertFalse(differentAct.taskReused)
+        assertEquals(1, backend.launchedApps.size)
+        assertEquals(".DetailActivity", backend.launchedApps.single().second)
+        backend.launchedApps.clear()
+
+        // 3. 任务在虚拟屏后台需切前台 -> 不短路，执行 moveTaskToFront；仅当发生焦点漂移时才触发 restoreMainDisplayFocus
+        backend.movedTasks.clear()
+        backend.restoreMainFocusCalls.clear()
+        backend.onMoveTaskToFrontEffect = { _, dId, _ ->
+            backend.focusedDisplayIdValue = dId
+        }
+        backend.restoreMainDisplayFocusProvider = { taskId, pkg ->
+            backend.focusedDisplayIdValue = 0
+            HiddenApiSupport.FocusRestoreOutcome(
+                attempted = true,
+                restored = true,
+                degraded = false,
+                api = "IWindowManager.setFocusedDisplay(0)",
+                display0TaskIdBefore = taskId,
+                display0PackageBefore = pkg,
+                focusedDisplayIdBefore = displayId,
+                focusedDisplayIdAfter = 0,
+            )
+        }
+        val bgToFg = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(bgToFg.launched)
+        assertTrue(bgToFg.taskReused)
+        assertEquals(902, bgToFg.taskId)
+        assertEquals(listOf(902 to displayId), backend.movedTasks)
+        assertTrue(bgToFg.restoreAttempted)
+        assertTrue(bgToFg.restoreSucceeded)
+        assertEquals(1, backend.restoreMainFocusCalls.size)
+
+        // 4. 短路时仍正确记录 keep_task_on_destroy=true（以 902 已在前台验证）
+        backend.movedTasks.clear()
+        backend.restoreMainFocusCalls.clear()
+        val keepUpgrade = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = displayId,
+            keepTaskOnDestroy = true,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(keepUpgrade.taskReused)
+        assertTrue(backend.movedTasks.isEmpty())
+        val destroyRes = service.destroyVirtualDisplayWithMigrationInternal(displayId)
+        assertEquals(listOf(901, 902), destroyRes.migratedTaskIds.sorted())
+    }
+
+    @Test
+    fun `InputMethodDumpParser parses Android 11-16 IMMS dump formats and multi-user sections`() {
+        val healthyDump = """
+            Input method service state:
+              User #0:
+                mCurMethodId=com.sohu.inputmethod.sogou/.SogouIME
+                mCurClient=ClientState{a1b2c3 mUid=10123 mPid=4567 mSelfReportedDisplayId=0}
+                mCurFocusedWindow=Window{4e5f6a7 u0 com.tencent.mm/com.tencent.mm.ui.chatting.ChattingUI}
+                mCurFocusedWindowClient=ClientState{a1b2c3 mUid=10123 mPid=4567 mSelfReportedDisplayId=0}
+                mCurEditorInfo=EditorInfo{inputType=0x20001 packageName=com.tencent.mm}
+                mBoundToMethod=true
+                mInputShown=true
+                mShowRequested=true
+              User #10:
+                mCurFocusedWindow=null
+                mBoundToMethod=false
+                mInputShown=false
+        """.trimIndent()
+        val parsedHealthy = HiddenApiSupport.InputMethodDumpParser.parse(healthyDump, currentUserId = 0)
+        assertEquals(0, parsedHealthy?.imeDisplayId)
+        assertEquals("com.tencent.mm", parsedHealthy?.imeFocusedWindowPackage)
+        assertEquals(true, parsedHealthy?.imeFocusedWindowPresent)
+        assertEquals(true, parsedHealthy?.imeBoundToMethod)
+        assertEquals(true, parsedHealthy?.imeInputShown)
+        assertEquals(true, parsedHealthy?.imeShowRequested)
+
+        val desyncedDump = """
+            Input method service state:
+              mCurClient=ClientState{99aa11 uid=10200 pid=8888 displayId=2}
+              mCurFocusedWindow=null
+              mBoundToMethod=false
+              mInputShown=false
+        """.trimIndent()
+        val parsedDesynced = HiddenApiSupport.InputMethodDumpParser.parse(desyncedDump, currentUserId = 0)
+        assertEquals(2, parsedDesynced?.imeDisplayId)
+        assertEquals(null, parsedDesynced?.imeFocusedWindowPackage)
+        assertEquals(false, parsedDesynced?.imeFocusedWindowPresent)
+        assertEquals(false, parsedDesynced?.imeBoundToMethod)
+        assertEquals(false, parsedDesynced?.imeInputShown)
+    }
+
+    @Test
+    fun `restoreMainDisplayFocusWithServices does not short-circuit on focusedDisplayId 0 when IME is desynced and advances to task-level restore`() {
+        val baseline = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 55,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = "com.tencent.mm",
+                imeFocusedWindowPresent = true,
+                imeBoundToMethod = true,
+                imeInputShown = true,
+            ),
+        )
+        // 模拟主屏 focusedDisplayId 仍是 0，但 IMMS 已丢失焦点窗口且软键盘退出（setFocusedDisplay(0) 为空操作）
+        var currentState = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 55,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = null,
+                imeFocusedWindowPresent = false,
+                imeBoundToMethod = false,
+                imeInputShown = false,
+            ),
+        )
+        val callTrace = mutableListOf<String>()
+        val wm = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                callTrace += "wm.setFocusedDisplay($displayId)"
+                // focusedDisplayId 本就为 0，setFocusedDisplay(0) 不修复 IME 绑定
+            }
+        }
+        val atm = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                callTrace += "atm.setFocusedDisplay($displayId)"
+            }
+
+            @Suppress("unused")
+            fun setFocusedRootTask(taskId: Int) {
+                callTrace += "atm.setFocusedRootTask($taskId)"
+                // 任务级重聚焦恢复了窗口焦点与 IMMS 绑定（且不强弹软键盘：imeInputShown 仍为 false）
+                currentState = currentState.copy(
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = "com.tencent.mm",
+                        imeFocusedWindowPresent = true,
+                        imeBoundToMethod = true,
+                        imeInputShown = false,
+                    ),
+                )
+            }
+        }
+
+        val outcome = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 55,
+            display0Package = "com.tencent.mm",
+            wm = wm,
+            atm = atm,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = { currentState },
+        )
+        assertTrue(outcome.attempted)
+        assertTrue(outcome.restored)
+        assertFalse(outcome.degraded)
+        assertTrue(outcome.imeDesyncDetected)
+        assertEquals(true, outcome.imeConnectionHealthyAfter)
+        assertEquals(false, outcome.imeInputShownPreserved)
+        assertEquals(false, outcome.imeHealthyAfter)
+        assertEquals("IActivityTaskManager.setFocusedRootTask(55)", outcome.api)
+        assertEquals(
+            listOf("wm.setFocusedDisplay(0)", "atm.setFocusedDisplay(0)", "atm.setFocusedRootTask(55)"),
+            callTrace,
+        )
+        assertFalse(outcome.attempts[0].ok)
+        assertEquals("ime_focused_window_lost", outcome.attempts[0].error)
+        assertTrue(outcome.attempts[2].ok)
+    }
+
+    @Test
+    fun `launchAppOnDisplayWithReportInternal avoids focus tug-of-war when launch_behind preserves IME and recovers immediately when IME desyncs at focusedDisplayId 0`() {
+        // 1. 后台任务切前台且 launch_behind 未破坏主屏焦点与 IME -> 零恢复、零拉锯
+        val cleanBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            mainDisplayStateProvider = {
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = "com.tencent.mm",
+                        imeFocusedWindowPresent = true,
+                        imeBoundToMethod = true,
+                        imeInputShown = true,
+                    ),
+                )
+            }
+        }
+        val cleanService = MuseShizukuServiceCore(cleanBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val cleanVd = cleanService.createVirtualDisplay("vd-clean-switch", 720, 1600, 320)
+        cleanBackend.displayTasks[cleanVd] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(901, "com.larus.nova", "MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(902, "com.coloros.calculator", "CalcActivity", isForeground = false),
+        )
+        val cleanSwitch = cleanService.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = cleanVd,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(cleanSwitch.launched)
+        assertTrue(cleanSwitch.taskReused)
+        assertEquals(902, cleanSwitch.taskId)
+        assertFalse(cleanSwitch.restoreAttempted)
+        assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_NO_FOCUS_DRIFT, cleanSwitch.restoreApi)
+        assertEquals(false, cleanSwitch.focusDriftDetected)
+        assertEquals(false, cleanSwitch.imeDesyncDetected)
+        assertEquals(true, cleanSwitch.imeHealthyAfter)
+        assertEquals(true, cleanSwitch.imeInputShownBefore)
+        assertEquals(true, cleanSwitch.imeInputShownAfter)
+        assertTrue(cleanBackend.restoreMainFocusCalls.isEmpty())
+
+        // 2. 后台任务切前台时 focusedDisplayId 仍是 0 但 IME 失步（mInputShown=false, mCurFocusedWindow=null）：
+        //    必须先于 80ms 等待在 0ms 立即恢复，透传基线快照，且复查不重复触发第二次恢复
+        var imeHealthy = true
+        var imeShown = true
+        val desyncBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            mainDisplayStateProvider = {
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = if (imeHealthy) "com.tencent.mm" else null,
+                        imeFocusedWindowPresent = imeHealthy,
+                        imeBoundToMethod = imeHealthy,
+                        imeInputShown = imeShown,
+                    ),
+                )
+            }
+            onMoveTaskToFrontEffect = { _, _, _ ->
+                eventLog += "move_vd_task"
+                imeHealthy = false
+                imeShown = false
+            }
+            restoreMainDisplayFocusWithBaselineProvider = { taskId, pkg, baseline ->
+                assertEquals(true, baseline?.ime?.imeInputShown)
+                imeHealthy = true
+                HiddenApiSupport.FocusRestoreOutcome(
+                    attempted = true,
+                    restored = true,
+                    degraded = false,
+                    api = "IActivityTaskManager.setFocusedRootTask(50)",
+                    display0TaskIdBefore = taskId,
+                    display0PackageBefore = pkg,
+                    focusedDisplayIdBefore = 0,
+                    focusedDisplayIdAfter = 0,
+                    imeHealthyAfter = true,
+                    imeDesyncDetected = true,
+                    imeInputShownAfter = false,
+                )
+            }
+        }
+        val desyncService = MuseShizukuServiceCore(desyncBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val desyncVd = desyncService.createVirtualDisplay("vd-ime-desync", 720, 1600, 320)
+        desyncBackend.displayTasks[desyncVd] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(911, "com.larus.nova", "MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(912, "com.coloros.calculator", "CalcActivity", isForeground = false),
+        )
+        val desyncSwitch = desyncService.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = desyncVd,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(desyncSwitch.launched)
+        assertTrue(desyncSwitch.taskReused)
+        assertTrue(desyncSwitch.restoreAttempted)
+        assertTrue(desyncSwitch.restoreSucceeded)
+        assertEquals(true, desyncSwitch.focusDriftDetected)
+        assertEquals(true, desyncSwitch.imeDesyncDetected)
+        assertEquals(true, desyncSwitch.imeConnectionHealthyAfter)
+        assertEquals(false, desyncSwitch.imeInputShownPreserved)
+        assertEquals(false, desyncSwitch.imeHealthyAfter)
+        assertEquals("IActivityTaskManager.setFocusedRootTask(50)", desyncSwitch.restoreApi)
+        assertEquals(1, desyncBackend.restoreMainFocusCalls.size)
+        assertEquals(1, desyncBackend.restoreMainFocusBaselineCalls.size)
+
+        // 3. startActivityAsUser 复用兜底路径（moveTaskToFront 返回 false 走 launchAppWithDiagnostics）同样遵循零拉锯/失步恢复
+        val fallbackBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            moveTaskToFrontResult = { _, _ -> false }
+            mainDisplayStateProvider = {
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = "com.tencent.mm",
+                        imeFocusedWindowPresent = true,
+                        imeBoundToMethod = true,
+                        imeInputShown = true,
+                    ),
+                )
+            }
+        }
+        val fallbackService = MuseShizukuServiceCore(fallbackBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val fallbackVd = fallbackService.createVirtualDisplay("vd-start-reuse", 720, 1600, 320)
+        fallbackBackend.displayTasks[fallbackVd] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(921, "com.larus.nova", "MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(922, "com.coloros.calculator", "CalcActivity", isForeground = false),
+        )
+        val fallbackReuse = fallbackService.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = fallbackVd,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(fallbackReuse.launched)
+        assertFalse(fallbackReuse.restoreAttempted)
+        assertEquals(MuseShizukuServiceCore.RESTORE_API_SKIPPED_NO_FOCUS_DRIFT, fallbackReuse.restoreApi)
+        assertEquals(1, fallbackBackend.launchedApps.size)
+        assertTrue(fallbackBackend.restoreMainFocusCalls.isEmpty())
+    }
+
+    @Test
+    fun `destroyVirtualDisplay restores main display focus on temporary-only path and compensates once after 100ms only when focus or task drifts`() {
+        // 1. 全临时任务路径（无任务回迁），release 后无漂移：执行一次主屏焦点恢复 + 100ms 复查后不重复补恢复
+        val stableBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+        }
+        val stableService = MuseShizukuServiceCore(stableBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val dTemp = stableService.createVirtualDisplay("vd-temp-only", 720, 1600, 320)
+        stableBackend.displayTasks[dTemp] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(701, "com.larus.nova", "MainActivity", isForeground = true),
+        )
+        val stableDestroy = stableService.destroyVirtualDisplayWithMigrationInternal(dTemp)
+        assertTrue(stableDestroy.destroyed)
+        assertFalse(stableDestroy.migrationAttempted)
+        assertEquals(listOf(701), stableDestroy.destroyedTasks.map { it.taskId })
+        assertTrue(stableDestroy.display0ForegroundRestored)
+        assertTrue(stableDestroy.display0FocusRestored)
+        assertFalse(stableDestroy.display0FocusRecheckDrifted)
+        assertEquals(true, stableDestroy.display0ForegroundVerified)
+        assertEquals(50, stableDestroy.display0ForegroundTargetTaskId)
+        assertEquals(50, stableDestroy.display0ForegroundActualTaskId)
+        assertEquals(0, stableDestroy.focusedDisplayIdBefore)
+        assertEquals(0, stableDestroy.focusedDisplayIdAfter)
+        assertEquals(
+            listOf("remove_task:701", "release:$dTemp", "restore_main_focus:50"),
+            stableBackend.eventLog,
+        )
+        assertEquals(listOf(MuseShizukuServiceCore.DESTROY_FOCUS_RECHECK_DELAY_MS), stableBackend.sleepDurations)
+        assertEquals(1, stableBackend.restoreMainFocusCalls.size)
+
+        // 2. 延迟 100ms 复查检测到焦点显示器漂移到虚拟屏 & 主屏任务被临时任务挤掉 -> 仅补恢复一次
+        var driftSleepCount = 0
+        val driftBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            onSleepEffect = { durationMs ->
+                driftSleepCount++
+                if (durationMs == MuseShizukuServiceCore.DESTROY_FOCUS_RECHECK_DELAY_MS && driftSleepCount == 1) {
+                    // 模拟 release 后延迟 100ms 时系统焦点漂移到虚拟屏且主屏任务被其他任务顶掉
+                    focusedDisplayIdValue = 3
+                    currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(999, "com.other.app", "Other", true)
+                }
+            }
+            restoreDisplay0FgProvider = {
+                currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+                true
+            }
+            restoreMainDisplayFocusProvider = { taskId, pkg ->
+                focusedDisplayIdValue = 0
+                HiddenApiSupport.FocusRestoreOutcome(
+                    attempted = true,
+                    restored = true,
+                    degraded = false,
+                    api = "IWindowManager.setFocusedDisplay(0)",
+                    display0TaskIdBefore = taskId,
+                    display0PackageBefore = pkg,
+                    focusedDisplayIdBefore = 3,
+                    focusedDisplayIdAfter = 0,
+                )
+            }
+        }
+        val driftService = MuseShizukuServiceCore(driftBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val dDrift = driftService.createVirtualDisplay("vd-drift", 720, 1600, 320)
+        driftBackend.displayTasks[dDrift] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(702, "com.coloros.calculator", "Calc", isForeground = true),
+        )
+        val driftDestroy = driftService.destroyVirtualDisplayWithMigrationInternal(dDrift)
+        assertTrue(driftDestroy.destroyed)
+        assertTrue(driftDestroy.display0ForegroundRestored)
+        assertTrue(driftDestroy.display0FocusRestored)
+        assertTrue(driftDestroy.display0FocusRecheckDrifted)
+        assertEquals(true, driftDestroy.display0ForegroundVerified)
+        assertEquals(50, driftDestroy.display0ForegroundTargetTaskId)
+        assertEquals(50, driftDestroy.display0ForegroundActualTaskId)
+        assertEquals(0, driftDestroy.focusedDisplayIdAfter)
+        assertEquals(
+            listOf(
+                "remove_task:702",
+                "release:$dDrift",
+                "restore_main_focus:50",
+                "restore_d0_fg:50",
+                "restore_main_focus:50",
+            ),
+            driftBackend.eventLog,
+        )
+        assertEquals(listOf(MuseShizukuServiceCore.DESTROY_FOCUS_RECHECK_DELAY_MS), driftBackend.sleepDurations)
+
+        // 3. 主屏焦点恢复全部失败时，display0_foreground_restored 必须如实返回 false
+        val failedFocusBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 2
+            restoreMainDisplayFocusProvider = { taskId, pkg ->
+                HiddenApiSupport.FocusRestoreOutcome(
+                    attempted = true,
+                    restored = false,
+                    degraded = true,
+                    error = "wm_denied",
+                    display0TaskIdBefore = taskId,
+                    display0PackageBefore = pkg,
+                    focusedDisplayIdBefore = 2,
+                    focusedDisplayIdAfter = 2,
+                )
+            }
+        }
+        val failedService = MuseShizukuServiceCore(failedFocusBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val dFail = failedService.createVirtualDisplay("vd-fail", 720, 1600, 320)
+        failedFocusBackend.displayTasks[dFail] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(703, "com.coloros.calculator", "Calc", isForeground = true),
+        )
+        val failDestroy = failedService.destroyVirtualDisplayWithMigrationInternal(dFail)
+        assertTrue(failDestroy.destroyed)
+        assertFalse(failDestroy.display0ForegroundRestored)
+        assertFalse(failDestroy.display0FocusRestored)
+        assertTrue(failDestroy.display0FocusRecheckDrifted)
+        assertEquals(false, failDestroy.display0ForegroundVerified)
+        assertEquals(2, failDestroy.focusedDisplayIdBefore)
+        assertEquals(2, failDestroy.focusedDisplayIdAfter)
+        assertTrue(failDestroy.migrationError.orEmpty().contains("restore_d0_focus_failed:wm_denied"))
+    }
+
+    @Test
+    fun `evaluateMainDisplayFocusAndIme summarizes focus drift and IME desync together without early return`() {
+        val baseline = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 50,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = "com.tencent.mm",
+                imeFocusedWindowPresent = true,
+                imeBoundToMethod = true,
+                imeInputShown = true,
+            ),
+        )
+        // 焦点漂移到虚拟屏 2，同时 IME 客户端也漂移到虚拟屏 2 且绑定断开、键盘退出
+        val driftedAndDesynced = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 2,
+            focusedRootTaskId = 900,
+            focusedRootTaskDisplayId = 2,
+            focusedRootTaskPackage = "com.larus.nova",
+            focusedWindowPackage = "com.larus.nova",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 2,
+                imeFocusedWindowPackage = "com.larus.nova",
+                imeFocusedWindowPresent = false,
+                imeBoundToMethod = false,
+                imeInputShown = false,
+            ),
+        )
+
+        val eval = HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+            current = driftedAndDesynced,
+            baseline = baseline,
+            expectedDisplay0TaskId = 50,
+            expectedDisplay0Package = "com.tencent.mm",
+            strictImeInputShownCheck = true,
+        )
+        assertFalse(eval.healthy)
+        assertTrue(eval.driftDetected)
+        assertTrue(eval.focusDrifted)
+        assertTrue(eval.imeConnectionDesynced)
+        assertTrue(eval.imeInputShownHidden)
+        assertTrue(eval.imeDesynced)
+        assertTrue(eval.focusReasons.contains("focused_display_remained_2"))
+        assertTrue(eval.imeReasons.contains("ime_client_on_display_2"))
+        assertTrue(eval.imeReasons.contains("ime_unbound_from_method"))
+        assertTrue(eval.imeReasons.contains("ime_input_hidden_after_baseline_shown"))
+    }
+
+    @Test
+    fun `restoreMainDisplayFocusWithServices splits connection health vs keyboard shown preserved and never hardcodes true`() {
+        val baseline = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 55,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = "com.tencent.mm",
+                imeFocusedWindowPresent = true,
+                imeBoundToMethod = true,
+                imeInputShown = true,
+            ),
+        )
+
+        // 1. 恢复后连接健康且键盘保持弹出 -> 三个健康字段均为 true
+        var shownState = baseline.copy(
+            focusedDisplayId = 2,
+            ime = baseline.ime!!.copy(imeDisplayId = 2, imeBoundToMethod = false, imeInputShown = false),
+        )
+        val wmShown = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                if (displayId == 0) shownState = baseline
+            }
+        }
+        val outcomePreserved = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 55,
+            display0Package = "com.tencent.mm",
+            wm = wmShown,
+            atm = null,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = { shownState },
+        )
+        assertTrue(outcomePreserved.restored)
+        assertEquals(true, outcomePreserved.imeConnectionHealthyAfter)
+        assertEquals(true, outcomePreserved.imeInputShownPreserved)
+        assertEquals(true, outcomePreserved.imeHealthyAfter)
+
+        // 2. 恢复后连接健康但软键盘收起 (imeInputShown=false) -> imeConnectionHealthyAfter=true, imeInputShownPreserved=false, imeHealthyAfter=false
+        var hiddenKeyboardState = baseline.copy(
+            focusedDisplayId = 2,
+            ime = baseline.ime!!.copy(imeDisplayId = 2, imeBoundToMethod = false, imeInputShown = false),
+        )
+        val atmRestoresConnectionOnly = object {
+            @Suppress("unused")
+            fun setFocusedRootTask(taskId: Int) {
+                hiddenKeyboardState = baseline.copy(
+                    focusedDisplayId = 0,
+                    ime = baseline.ime!!.copy(imeInputShown = false),
+                )
+            }
+        }
+        val outcomeHidden = HiddenApiSupport.restoreMainDisplayFocusWithServices(
+            display0TaskId = 55,
+            display0Package = "com.tencent.mm",
+            wm = null,
+            atm = atmRestoresConnectionOnly,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = { hiddenKeyboardState },
+        )
+        assertTrue(outcomeHidden.restored)
+        assertEquals(true, outcomeHidden.imeConnectionHealthyAfter)
+        assertEquals(false, outcomeHidden.imeInputShownPreserved)
+        assertEquals(false, outcomeHidden.imeHealthyAfter)
+        assertEquals(false, outcomeHidden.imeInputShownAfter)
+        assertTrue(outcomeHidden.imeDesyncDetected)
+    }
+
+    @Test
+    fun `launchAppOnDisplayWithReportInternal rechecks do not mask secondary keyboard drop on reuse or cold launch`() {
+        // 1. 后台任务切前台复用路径（80ms 复查）：0ms 恢复时键盘仍显示，80ms 后发生二次掉键盘 -> 绝不被旧 restoreOutcome 掩盖
+        var reuseStage = 0
+        val reuseBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            mainDisplayStateProvider = {
+                val inputShown = when (reuseStage) {
+                    0 -> true  // baseline
+                    1 -> false // 0ms drift
+                    2 -> true  // immediately after 0ms restore
+                    else -> false // 80ms secondary drop
+                }
+                val healthy = reuseStage != 1
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = if (healthy) "com.tencent.mm" else null,
+                        imeFocusedWindowPresent = healthy,
+                        imeBoundToMethod = healthy,
+                        imeInputShown = inputShown,
+                    ),
+                )
+            }
+            onMoveTaskToFrontEffect = { _, _, _ -> reuseStage = 1 }
+            restoreMainDisplayFocusWithBaselineProvider = { taskId, pkg, _ ->
+                if (reuseStage == 1) reuseStage = 2
+                HiddenApiSupport.FocusRestoreOutcome(
+                    attempted = true,
+                    restored = true,
+                    degraded = false,
+                    api = "IActivityTaskManager.setFocusedRootTask(50)",
+                    display0TaskIdBefore = taskId,
+                    display0PackageBefore = pkg,
+                    focusedDisplayIdBefore = 0,
+                    focusedDisplayIdAfter = 0,
+                    imeHealthyAfter = true,
+                    imeConnectionHealthyAfter = true,
+                    imeInputShownPreserved = true,
+                    imeDesyncDetected = true,
+                    imeInputShownAfter = true,
+                )
+            }
+            onSleepEffect = {
+                if (reuseStage == 2) reuseStage = 3
+            }
+        }
+        val reuseService = MuseShizukuServiceCore(reuseBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val vd1 = reuseService.createVirtualDisplay("vd-recheck-reuse", 720, 1600, 320)
+        reuseBackend.displayTasks[vd1] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(951, "com.larus.nova", "MainActivity", isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(952, "com.coloros.calculator", "CalcActivity", isForeground = false),
+        )
+        val reuseRes = reuseService.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = vd1,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(reuseRes.launched)
+        assertEquals(true, reuseRes.imeDesyncDetected)
+        assertEquals(true, reuseRes.imeConnectionHealthyAfter)
+        assertEquals(false, reuseRes.imeInputShownPreserved)
+        assertEquals(false, reuseRes.imeHealthyAfter)
+        assertEquals(false, reuseRes.imeInputShownAfter)
+
+        // 2. 冷启任务级路径（50ms 复查）：0ms 恢复后，在 settle 窗口出现二次掉键盘 -> 同样如实暴露 false
+        var coldStage = 0
+        val coldBackend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+            mainDisplayStateProvider = {
+                val inputShown = when (coldStage) {
+                    0 -> true  // baseline
+                    1 -> false // 0ms drift
+                    2 -> true  // after 0ms restore
+                    else -> false // settle recheck secondary drop
+                }
+                val healthy = coldStage != 1
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = if (healthy) "com.tencent.mm" else null,
+                        imeFocusedWindowPresent = healthy,
+                        imeBoundToMethod = healthy,
+                        imeInputShown = inputShown,
+                    ),
+                )
+            }
+            onLaunchAppEffect = { pkg, act, dId ->
+                coldStage = 1
+                displayTasks.getOrPut(dId) { mutableListOf() }
+                    .add(0, HiddenApiSupport.DisplayTaskRecord(960, pkg, act ?: "MainActivity", true))
+            }
+            restoreMainDisplayFocusWithBaselineProvider = { taskId, pkg, _ ->
+                if (coldStage == 1) coldStage = 2
+                HiddenApiSupport.FocusRestoreOutcome(
+                    attempted = true,
+                    restored = true,
+                    degraded = false,
+                    api = "IActivityTaskManager.setFocusedRootTask(50)",
+                    display0TaskIdBefore = taskId,
+                    display0PackageBefore = pkg,
+                    focusedDisplayIdBefore = 0,
+                    focusedDisplayIdAfter = 0,
+                    imeHealthyAfter = true,
+                    imeConnectionHealthyAfter = true,
+                    imeInputShownPreserved = true,
+                    imeDesyncDetected = true,
+                    imeInputShownAfter = true,
+                )
+            }
+            onSleepEffect = {
+                if (coldStage == 2) coldStage = 3
+            }
+        }
+        val coldService = MuseShizukuServiceCore(coldBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val vd2 = coldService.createVirtualDisplay("vd-recheck-cold", 720, 1600, 320)
+        val coldRes = coldService.launchAppOnDisplayWithReportInternal(
+            packageName = "com.coloros.calculator",
+            activityName = null,
+            displayId = vd2,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(coldRes.launched)
+        assertEquals(true, coldRes.imeDesyncDetected)
+        assertEquals(true, coldRes.imeConnectionHealthyAfter)
+        assertEquals(false, coldRes.imeInputShownPreserved)
+        assertEquals(false, coldRes.imeHealthyAfter)
+        assertEquals(false, coldRes.imeInputShownAfter)
+    }
+
+    @Test
+    fun `recoverMainDisplayImeBindingWithServices skips when clean, uses regular restore first, and advances to Focus Bounce when focusedDisplayId is 0 but imeDisplayId is virtual display`() {
+        val baseline = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 50,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = "com.tencent.mm",
+                imeFocusedWindowPresent = true,
+                imeBoundToMethod = true,
+                imeInputShown = true,
+            ),
+        )
+
+        // 1. 未漂移 -> 跳过恢复与 Bounce
+        val noopOutcome = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = null,
+            atm = null,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = { baseline },
+            sleepMs = {},
+        )
+        assertFalse(noopOutcome.attempted)
+        assertTrue(noopOutcome.recovered)
+        assertFalse(noopOutcome.bounceTriggered)
+        assertEquals("no_binding_drift", noopOutcome.skippedReason)
+
+        // 2. 常规恢复有效时不触发 Bounce
+        var regFixed = false
+        val wmFixesRegular = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                if (displayId == 0) regFixed = true
+            }
+        }
+        val regularFixedOutcome = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = wmFixesRegular,
+            atm = null,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = {
+                if (regFixed) {
+                    baseline.copy(ime = baseline.ime!!.copy(imeInputShown = false))
+                } else {
+                    baseline.copy(
+                        focusedDisplayId = 2,
+                        ime = baseline.ime!!.copy(imeDisplayId = 2, imeFocusedWindowPackage = "com.xiaodou"),
+                    )
+                }
+            },
+            sleepMs = {},
+        )
+        assertTrue(regularFixedOutcome.attempted)
+        assertTrue(regularFixedOutcome.recovered)
+        assertTrue(regularFixedOutcome.regularRestoreSucceeded)
+        assertFalse(regularFixedOutcome.bounceTriggered)
+
+        // 3. focusedDisplayId == 0 但 imeDisplayId == 2（常规 setFocusedDisplay(0)/setFocusedRootTask(50) 被系统短路）：
+        //    推进至 Focus Bounce，切离到 display 2 再切回 display 0 后夺回 IME 绑定
+        var curFocusedDisplay = 0
+        var curImeDisplay = 2
+        var curImePkg = "com.xiaodou"
+        var bounceSawAwayOnVd = false
+        val wmCallTrace = mutableListOf<String>()
+        val wmShortCircuit = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                wmCallTrace += "setFocusedDisplay($displayId)"
+                if (displayId == 2) {
+                    curFocusedDisplay = 2
+                    bounceSawAwayOnVd = true
+                } else if (displayId == 0) {
+                    val wasAway = curFocusedDisplay != 0
+                    curFocusedDisplay = 0
+                    if (wasAway) {
+                        curImeDisplay = 0
+                        curImePkg = "com.tencent.mm"
+                    }
+                }
+            }
+        }
+        val atmShortCircuit = object {
+            @Suppress("unused")
+            fun setFocusedRootTask(taskId: Int) {
+                wmCallTrace += "setFocusedRootTask($taskId)"
+                // 主屏已是焦点屏时单独调用 setFocusedRootTask(50) 也被短路，无法夺回 IME 绑定
+            }
+        }
+        val sleepTrace = mutableListOf<Long>()
+        val bounceOutcome = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = wmShortCircuit,
+            atm = atmShortCircuit,
+            am = null,
+            baselineState = baseline,
+            mainDisplayStateProbe = {
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = curFocusedDisplay,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = curImeDisplay,
+                        imeFocusedWindowPackage = curImePkg,
+                        imeFocusedWindowPresent = true,
+                        imeBoundToMethod = true,
+                        imeInputShown = false,
+                    ),
+                )
+            },
+            sleepMs = { sleepTrace += it },
+        )
+        assertTrue(bounceOutcome.attempted)
+        assertTrue(bounceOutcome.recovered)
+        assertFalse(bounceOutcome.degraded)
+        assertTrue(bounceOutcome.regularRestoreAttempted)
+        assertFalse(bounceOutcome.regularRestoreSucceeded)
+        assertTrue(bounceOutcome.bounceTriggered)
+        assertTrue(bounceOutcome.bounceTriggerReason.orEmpty().contains("main_display_already_focused_short_circuit"))
+        assertTrue(bounceOutcome.bounceTriggerReason.orEmpty().contains("ime_client_on_display_2"))
+        assertTrue(bounceOutcome.bounceSucceeded)
+        assertEquals("display_focus_bounce", bounceOutcome.bounceStrategy)
+        assertTrue(bounceSawAwayOnVd)
+        assertEquals(0, bounceOutcome.stateAfter?.focusedDisplayId)
+        assertEquals(0, bounceOutcome.stateAfter?.ime?.imeDisplayId)
+        assertEquals("com.tencent.mm", bounceOutcome.stateAfter?.ime?.imeFocusedWindowPackage)
+        assertEquals(listOf(HiddenApiSupport.DEFAULT_FOCUS_BOUNCE_SETTLE_MS), sleepTrace)
+        assertTrue(wmCallTrace.contains("setFocusedDisplay(2)"))
+        assertEquals(2, bounceOutcome.bounceAttempts.single().focusedDisplayDuringBounce)
+        assertEquals(0, bounceOutcome.bounceAttempts.single().focusedDisplayIdAfter)
+    }
+
+    @Test
+    fun `recoverMainDisplayImeBindingWithServices supports bounceOnImeInputHidden, skips invalid regular restore when only hidden, prevents regular short-circuit, and preserves backward compatibility`() {
+        val baselineShown = HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = 0,
+            focusedRootTaskId = 50,
+            focusedRootTaskDisplayId = 0,
+            focusedRootTaskPackage = "com.tencent.mm",
+            focusedWindowPackage = "com.tencent.mm",
+            ime = HiddenApiSupport.ImeFocusSnapshot(
+                imeDisplayId = 0,
+                imeFocusedWindowPackage = "com.tencent.mm",
+                imeFocusedWindowPresent = true,
+                imeBoundToMethod = true,
+                imeInputShown = true,
+            ),
+        )
+
+        // 1. 向后兼容：默认 bounceOnImeInputHidden=false，仅 imeInputShown=false 时仍按 no_binding_drift 跳过，绝不 Bounce
+        val onlyHiddenState = baselineShown.copy(
+            ime = baselineShown.ime!!.copy(imeInputShown = false),
+        )
+        val legacySkip = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = null,
+            atm = null,
+            am = null,
+            baselineState = baselineShown,
+            mainDisplayStateProbe = { onlyHiddenState },
+            sleepMs = {},
+        )
+        assertFalse(legacySkip.attempted)
+        assertFalse(legacySkip.bounceTriggered)
+        assertEquals("no_binding_drift", legacySkip.skippedReason)
+
+        // 2. 启用 bounceOnImeInputHidden=true 且仅显隐未保留：不跳过、跳过无效常规恢复直接 Bounce（40ms），
+        //    Bounce 成功以绑定健康判定，且 stateAfter.ime.imeInputShown 如实上报 false（不硬编码 true）
+        var curFocusedDisplay = 0
+        var sawAwayOnVd = false
+        val wmTrace = mutableListOf<String>()
+        val sleepTrace = mutableListOf<Long>()
+        val wmBounce = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                wmTrace += "setFocusedDisplay($displayId)"
+                if (displayId == 2) {
+                    curFocusedDisplay = 2
+                    sawAwayOnVd = true
+                } else if (displayId == 0) {
+                    curFocusedDisplay = 0
+                }
+            }
+        }
+        val directBounceOutcome = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = wmBounce,
+            atm = null,
+            am = null,
+            baselineState = baselineShown,
+            mainDisplayStateProbe = {
+                onlyHiddenState.copy(focusedDisplayId = curFocusedDisplay)
+            },
+            allowFocusBounce = true,
+            bounceOnImeInputHidden = true,
+            sleepMs = { sleepTrace += it },
+        )
+        assertTrue(directBounceOutcome.attempted)
+        assertTrue(directBounceOutcome.recovered)
+        assertFalse(directBounceOutcome.degraded)
+        assertFalse(directBounceOutcome.regularRestoreAttempted)
+        assertFalse(directBounceOutcome.regularRestoreSucceeded)
+        assertTrue(directBounceOutcome.bounceTriggered)
+        assertTrue(directBounceOutcome.bounceTriggerReason.orEmpty().contains("ime_input_hidden"))
+        assertTrue(directBounceOutcome.bounceSucceeded)
+        assertEquals("display_focus_bounce", directBounceOutcome.bounceStrategy)
+        assertTrue(sawAwayOnVd)
+        assertEquals(listOf(HiddenApiSupport.DEFAULT_FOCUS_BOUNCE_SETTLE_MS), sleepTrace)
+        assertEquals(listOf("setFocusedDisplay(2)", "setFocusedDisplay(0)"), wmTrace)
+        assertEquals(false, directBounceOutcome.stateAfter?.ime?.imeInputShown)
+        assertEquals(
+            false,
+            HiddenApiSupport.computeImeInputShownPreserved(
+                before = baselineShown.ime?.imeInputShown,
+                after = directBounceOutcome.stateAfter?.ime?.imeInputShown,
+            ),
+        )
+
+        // 3. 存在绑定漂移 + bounceOnImeInputHidden=true：常规恢复拉回 Display 0 但键盘仍 hidden 时，
+        //    常规恢复后复查启用严格显隐检查不被短路，继续推进至 Bounce
+        var stage3 = 0
+        val wmTrace3 = mutableListOf<String>()
+        val wmStrict = object {
+            @Suppress("unused")
+            fun setFocusedDisplay(displayId: Int) {
+                wmTrace3 += "setFocusedDisplay($displayId)"
+                if (stage3 == 0 && displayId == 0) {
+                    stage3 = 1 // 常规恢复拉回 0 但 imeInputShown 仍为 false
+                } else if (displayId == 2) {
+                    stage3 = 2 // Bounce 切到虚拟屏
+                } else if (stage3 == 2 && displayId == 0) {
+                    stage3 = 3 // Bounce 切回主屏，绑定健康且此处如实保持 false
+                }
+            }
+        }
+        val strictPostRegularOutcome = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = wmStrict,
+            atm = null,
+            am = null,
+            baselineState = baselineShown,
+            mainDisplayStateProbe = {
+                when (stage3) {
+                    0 -> baselineShown.copy(
+                        focusedDisplayId = 2,
+                        ime = baselineShown.ime!!.copy(imeDisplayId = 2, imeInputShown = false),
+                    )
+                    2 -> onlyHiddenState.copy(focusedDisplayId = 2)
+                    else -> onlyHiddenState.copy(focusedDisplayId = 0)
+                }
+            },
+            allowFocusBounce = true,
+            bounceOnImeInputHidden = true,
+            sleepMs = {},
+        )
+        assertTrue(strictPostRegularOutcome.regularRestoreAttempted)
+        assertFalse(strictPostRegularOutcome.regularRestoreSucceeded)
+        assertTrue(strictPostRegularOutcome.bounceTriggered)
+        assertTrue(strictPostRegularOutcome.bounceSucceeded)
+        assertTrue(strictPostRegularOutcome.recovered)
+        assertEquals(false, strictPostRegularOutcome.stateAfter?.ime?.imeInputShown)
+        assertEquals(listOf("setFocusedDisplay(0)", "setFocusedDisplay(2)", "setFocusedDisplay(0)"), wmTrace3)
+
+        // 4. 基线键盘本收起时，即使 bounceOnImeInputHidden=true 也绝不触发 Bounce
+        val baselineHidden = baselineShown.copy(ime = baselineShown.ime!!.copy(imeInputShown = false))
+        val baselineHiddenSkip = HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+            virtualDisplayId = 2,
+            virtualDisplayTaskId = 700,
+            display0TaskId = 50,
+            display0Package = "com.tencent.mm",
+            wm = wmBounce,
+            atm = null,
+            am = null,
+            baselineState = baselineHidden,
+            mainDisplayStateProbe = { baselineHidden },
+            allowFocusBounce = true,
+            bounceOnImeInputHidden = true,
+            sleepMs = {},
+        )
+        assertFalse(baselineHiddenSkip.attempted)
+        assertFalse(baselineHiddenSkip.bounceTriggered)
+        assertEquals("no_binding_drift", baselineHiddenSkip.skippedReason)
+    }
+
+    @Test
+    fun `MuseShizukuUserService AIDL recoverMainDisplayImeBinding keeps legacy default false and passes bounceOnImeInputHidden via options`() {
+        val recordedCalls = mutableListOf<Boolean>()
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            mainDisplayStateProvider = {
+                HiddenApiSupport.MainDisplayFocusAndImeState(
+                    focusedDisplayId = 0,
+                    focusedRootTaskId = 50,
+                    focusedRootTaskDisplayId = 0,
+                    focusedRootTaskPackage = "com.tencent.mm",
+                    focusedWindowPackage = "com.tencent.mm",
+                    ime = HiddenApiSupport.ImeFocusSnapshot(
+                        imeDisplayId = 0,
+                        imeFocusedWindowPackage = "com.tencent.mm",
+                        imeFocusedWindowPresent = true,
+                        imeBoundToMethod = true,
+                        imeInputShown = false,
+                    ),
+                )
+            }
+        }
+        val recordingBackend = object : VirtualDisplayBackend by backend {
+            override fun recoverMainDisplayImeBinding(
+                virtualDisplayId: Int,
+                display0TaskId: Int?,
+                display0Package: String?,
+                baselineState: HiddenApiSupport.MainDisplayFocusAndImeState?,
+                allowFocusBounce: Boolean,
+                bounceOnImeInputHidden: Boolean,
+            ): HiddenApiSupport.ImeBindingRecoveryOutcome {
+                recordedCalls += bounceOnImeInputHidden
+                return HiddenApiSupport.recoverMainDisplayImeBindingWithServices(
+                    virtualDisplayId = virtualDisplayId,
+                    virtualDisplayTaskId = 700,
+                    display0TaskId = display0TaskId,
+                    display0Package = display0Package,
+                    wm = null,
+                    atm = null,
+                    am = null,
+                    baselineState = baselineState,
+                    mainDisplayStateProbe = { backend.getMainDisplayFocusAndImeState() },
+                    allowFocusBounce = allowFocusBounce,
+                    bounceOnImeInputHidden = bounceOnImeInputHidden,
+                    sleepMs = {},
+                )
+            }
+        }
+        val core = MuseShizukuServiceCore(recordingBackend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val baselineJson = """{"available":true,"focused_display_id":0,"display0_task_id":50,"display0_package":"com.tencent.mm","ime_display_id":0,"ime_focused_window_package":"com.tencent.mm","ime_focused_window_present":true,"ime_bound_to_method":true,"ime_input_shown":true}"""
+        val parser = Json { ignoreUnknownKeys = true }
+
+        val legacyReport = parser.decodeFromString<ImeBindingRecoveryReport>(
+            core.recoverMainDisplayImeBinding(2, baselineJson, true),
+        )
+        assertFalse(legacyReport.attempted)
+        assertFalse(legacyReport.bounceTriggered)
+        assertEquals("no_binding_drift", legacyReport.skippedReason)
+
+        val optionsReport = parser.decodeFromString<ImeBindingRecoveryReport>(
+            core.recoverMainDisplayImeBinding(2, baselineJson, true, bounceOnImeInputHidden = true),
+        )
+        assertTrue(optionsReport.attempted)
+        assertTrue(optionsReport.bounceTriggered)
+        assertEquals(false, optionsReport.imeInputShownPreserved)
+        assertEquals(listOf(false, true), recordedCalls)
+    }
+
+    @Test
+    fun `launchAppOnDisplayWithReportInternal reuses Gemini googlequicksearchbox task within same virtual display without cross-display reuse`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+        }
+        val service = MuseShizukuServiceCore(backend) {
+            HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+        }
+        val displayId = service.createVirtualDisplay("vd-gemini-reuse", 720, 1600, 320)
+        val otherDisplayId = service.createVirtualDisplay("vd-other", 720, 1600, 320)
+        val emptyDisplayId = service.createVirtualDisplay("vd-empty", 720, 1600, 320)
+
+        val geminiActivity = "com.google.android.apps.search.assistant.surfaces.voice.robin.main.MainActivity"
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(801, "com.google.android.googlequicksearchbox", geminiActivity, isForeground = false),
+            HiddenApiSupport.DisplayTaskRecord(802, "com.xingin.xhs", "com.xingin.xhs.index.v2.IndexActivityV2", isForeground = true),
+        )
+        backend.displayTasks[otherDisplayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(901, "com.google.android.googlequicksearchbox", geminiActivity, isForeground = true),
+        )
+        backend.displayTasks[emptyDisplayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(951, "com.coloros.calculator", "CalculatorActivity", isForeground = true),
+        )
+
+        // 1. 同一虚拟屏后台已有 googlequicksearchbox 任务，launch(bard) 命中别名复用 -> moveTaskToFront
+        val reusedFromBg = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.google.android.apps.bard",
+            activityName = null,
+            displayId = displayId,
+            keepTaskOnDestroy = true,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(reusedFromBg.launched)
+        assertTrue(reusedFromBg.taskReused)
+        assertEquals(801, reusedFromBg.taskId)
+        assertEquals(true, reusedFromBg.moveTaskToFront)
+        assertEquals(listOf(801 to displayId), backend.movedTasks)
+        assertTrue(backend.launchedApps.isEmpty())
+
+        // 2. 同一虚拟屏前台已有 googlequicksearchbox 任务，再次 launch(bard)（含指定 Robin MainActivity）-> 已前台复用短路
+        backend.movedTasks.clear()
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(801, "com.google.android.googlequicksearchbox", geminiActivity, isForeground = true),
+            HiddenApiSupport.DisplayTaskRecord(802, "com.xingin.xhs", "com.xingin.xhs.index.v2.IndexActivityV2", isForeground = false),
+        )
+        val fgNoAct = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.google.android.apps.bard",
+            activityName = null,
+            displayId = displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(fgNoAct.taskReused)
+        assertEquals(801, fgNoAct.taskId)
+        assertEquals(false, fgNoAct.moveTaskToFront)
+        assertEquals(MuseShizukuServiceCore.LAUNCH_API_ALREADY_FOREGROUND_REUSED, fgNoAct.launchApi)
+
+        val fgWithAct = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.google.android.apps.bard",
+            activityName = geminiActivity,
+            displayId = displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(fgWithAct.taskReused)
+        assertEquals(801, fgWithAct.taskId)
+        assertEquals(false, fgWithAct.moveTaskToFront)
+        assertEquals(MuseShizukuServiceCore.LAUNCH_API_ALREADY_FOREGROUND_REUSED, fgWithAct.launchApi)
+        assertTrue(backend.movedTasks.isEmpty())
+        assertTrue(backend.launchedApps.isEmpty())
+
+        // 3. 另一虚拟屏 otherDisplayId 或主屏即使存在 googlequicksearchbox，emptyDisplayId 绝不跨屏误复用
+        val emptyLaunch = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.google.android.apps.bard",
+            activityName = null,
+            displayId = emptyDisplayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(emptyLaunch.launched)
+        assertFalse(emptyLaunch.taskReused)
+        assertEquals(false, emptyLaunch.moveTaskToFront)
+        assertEquals(1, backend.launchedApps.size)
+        assertEquals("com.google.android.apps.bard" to emptyDisplayId, backend.launchedApps.single().first to backend.launchedApps.single().third)
+
+        // 4. keepTaskOnDestroy=true 在别名复用时同样生效，destroy 时正确迁移任务 801
+        val destroyRes = service.destroyVirtualDisplayWithMigrationInternal(displayId)
+        assertEquals(listOf(801), destroyRes.migratedTaskIds)
+    }
+
+    @Test
+    fun `MuseShizukuServiceCore package alias table is extensible and supports symmetric switchTaskOnDisplay`() {
+        val backend = FakeVirtualDisplayBackend().apply {
+            currentDisplay0Foreground = "com.tencent.mm"
+            currentDisplay0ForegroundTask = HiddenApiSupport.DisplayTaskRecord(50, "com.tencent.mm", "LauncherUI", true)
+            focusedDisplayIdValue = 0
+        }
+        val service = MuseShizukuServiceCore(
+            backend = backend,
+            packageAliasGroups = MuseShizukuServiceCore.PACKAGE_ALIAS_GROUPS + listOf(
+                setOf("com.example.stub.launcher", "com.example.real.host"),
+            ),
+            virtualDisplayFlagsProvider = {
+                HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) { _, fallback -> fallback }
+            },
+        )
+        val displayId = service.createVirtualDisplay("vd-alias-ext", 720, 1600, 320)
+        backend.displayTasks[displayId] = mutableListOf(
+            HiddenApiSupport.DisplayTaskRecord(880, "com.example.real.host", "com.example.real.host.HostActivity", isForeground = false),
+        )
+
+        assertTrue(service.isSameApplicationPackage("com.google.android.apps.bard", "com.google.android.googlequicksearchbox"))
+        assertTrue(service.isSameApplicationPackage("com.google.android.googlequicksearchbox", "com.google.android.apps.bard"))
+        assertTrue(service.isSameApplicationPackage("com.example.stub.launcher", "com.example.real.host"))
+        assertFalse(service.isSameApplicationPackage("com.example.stub.launcher", "com.google.android.googlequicksearchbox"))
+
+        val launchRes = service.launchAppOnDisplayWithReportInternal(
+            packageName = "com.example.stub.launcher",
+            activityName = null,
+            displayId = displayId,
+            focusMode = "launch_behind_restore",
+        )
+        assertTrue(launchRes.taskReused)
+        assertEquals(880, launchRes.taskId)
+        assertEquals(true, launchRes.moveTaskToFront)
+
+        val switchRes = Json { ignoreUnknownKeys = true }.decodeFromString<VirtualDisplaySwitchResult>(
+            service.switchTaskOnDisplay(
+                displayId = displayId,
+                taskId = MuseShizukuServiceCore.UNSPECIFIED_TASK_ID,
+                packageName = "com.example.stub.launcher",
+            ),
+        )
+        assertEquals(880, switchRes.taskId)
+        assertEquals("com.example.real.host", switchRes.packageName)
     }
 
     private fun assertThrowsWithPrefix(expectedPrefix: String, block: () -> Unit) {

@@ -93,6 +93,7 @@ data class VirtualDisplayCreateResult(
     @SerialName("ime_policy_applied") val imePolicyApplied: Boolean = false,
     @SerialName("ime_policy") val imePolicy: Int? = null,
     @SerialName("ime_policy_name") val imePolicyName: String? = null,
+    @SerialName("ime_policy_requested") val imePolicyRequested: String? = null,
     @SerialName("ime_policy_degraded") val imePolicyDegraded: Boolean = false,
     @SerialName("ime_policy_fallback_applied") val imePolicyFallbackApplied: Boolean = false,
     @SerialName("ime_policy_api") val imePolicyApi: String? = null,
@@ -129,6 +130,125 @@ data class VirtualDisplayLaunchResult(
     @SerialName("focused_display_id_before") val focusedDisplayIdBefore: Int? = null,
     @SerialName("focused_display_id_after") val focusedDisplayIdAfter: Int? = null,
     @SerialName("restore_attempts") val restoreAttempts: List<HiddenApiSupport.FocusRestoreAttempt> = emptyList(),
+    @SerialName("focus_drift_detected") val focusDriftDetected: Boolean? = null,
+    @SerialName("ime_desync_detected") val imeDesyncDetected: Boolean? = null,
+    @SerialName("ime_healthy_after") val imeHealthyAfter: Boolean? = null,
+    @SerialName("ime_connection_healthy_after") val imeConnectionHealthyAfter: Boolean? = null,
+    @SerialName("ime_input_shown_preserved") val imeInputShownPreserved: Boolean? = null,
+    @SerialName("ime_input_shown_before") val imeInputShownBefore: Boolean? = null,
+    @SerialName("ime_input_shown_after") val imeInputShownAfter: Boolean? = null,
+    @SerialName("display0_package_after") val display0PackageAfter: String? = null,
+    @SerialName("ime_display_id_before") val imeDisplayIdBefore: Int? = null,
+    @SerialName("ime_display_id_after") val imeDisplayIdAfter: Int? = null,
+    @SerialName("ime_focused_window_package_before") val imeFocusedWindowPackageBefore: String? = null,
+    @SerialName("ime_focused_window_package_after") val imeFocusedWindowPackageAfter: String? = null,
+    @SerialName("ime_bound_to_method_before") val imeBoundToMethodBefore: Boolean? = null,
+    @SerialName("ime_bound_to_method_after") val imeBoundToMethodAfter: Boolean? = null,
+    @SerialName("move_task_to_front") val moveTaskToFront: Boolean? = null,
+)
+
+@Serializable
+data class MainDisplayFocusAndImeReport(
+    val available: Boolean = true,
+    @SerialName("focused_display_id") val focusedDisplayId: Int? = null,
+    @SerialName("display0_task_id") val display0TaskId: Int? = null,
+    @SerialName("display0_package") val display0Package: String? = null,
+    @SerialName("focused_root_task_id") val focusedRootTaskId: Int? = null,
+    @SerialName("focused_root_task_display_id") val focusedRootTaskDisplayId: Int? = null,
+    @SerialName("focused_root_task_package") val focusedRootTaskPackage: String? = null,
+    @SerialName("focused_window_package") val focusedWindowPackage: String? = null,
+    @SerialName("ime_display_id") val imeDisplayId: Int? = null,
+    @SerialName("ime_focused_window_package") val imeFocusedWindowPackage: String? = null,
+    @SerialName("ime_focused_window_present") val imeFocusedWindowPresent: Boolean? = null,
+    @SerialName("ime_bound_to_method") val imeBoundToMethod: Boolean? = null,
+    @SerialName("ime_input_shown") val imeInputShown: Boolean? = null,
+    @SerialName("ime_show_requested") val imeShowRequested: Boolean? = null,
+) {
+    fun toState(): HiddenApiSupport.MainDisplayFocusAndImeState {
+        val hasIme = imeDisplayId != null ||
+            imeFocusedWindowPackage != null ||
+            imeFocusedWindowPresent != null ||
+            imeBoundToMethod != null ||
+            imeInputShown != null ||
+            imeShowRequested != null
+        return HiddenApiSupport.MainDisplayFocusAndImeState(
+            focusedDisplayId = focusedDisplayId,
+            focusedRootTaskId = focusedRootTaskId,
+            focusedRootTaskDisplayId = focusedRootTaskDisplayId,
+            focusedRootTaskPackage = focusedRootTaskPackage,
+            focusedWindowPackage = focusedWindowPackage,
+            ime = if (hasIme) {
+                HiddenApiSupport.ImeFocusSnapshot(
+                    imeDisplayId = imeDisplayId,
+                    imeFocusedWindowPackage = imeFocusedWindowPackage,
+                    imeFocusedWindowPresent = imeFocusedWindowPresent,
+                    imeBoundToMethod = imeBoundToMethod,
+                    imeInputShown = imeInputShown,
+                    imeShowRequested = imeShowRequested,
+                )
+            } else {
+                null
+            },
+        )
+    }
+
+    companion object {
+        fun fromState(
+            state: HiddenApiSupport.MainDisplayFocusAndImeState?,
+            display0TaskId: Int? = null,
+            display0Package: String? = null,
+            available: Boolean = state?.hasAnySignal == true ||
+                display0TaskId != null ||
+                !display0Package.isNullOrBlank(),
+        ): MainDisplayFocusAndImeReport = MainDisplayFocusAndImeReport(
+            available = available,
+            focusedDisplayId = state?.focusedDisplayId,
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            focusedRootTaskId = state?.focusedRootTaskId,
+            focusedRootTaskDisplayId = state?.focusedRootTaskDisplayId,
+            focusedRootTaskPackage = state?.focusedRootTaskPackage,
+            focusedWindowPackage = state?.focusedWindowPackage,
+            imeDisplayId = state?.ime?.imeDisplayId,
+            imeFocusedWindowPackage = state?.ime?.imeFocusedWindowPackage,
+            imeFocusedWindowPresent = state?.ime?.imeFocusedWindowPresent,
+            imeBoundToMethod = state?.ime?.imeBoundToMethod,
+            imeInputShown = state?.ime?.imeInputShown,
+            imeShowRequested = state?.ime?.imeShowRequested,
+        )
+    }
+}
+
+@Serializable
+data class ImeBindingRecoveryReport(
+    @SerialName("virtual_display_id") val virtualDisplayId: Int,
+    val attempted: Boolean = false,
+    val recovered: Boolean = false,
+    val degraded: Boolean = false,
+    @SerialName("trigger_reason") val triggerReason: String? = null,
+    @SerialName("regular_restore_attempted") val regularRestoreAttempted: Boolean = false,
+    @SerialName("regular_restore_succeeded") val regularRestoreSucceeded: Boolean = false,
+    @SerialName("regular_restore_api") val regularRestoreApi: String? = null,
+    @SerialName("regular_restore_error") val regularRestoreError: String? = null,
+    @SerialName("regular_restore_attempts") val regularRestoreAttempts: List<HiddenApiSupport.FocusRestoreAttempt> = emptyList(),
+    @SerialName("bounce_triggered") val bounceTriggered: Boolean = false,
+    @SerialName("bounce_trigger_reason") val bounceTriggerReason: String? = null,
+    @SerialName("bounce_succeeded") val bounceSucceeded: Boolean = false,
+    @SerialName("bounce_strategy") val bounceStrategy: String? = null,
+    @SerialName("bounce_error") val bounceError: String? = null,
+    @SerialName("bounce_attempts") val bounceAttempts: List<HiddenApiSupport.FocusBounceAttempt> = emptyList(),
+    @SerialName("skipped_reason") val skippedReason: String? = null,
+    @SerialName("ime_input_shown_preserved") val imeInputShownPreserved: Boolean? = null,
+    @SerialName("ime_input_shown_after") val imeInputShownAfter: Boolean? = null,
+    @SerialName("overlay_type") val overlayType: String? = null,
+    @SerialName("overlay_triggered") val overlayTriggered: Boolean? = null,
+    @SerialName("overlay_added") val overlayAdded: Boolean? = null,
+    @SerialName("overlay_window_focused") val overlayWindowFocused: Boolean? = null,
+    @SerialName("overlay_removed") val overlayRemoved: Boolean? = null,
+    @SerialName("overlay_dwell_ms") val overlayDwellMs: Long? = null,
+    @SerialName("overlay_error") val overlayError: String? = null,
+    @SerialName("state_before") val stateBefore: MainDisplayFocusAndImeReport? = null,
+    @SerialName("state_after") val stateAfter: MainDisplayFocusAndImeReport? = null,
 )
 
 @Serializable
@@ -163,6 +283,20 @@ data class VirtualDisplayDestroyResult(
     @SerialName("display0_foreground_verified") val display0ForegroundVerified: Boolean? = null,
     @SerialName("display0_foreground_target_task_id") val display0ForegroundTargetTaskId: Int? = null,
     @SerialName("display0_foreground_actual_task_id") val display0ForegroundActualTaskId: Int? = null,
+    @SerialName("display0_focus_restored") val display0FocusRestored: Boolean = false,
+    @SerialName("display0_focus_recheck_drifted") val display0FocusRecheckDrifted: Boolean = false,
+    @SerialName("focused_display_id_before") val focusedDisplayIdBefore: Int? = null,
+    @SerialName("focused_display_id_after") val focusedDisplayIdAfter: Int? = null,
+    @SerialName("display0_package_before") val display0PackageBefore: String? = null,
+    @SerialName("display0_package_after") val display0PackageAfter: String? = null,
+    @SerialName("ime_display_id_before") val imeDisplayIdBefore: Int? = null,
+    @SerialName("ime_display_id_after") val imeDisplayIdAfter: Int? = null,
+    @SerialName("ime_focused_window_package_before") val imeFocusedWindowPackageBefore: String? = null,
+    @SerialName("ime_focused_window_package_after") val imeFocusedWindowPackageAfter: String? = null,
+    @SerialName("ime_bound_to_method_before") val imeBoundToMethodBefore: Boolean? = null,
+    @SerialName("ime_bound_to_method_after") val imeBoundToMethodAfter: Boolean? = null,
+    @SerialName("ime_input_shown_before") val imeInputShownBefore: Boolean? = null,
+    @SerialName("ime_input_shown_after") val imeInputShownAfter: Boolean? = null,
 )
 
 interface VirtualDisplayHandle {
@@ -190,6 +324,15 @@ interface VirtualDisplayBackend {
         densityDpi: Int,
         flags: Int,
     ): VirtualDisplayHandle
+
+    fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        flags: Int,
+        imePolicy: Int,
+    ): VirtualDisplayHandle = createVirtualDisplay(name, width, height, densityDpi, flags)
 
     fun displayExists(displayId: Int): Boolean
     fun getDisplay0ForegroundPackage(): String?
@@ -247,7 +390,56 @@ interface VirtualDisplayBackend {
             display0PackageBefore = display0Package,
         )
 
+    fun restoreMainDisplayFocusWithBaseline(
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState? = null,
+    ): HiddenApiSupport.FocusRestoreOutcome = restoreMainDisplayFocus(display0TaskId, display0Package)
+
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState? = null,
+        allowFocusBounce: Boolean = true,
+    ): HiddenApiSupport.ImeBindingRecoveryOutcome =
+        recoverMainDisplayImeBinding(
+            virtualDisplayId = virtualDisplayId,
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            baselineState = baselineState,
+            allowFocusBounce = allowFocusBounce,
+            bounceOnImeInputHidden = false,
+        )
+
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState? = null,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean,
+    ): HiddenApiSupport.ImeBindingRecoveryOutcome {
+        val stateBefore = getMainDisplayFocusAndImeState()
+        val regular = restoreMainDisplayFocusWithBaseline(display0TaskId, display0Package, baselineState)
+        val stateAfter = getMainDisplayFocusAndImeState()
+        return HiddenApiSupport.ImeBindingRecoveryOutcome(
+            virtualDisplayId = virtualDisplayId,
+            attempted = regular.attempted,
+            recovered = regular.restored && regular.imeConnectionHealthyAfter != false,
+            degraded = !regular.restored,
+            regularRestoreAttempted = regular.attempted,
+            regularRestoreSucceeded = regular.restored,
+            regularRestoreOutcome = regular,
+            bounceTriggered = false,
+            stateBefore = stateBefore,
+            stateAfter = stateAfter,
+        )
+    }
+
     fun getFocusedDisplayId(): Int? = null
+    fun getMainDisplayFocusAndImeState(): HiddenApiSupport.MainDisplayFocusAndImeState? =
+        getFocusedDisplayId()?.let { HiddenApiSupport.MainDisplayFocusAndImeState(focusedDisplayId = it) }
     fun removeTask(taskId: Int): HiddenApiSupport.RemoveTaskOutcome =
         HiddenApiSupport.RemoveTaskOutcome(
             removed = false,
@@ -448,6 +640,22 @@ internal class AndroidVirtualDisplayBackend(
         height: Int,
         densityDpi: Int,
         flags: Int,
+    ): VirtualDisplayHandle = createVirtualDisplay(
+        name = name,
+        width = width,
+        height = height,
+        densityDpi = densityDpi,
+        flags = flags,
+        imePolicy = HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY,
+    )
+
+    override fun createVirtualDisplay(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        flags: Int,
+        imePolicy: Int,
     ): VirtualDisplayHandle {
         HiddenApiSupport.ensureExempted()
         val handler = getOrCreateReaderHandler()
@@ -491,9 +699,12 @@ internal class AndroidVirtualDisplayBackend(
             throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 创建虚拟屏返回无效 displayId=$displayId")
         }
 
-        // 强制将虚拟屏 IME 策略设为 DISPLAY_IME_POLICY_HIDE(2)，防止虚拟屏聚焦时触发主屏或虚拟屏软键盘；
-        // 仅在 ROM 明确拒绝 HIDE(2) 时降级尝试 LOCAL(0)，并将结果/失败/异常写入诊断结构与 logcat（不静默吞掉）。
-        val imeOutcome = HiddenApiSupport.setDisplayImePolicyForVirtualDisplay(displayId)
+        // 按可配置策略设置虚拟屏 IME policy（v0.4.24 起默认 DISPLAY_IME_POLICY_LOCAL(0) 隔离主屏 IME 上下文，可回退 HIDE(2)）；
+        // 仅在 ROM 明确拒绝首选策略时降级尝试备选策略，并将结果/失败/异常写入诊断结构与 logcat（不静默吞掉）。
+        val imeOutcome = HiddenApiSupport.setDisplayImePolicyForVirtualDisplay(
+            displayId = displayId,
+            preferredPolicy = imePolicy,
+        )
         runCatching {
             val tag = "MuseShizukuVD"
             if (imeOutcome.applied && !imeOutcome.degraded) {
@@ -578,8 +789,42 @@ internal class AndroidVirtualDisplayBackend(
         return HiddenApiSupport.restoreMainDisplayFocus(display0TaskId, display0Package)
     }
 
+    override fun restoreMainDisplayFocusWithBaseline(
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState?,
+    ): HiddenApiSupport.FocusRestoreOutcome {
+        return HiddenApiSupport.restoreMainDisplayFocus(
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            baselineState = baselineState,
+        )
+    }
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        display0TaskId: Int?,
+        display0Package: String?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState?,
+        allowFocusBounce: Boolean,
+        bounceOnImeInputHidden: Boolean,
+    ): HiddenApiSupport.ImeBindingRecoveryOutcome {
+        return HiddenApiSupport.recoverMainDisplayImeBinding(
+            virtualDisplayId = virtualDisplayId,
+            display0TaskId = display0TaskId,
+            display0Package = display0Package,
+            baselineState = baselineState,
+            allowFocusBounce = allowFocusBounce,
+            bounceOnImeInputHidden = bounceOnImeInputHidden,
+        )
+    }
+
     override fun getFocusedDisplayId(): Int? {
         return HiddenApiSupport.getFocusedDisplayId()
+    }
+
+    override fun getMainDisplayFocusAndImeState(): HiddenApiSupport.MainDisplayFocusAndImeState {
+        return HiddenApiSupport.getMainDisplayFocusAndImeState()
     }
 
     override fun removeTask(taskId: Int): HiddenApiSupport.RemoveTaskOutcome {
@@ -761,6 +1006,25 @@ internal class MuseShizukuServiceCore(
     private val virtualDisplayFlagsProvider: () -> Int = { HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) },
     private val virtualDisplayFlagsForOwnFocusProvider: ((Boolean) -> Int)? = null,
 ) {
+    private var packageAliasesByPackage: Map<String, Set<String>> = DEFAULT_PACKAGE_ALIAS_LOOKUP
+
+    constructor(
+        backend: VirtualDisplayBackend,
+        packageAliasGroups: List<Set<String>>,
+        virtualDisplayFlagsProvider: () -> Int = { HiddenApiSupport.computeVirtualDisplayFlags(ownFocus = true) },
+        virtualDisplayFlagsForOwnFocusProvider: ((Boolean) -> Int)? = null,
+    ) : this(backend, virtualDisplayFlagsProvider, virtualDisplayFlagsForOwnFocusProvider) {
+        packageAliasesByPackage = buildPackageAliasLookup(packageAliasGroups)
+    }
+
+    internal fun isSameApplicationPackage(
+        requestedPackage: String?,
+        candidatePackage: String?,
+    ): Boolean = isSameApplicationPackage(
+        requestedPackage = requestedPackage,
+        candidatePackage = candidatePackage,
+        aliasLookup = packageAliasesByPackage,
+    )
 
     private class DisplayTaskRetentionState {
         val keptTaskIds = LinkedHashSet<Int>()
@@ -829,8 +1093,18 @@ internal class MuseShizukuServiceCore(
         height: Int,
         densityDpi: Int,
         ownFocus: Boolean = true,
+        imePolicyMode: String? = DEFAULT_IME_POLICY_MODE,
     ): String {
-        return json.encodeToString(createVirtualDisplayWithReportInternal(name, width, height, densityDpi, ownFocus))
+        return json.encodeToString(
+            createVirtualDisplayWithReportInternal(
+                name = name,
+                width = width,
+                height = height,
+                densityDpi = densityDpi,
+                ownFocus = ownFocus,
+                imePolicyMode = imePolicyMode,
+            ),
+        )
     }
 
     internal fun createVirtualDisplayWithReportInternal(
@@ -839,10 +1113,14 @@ internal class MuseShizukuServiceCore(
         height: Int,
         densityDpi: Int,
         ownFocus: Boolean = true,
+        imePolicyMode: String? = DEFAULT_IME_POLICY_MODE,
     ): VirtualDisplayCreateResult {
         if (width < 0 || height < 0 || densityDpi < 0) {
             throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: createVirtualDisplay 尺寸与 DPI 不可为负数")
         }
+        val normalizedImePolicyMode = HiddenApiSupport.normalizeImePolicyMode(imePolicyMode)
+            ?: throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: ime_policy 非法: $imePolicyMode")
+        val requestedImePolicy = HiddenApiSupport.imePolicyValueForMode(normalizedImePolicyMode)
         val safeName = name?.trim()?.takeIf { it.isNotEmpty() } ?: MuseShizukuUserService.DEFAULT_VIRTUAL_DISPLAY_NAME
         val targetWidth = if (width == 0) HiddenApiSupport.DEFAULT_VD_WIDTH else width
         val targetHeight = if (height == 0) HiddenApiSupport.DEFAULT_VD_HEIGHT else height
@@ -858,6 +1136,7 @@ internal class MuseShizukuServiceCore(
             height = targetHeight,
             densityDpi = targetDpi,
             flags = flags,
+            imePolicy = requestedImePolicy,
         )
         if (handle.displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
             runCatching { handle.release() }
@@ -877,6 +1156,7 @@ internal class MuseShizukuServiceCore(
             imePolicyApplied = imeOutcome?.applied ?: false,
             imePolicy = imeOutcome?.policy,
             imePolicyName = imeOutcome?.policyName,
+            imePolicyRequested = imeOutcome?.requestedPolicyName ?: HiddenApiSupport.imePolicyNameForValue(requestedImePolicy),
             imePolicyDegraded = imeOutcome?.degraded ?: false,
             imePolicyFallbackApplied = imeOutcome?.fallbackApplied ?: false,
             imePolicyApi = imeOutcome?.api,
@@ -932,12 +1212,23 @@ internal class MuseShizukuServiceCore(
         var display0ForegroundVerified: Boolean? = null
         var display0ForegroundTargetTaskId: Int? = null
         var display0ForegroundActualTaskId: Int? = null
+        var display0FocusRestored = false
+        var display0FocusRecheckDrifted = false
+        var focusedDisplayIdAfter: Int? = null
 
         var display0FgTask: HiddenApiSupport.DisplayTaskRecord? = null
+        var display0FgPkg: String? = null
+        var focusedDisplayBefore: Int? = null
+        var baselineFocusAndIme: HiddenApiSupport.MainDisplayFocusAndImeState? = null
         var needsDisplay0ForegroundRestore = false
 
         try {
             display0FgTask = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+            display0FgPkg = display0FgTask?.packageName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            baselineFocusAndIme = runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+            focusedDisplayBefore = baselineFocusAndIme?.focusedDisplayId
+                ?: runCatching { backend.getFocusedDisplayId() }.getOrNull()
             val tasksOnDisplay = try {
                 backend.listDisplayTasks(displayId)
             } catch (t: Throwable) {
@@ -1051,26 +1342,112 @@ internal class MuseShizukuServiceCore(
             }
         }
 
-        // 关键时序修复（包1）：必须在虚拟屏 handle.release() 完成后再恢复 Display 0 原前台并校验，
-        // 避免 virtualDisplay.release() 引发的窗口焦点重算二次破坏主屏焦点与输入法。
-        if (needsDisplay0ForegroundRestore && display0FgTask != null) {
-            display0ForegroundTargetTaskId = display0FgTask.taskId
+        // 关键时序修复（包1 + 0.4.21 全路径恢复）：
+        // 无论本次 destroy 是否回迁任务（含全临时任务、无任务或 onTop=false 回迁），
+        // 均必须在 handle.release() 完成后恢复主屏 Display 0 / Task 焦点（若主屏前台任务被挤掉则先恢复其前台），
+        // 随后延迟 100ms 复查焦点显示器与主屏前台任务，仅在检测到漂移时补恢复一次。
+        display0ForegroundTargetTaskId = display0FgTask?.taskId
+
+        var fgRestoreAttempted = false
+        var fgRestoreOk = false
+
+        fun isDisplay0ForegroundDisplaced(actualTask: HiddenApiSupport.DisplayTaskRecord?): Boolean {
+            val targetTask = display0FgTask ?: return false
+            if (actualTask != null) {
+                return actualTask.taskId != targetTask.taskId
+            }
+            val actualPkg = runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()
+            return !actualPkg.isNullOrEmpty() && !actualPkg.equals(targetTask.packageName, ignoreCase = true)
+        }
+
+        fun isDisplay0FocusDrifted(focusedDisplay: Int?): Boolean {
+            return focusedDisplay != null && focusedDisplay != HiddenApiSupport.DEFAULT_DISPLAY_ID
+        }
+
+        fun restoreDisplay0ForegroundIfNeeded(
+            forceForegroundRestore: Boolean,
+            actualTask: HiddenApiSupport.DisplayTaskRecord?,
+        ) {
+            val targetTask = display0FgTask ?: return
+            if (!forceForegroundRestore && !isDisplay0ForegroundDisplaced(actualTask)) {
+                return
+            }
+            fgRestoreAttempted = true
             val restoreAttempt = runCatching {
-                backend.restoreDisplay0ForegroundTask(display0FgTask.taskId)
+                backend.restoreDisplay0ForegroundTask(targetTask.taskId)
             }
             val restoreCallOk = restoreAttempt.getOrDefault(false)
             val restoreErr = restoreAttempt.exceptionOrNull()
             if (restoreErr != null) {
                 migrationErrors += "restore_d0_fg_exception:${restoreErr.message ?: restoreErr.javaClass.simpleName}"
             } else if (!restoreCallOk) {
-                migrationErrors += "restore_d0_fg_failed:task_${display0FgTask.taskId}"
+                migrationErrors += "restore_d0_fg_failed:task_${targetTask.taskId}"
             }
+            fgRestoreOk = restoreCallOk
+        }
 
-            val afterFgTask = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
-            display0ForegroundActualTaskId = afterFgTask?.taskId
-            val verified = when {
-                !restoreCallOk -> false
-                afterFgTask != null -> afterFgTask.taskId == display0FgTask.taskId
+        val fgAfterRelease = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+        val focusedAfterRelease = runCatching { backend.getFocusedDisplayId() }.getOrNull()
+        restoreDisplay0ForegroundIfNeeded(
+            forceForegroundRestore = needsDisplay0ForegroundRestore,
+            actualTask = fgAfterRelease,
+        )
+        val initialFocusOutcome = safeRestoreMainDisplayFocus(
+            display0TaskId = display0FgTask?.taskId,
+            display0Package = display0FgPkg,
+            focusedDisplayBefore = focusedAfterRelease ?: focusedDisplayBefore,
+            baselineState = baselineFocusAndIme,
+        )
+
+        runCatching { backend.sleepMs(DESTROY_FOCUS_RECHECK_DELAY_MS) }
+
+        val recheckFgTask = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+        val recheckFocusAndIme = runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+        val recheckFocusedDisplay = recheckFocusAndIme?.focusedDisplayId
+            ?: runCatching { backend.getFocusedDisplayId() }.getOrNull()
+        val fgDrifted = isDisplay0ForegroundDisplaced(recheckFgTask)
+        val focusDrifted = isDisplay0FocusDrifted(recheckFocusedDisplay)
+
+        var retryFocusOutcome: HiddenApiSupport.FocusRestoreOutcome? = null
+        val finalFgTask: HiddenApiSupport.DisplayTaskRecord?
+        val finalFocusAndIme: HiddenApiSupport.MainDisplayFocusAndImeState?
+        val finalFocusedDisplay: Int?
+        if (fgDrifted || focusDrifted) {
+            display0FocusRecheckDrifted = true
+            if (fgDrifted || (needsDisplay0ForegroundRestore && !fgRestoreOk)) {
+                restoreDisplay0ForegroundIfNeeded(
+                    forceForegroundRestore = true,
+                    actualTask = recheckFgTask,
+                )
+            }
+            retryFocusOutcome = safeRestoreMainDisplayFocus(
+                display0TaskId = display0FgTask?.taskId,
+                display0Package = display0FgPkg,
+                focusedDisplayBefore = recheckFocusedDisplay ?: focusedDisplayBefore,
+                baselineState = baselineFocusAndIme,
+            )
+            finalFgTask = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+            finalFocusAndIme = runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+            finalFocusedDisplay = finalFocusAndIme?.focusedDisplayId
+                ?: runCatching { backend.getFocusedDisplayId() }.getOrNull()
+        } else {
+            finalFgTask = recheckFgTask
+            finalFocusAndIme = recheckFocusAndIme
+            finalFocusedDisplay = recheckFocusedDisplay
+        }
+
+        val effectiveFocusOutcome = retryFocusOutcome ?: initialFocusOutcome
+        display0FocusRestored = effectiveFocusOutcome.restored
+        focusedDisplayIdAfter = finalFocusedDisplay ?: effectiveFocusOutcome.focusedDisplayIdAfter
+        if (!effectiveFocusOutcome.restored && !effectiveFocusOutcome.error.isNullOrBlank()) {
+            migrationErrors += "restore_d0_focus_failed:${effectiveFocusOutcome.error}"
+        }
+
+        display0ForegroundActualTaskId = finalFgTask?.taskId
+        val fgVerified: Boolean? = if (display0FgTask != null) {
+            when {
+                fgRestoreAttempted && !fgRestoreOk -> false
+                finalFgTask != null -> finalFgTask.taskId == display0FgTask.taskId
                 else -> {
                     val afterPkg = runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()
                     if (!afterPkg.isNullOrEmpty()) {
@@ -1080,12 +1457,30 @@ internal class MuseShizukuServiceCore(
                     }
                 }
             }
-            display0ForegroundVerified = verified
-            display0ForegroundRestored = restoreCallOk && verified != false
-            if (restoreCallOk && verified == false) {
-                migrationErrors += "restore_d0_fg_verify_mismatch:expected=${display0FgTask.taskId},actual=${afterFgTask?.taskId}"
-            }
+        } else {
+            null
         }
+        val focusVerified: Boolean? = finalFocusedDisplay?.let { it == HiddenApiSupport.DEFAULT_DISPLAY_ID }
+        display0ForegroundVerified = when {
+            fgVerified == false || focusVerified == false -> false
+            fgVerified == true -> true
+            focusVerified == true -> true
+            else -> null
+        }
+
+        val recoveryExecutedAndSucceeded = (effectiveFocusOutcome.restored || (fgRestoreAttempted && fgRestoreOk)) &&
+            (!fgRestoreAttempted || fgRestoreOk)
+        display0ForegroundRestored = recoveryExecutedAndSucceeded && display0ForegroundVerified != false
+
+        if (fgRestoreAttempted && fgRestoreOk && fgVerified == false) {
+            migrationErrors += "restore_d0_fg_verify_mismatch:expected=${display0FgTask?.taskId},actual=${finalFgTask?.taskId}"
+        } else if (focusVerified == false) {
+            migrationErrors += "restore_d0_focus_verify_mismatch:expected=0,actual=$finalFocusedDisplay"
+        }
+
+        val display0PkgAfter = finalFgTask?.packageName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: finalFocusAndIme?.focusedWindowPackage?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
 
         return VirtualDisplayDestroyResult(
             displayId = displayId,
@@ -1104,6 +1499,20 @@ internal class MuseShizukuServiceCore(
             display0ForegroundVerified = display0ForegroundVerified,
             display0ForegroundTargetTaskId = display0ForegroundTargetTaskId,
             display0ForegroundActualTaskId = display0ForegroundActualTaskId,
+            display0FocusRestored = display0FocusRestored,
+            display0FocusRecheckDrifted = display0FocusRecheckDrifted,
+            focusedDisplayIdBefore = focusedDisplayBefore,
+            focusedDisplayIdAfter = focusedDisplayIdAfter,
+            display0PackageBefore = display0FgPkg,
+            display0PackageAfter = display0PkgAfter,
+            imeDisplayIdBefore = baselineFocusAndIme?.ime?.imeDisplayId,
+            imeDisplayIdAfter = finalFocusAndIme?.ime?.imeDisplayId,
+            imeFocusedWindowPackageBefore = baselineFocusAndIme?.ime?.imeFocusedWindowPackage,
+            imeFocusedWindowPackageAfter = finalFocusAndIme?.ime?.imeFocusedWindowPackage,
+            imeBoundToMethodBefore = baselineFocusAndIme?.ime?.imeBoundToMethod,
+            imeBoundToMethodAfter = finalFocusAndIme?.ime?.imeBoundToMethod,
+            imeInputShownBefore = baselineFocusAndIme?.ime?.imeInputShown,
+            imeInputShownAfter = finalFocusAndIme?.ime?.imeInputShown,
         )
     }
 
@@ -1357,25 +1766,75 @@ internal class MuseShizukuServiceCore(
         } else {
             null
         }
+        val baselineFocusAndIme = if (restoreFocus) {
+            runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+        } else {
+            null
+        }
         val focusedDisplayBefore = if (restoreFocus) {
-            runCatching { backend.getFocusedDisplayId() }.getOrNull()
+            baselineFocusAndIme?.focusedDisplayId
+                ?: runCatching { backend.getFocusedDisplayId() }.getOrNull()
         } else {
             null
         }
 
+        // 续改1 核心机制与理由（避免后台切前台及新建任务 launch 触发主屏焦点拉锯顶掉软键盘）：
+        // 1. 优先零焦点扰动：虚拟屏创建时已启用 OWN_FOCUS | OWN_DISPLAY_GROUP + DISPLAY_IME_POLICY_HIDE，
+        //    moveTaskToFront 携带 MOVE_TASK_NO_USER_ACTION + ActivityOptions.makeTaskLaunchBehind().setLaunchDisplayId(displayId)，
+        //    startActivityAsUser 携带 FLAG_ACTIVITY_NO_USER_ACTION | FLAG_ACTIVITY_NO_ANIMATION + makeTaskLaunchBehind。
+        // 2. 消除无条件“先等 80ms 再强拉 setFocusedDisplay(0)”的自我拉锯：
+        //    此前无论 launch_behind 是否真正抢走焦点，都会先 sleep 80ms 再无条件调用 restoreMainDisplayFocus，
+        //    既给了 ViewRootImpl/IMMS 失焦退键盘的时间窗，又会在主屏未失焦时制造不必要的焦点抖动。
+        //    现改为：在切应用/启动后立即(0ms)及稳定复查期探测主屏焦点域与 IME 状态；仅当检测到焦点或 IME 失步时
+        //    才触发恢复（未漂移则跳过恢复，返回 restore_api=skipped_no_focus_drift）。
+        // 3. 恢复校验包含 IME 连接与窗口焦点：若必须恢复，restoreMainDisplayFocusWithBaseline 会透传基线快照，
+        //    即使 focusedDisplayId 已是 0 但 IMMS 客户端/焦点窗口/绑定/软键盘已失步，setFocusedDisplay(0) 不会假阳性提前返回，
+        //    而是继续推进到 setFocusedRootTask / setFocusedTask / moveTaskToFront(d0TaskId, 0) 重锚定主屏任务焦点。
+        //    全程绝不对主屏输入框执行 ACTION_FOCUS，绝不强行弹软键盘，绝不弹窗。
+        fun probeDriftEvaluation(strictImeInputShownCheck: Boolean): Pair<HiddenApiSupport.MainDisplayFocusAndImeState?, HiddenApiSupport.MainDisplayFocusEvaluation?> {
+            val currentState = runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+                ?: runCatching { backend.getFocusedDisplayId() }
+                    .getOrNull()
+                    ?.let { HiddenApiSupport.MainDisplayFocusAndImeState(focusedDisplayId = it) }
+            val hasSignal = baselineFocusAndIme?.hasAnySignal == true || currentState?.hasAnySignal == true
+            if (!hasSignal) {
+                return currentState to null
+            }
+            val eval = HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                current = currentState ?: HiddenApiSupport.MainDisplayFocusAndImeState(),
+                baseline = baselineFocusAndIme,
+                expectedDisplay0TaskId = d0FgTask?.taskId,
+                expectedDisplay0Package = d0FgTask?.packageName,
+                strictImeInputShownCheck = strictImeInputShownCheck,
+            )
+            return currentState to eval
+        }
+
         // 优先将虚拟屏上已存在的匹配任务切至前台，避免冷启或破坏多应用栈状态；
-        // 复用路径（moveTaskToFront）同样受 focus_mode 控制（launch_behind 透传 options，restore 恢复主屏焦点）。
+        // 若命中已有任务、该任务已在虚拟屏前台且未指定新 Activity（或指定的 activity_name 与当前前台一致），
+        // 则直接复用短路返回（跳过 moveTaskToFront 与焦点恢复，避免主屏输入法抖动/退出）；
+        // 若任务在虚拟屏后台或指定了不同 Activity，则保持非扰动切换 + 漂移按需恢复流程。
         val existingTasks = runCatching { backend.listDisplayTasks(displayId) }.getOrDefault(emptyList())
         val resolvedAct = act?.let { if (it.startsWith(".")) pkg + it else it }
-        val matchingTask = existingTasks.firstOrNull { task ->
-            if (!task.packageName.equals(pkg, ignoreCase = true)) {
-                false
-            } else if (act == null) {
-                true
-            } else {
-                val taskAct = task.activityClassName
-                taskAct != null &&
-                    (taskAct.equals(resolvedAct, ignoreCase = true) || taskAct.equals(act, ignoreCase = true))
+        fun isActivityMatch(task: HiddenApiSupport.DisplayTaskRecord): Boolean {
+            if (act == null) return true
+            val taskAct = task.activityClassName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val taskPkg = task.packageName.trim()
+            val resolvedTaskAct = if (taskAct.startsWith(".") && taskPkg.isNotEmpty()) taskPkg + taskAct else taskAct
+            return taskAct.equals(resolvedAct, ignoreCase = true) ||
+                taskAct.equals(act, ignoreCase = true) ||
+                resolvedTaskAct.equals(resolvedAct, ignoreCase = true)
+        }
+        val matchingTask = if (act == null) {
+            existingTasks.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) && it.isForeground }
+                ?: existingTasks.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }
+                ?: existingTasks.firstOrNull { isSameApplicationPackage(pkg, it.packageName) && it.isForeground }
+                ?: existingTasks.firstOrNull { isSameApplicationPackage(pkg, it.packageName) }
+        } else {
+            existingTasks.firstOrNull { task ->
+                task.packageName.equals(pkg, ignoreCase = true) && isActivityMatch(task)
+            } ?: existingTasks.firstOrNull { task ->
+                isSameApplicationPackage(pkg, task.packageName) && isActivityMatch(task)
             }
         }
         if (matchingTask != null) {
@@ -1384,18 +1843,168 @@ internal class MuseShizukuServiceCore(
                     "${ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED}: 目标已有任务正位于敏感 Activity，拒绝切换至虚拟屏前台: $pkg",
                 )
             }
+            if (matchingTask.isForeground && isActivityMatch(matchingTask)) {
+                recordReusedTaskRetention(
+                    displayId = displayId,
+                    taskId = matchingTask.taskId,
+                    packageName = pkg,
+                    keepTaskOnDestroy = keepTaskOnDestroy,
+                    actualTaskPackageName = matchingTask.packageName,
+                )
+                val shortCircuitHasIme = baselineFocusAndIme?.ime != null
+                return VirtualDisplayLaunchResult(
+                    launched = true,
+                    displayId = displayId,
+                    packageName = pkg,
+                    activityName = act,
+                    keepTaskOnDestroy = keepTaskOnDestroy,
+                    focusMode = normalizedFocusMode,
+                    taskReused = true,
+                    taskId = matchingTask.taskId,
+                    launchApi = LAUNCH_API_ALREADY_FOREGROUND_REUSED,
+                    launchBehindRequested = false,
+                    launchBehindApplied = false,
+                    launchBehindApi = null,
+                    launchBehindFallback = false,
+                    launchBehindError = null,
+                    restoreAttempted = false,
+                    restoreSucceeded = false,
+                    restoreDegraded = false,
+                    restoreApi = RESTORE_API_SKIPPED_ALREADY_FOREGROUND,
+                    restoreError = null,
+                    taskAppearanceConfirmed = true,
+                    taskAppearanceWaitMs = 0L,
+                    display0TaskIdBefore = d0FgTask?.taskId,
+                    display0PackageBefore = d0FgTask?.packageName ?: baselineFocusAndIme?.focusedWindowPackage,
+                    focusedDisplayIdBefore = focusedDisplayBefore,
+                    focusedDisplayIdAfter = focusedDisplayBefore,
+                    restoreAttempts = emptyList(),
+                    focusDriftDetected = if (restoreFocus) false else null,
+                    imeDesyncDetected = if (restoreFocus && shortCircuitHasIme) false else null,
+                    imeHealthyAfter = if (restoreFocus && shortCircuitHasIme) true else null,
+                    imeConnectionHealthyAfter = if (restoreFocus && shortCircuitHasIme) true else null,
+                    imeInputShownPreserved = if (restoreFocus && baselineFocusAndIme?.ime?.imeInputShown != null) true else null,
+                    imeInputShownBefore = baselineFocusAndIme?.ime?.imeInputShown,
+                    imeInputShownAfter = baselineFocusAndIme?.ime?.imeInputShown,
+                    display0PackageAfter = baselineFocusAndIme?.focusedWindowPackage ?: d0FgTask?.packageName,
+                    imeDisplayIdBefore = baselineFocusAndIme?.ime?.imeDisplayId,
+                    imeDisplayIdAfter = baselineFocusAndIme?.ime?.imeDisplayId,
+                    imeFocusedWindowPackageBefore = baselineFocusAndIme?.ime?.imeFocusedWindowPackage,
+                    imeFocusedWindowPackageAfter = baselineFocusAndIme?.ime?.imeFocusedWindowPackage,
+                    imeBoundToMethodBefore = baselineFocusAndIme?.ime?.imeBoundToMethod,
+                    imeBoundToMethodAfter = baselineFocusAndIme?.ime?.imeBoundToMethod,
+                    moveTaskToFront = false,
+                )
+            }
             val moveOutcome = backend.moveTaskToFrontWithDiagnostics(
                 taskId = matchingTask.taskId,
                 displayId = displayId,
                 launchBehind = launchBehind,
             )
             if (moveOutcome.moved) {
-                recordReusedTaskRetention(displayId, matchingTask.taskId, pkg, keepTaskOnDestroy)
-                val restoreOutcome = if (restoreFocus) {
+                recordReusedTaskRetention(
+                    displayId = displayId,
+                    taskId = matchingTask.taskId,
+                    packageName = pkg,
+                    keepTaskOnDestroy = keepTaskOnDestroy,
+                    actualTaskPackageName = matchingTask.packageName,
+                )
+                var restoreOutcome: HiddenApiSupport.FocusRestoreOutcome? = null
+                var driftDetectedFlag: Boolean? = null
+                var imeDesyncDetectedFlag: Boolean? = null
+                var latestState: HiddenApiSupport.MainDisplayFocusAndImeState? = null
+                if (restoreFocus) {
+                    // 1) 立即 (0ms) 校验焦点与 IME 状态：若发生同步抢占/失步，不等 80ms 立即恢复
+                    val (immState, immEval) = probeDriftEvaluation(strictImeInputShownCheck = true)
+                    latestState = immState
+                    if (immEval != null) {
+                        driftDetectedFlag = immEval.driftDetected
+                        imeDesyncDetectedFlag = immEval.imeDesynced
+                    }
+                    if (immEval?.driftDetected == true) {
+                        restoreOutcome = safeRestoreMainDisplayFocus(
+                            d0FgTask?.taskId,
+                            d0FgTask?.packageName,
+                            focusedDisplayBefore,
+                            baselineFocusAndIme,
+                        )
+                    }
+
+                    // 2) 80ms 稳定窗口复查：始终启用 strictImeInputShownCheck=true 如实观测键盘显隐与连接状态，
+                    //    绝不因前面做过一次恢复就屏蔽二次掉键盘或未显示状态；仅在发生新漂移/连接失步时再次触发恢复。
                     runCatching { backend.sleepMs(FOCUS_RESTORE_REUSE_SETTLE_MS) }
-                    safeRestoreMainDisplayFocus(d0FgTask, focusedDisplayBefore)
+                    val (settleState, settleEval) = probeDriftEvaluation(strictImeInputShownCheck = true)
+                    if (settleState != null) {
+                        latestState = settleState
+                    }
+                    if (settleEval != null) {
+                        driftDetectedFlag = (driftDetectedFlag == true) || settleEval.driftDetected
+                        imeDesyncDetectedFlag = (imeDesyncDetectedFlag == true) || settleEval.imeDesynced
+                    }
+                    val shouldRecoverAtSettle = if (settleEval?.driftDetected == true) {
+                        if (restoreOutcome == null) {
+                            true
+                        } else {
+                            settleEval.focusDrifted ||
+                                settleEval.imeConnectionDesynced ||
+                                (settleEval.imeInputShownHidden && restoreOutcome?.imeInputShownAfter == true)
+                        }
+                    } else {
+                        false
+                    }
+                    if (shouldRecoverAtSettle) {
+                        restoreOutcome = safeRestoreMainDisplayFocus(
+                            d0FgTask?.taskId,
+                            d0FgTask?.packageName,
+                            focusedDisplayBefore,
+                            baselineFocusAndIme,
+                        )
+                    } else if (restoreOutcome == null && immEval == null && settleEval == null) {
+                        // 所有焦点/IME 探针均不可用时的保守兜底
+                        restoreOutcome = safeRestoreMainDisplayFocus(
+                            d0FgTask?.taskId,
+                            d0FgTask?.packageName,
+                            focusedDisplayBefore,
+                            baselineFocusAndIme,
+                        )
+                    }
+                }
+                val resolvedRestoreApi = when {
+                    restoreOutcome != null -> restoreOutcome.api
+                    restoreFocus -> RESTORE_API_SKIPPED_NO_FOCUS_DRIFT
+                    else -> null
+                }
+                val resolvedFocusedAfter = latestState?.focusedDisplayId
+                    ?: restoreOutcome?.focusedDisplayIdAfter
+                    ?: focusedDisplayBefore
+                val finalEval = latestState?.let { state ->
+                    if (baselineFocusAndIme?.hasAnySignal == true || state.hasAnySignal) {
+                        HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                            current = state,
+                            baseline = baselineFocusAndIme,
+                            expectedDisplay0TaskId = d0FgTask?.taskId,
+                            expectedDisplay0Package = d0FgTask?.packageName,
+                            strictImeInputShownCheck = true,
+                        )
+                    } else {
+                        null
+                    }
+                }
+                val resolvedImeInputShownAfter = latestState?.ime?.imeInputShown
+                    ?: restoreOutcome?.imeInputShownAfter
+                val resolvedImeConnectionHealthyAfter = if (latestState?.ime != null && finalEval != null) {
+                    !finalEval.focusDrifted && !finalEval.imeConnectionDesynced
                 } else {
-                    null
+                    restoreOutcome?.imeConnectionHealthyAfter
+                }
+                val resolvedImeInputShownPreserved = HiddenApiSupport.computeImeInputShownPreserved(
+                    before = baselineFocusAndIme?.ime?.imeInputShown,
+                    after = resolvedImeInputShownAfter,
+                ) ?: restoreOutcome?.imeInputShownPreserved
+                val resolvedImeHealthyAfter = if (latestState?.ime != null && finalEval != null) {
+                    finalEval.healthy
+                } else {
+                    restoreOutcome?.imeHealthyAfter
                 }
                 return VirtualDisplayLaunchResult(
                     launched = true,
@@ -1415,15 +2024,32 @@ internal class MuseShizukuServiceCore(
                     restoreAttempted = restoreOutcome?.attempted ?: false,
                     restoreSucceeded = restoreOutcome?.restored ?: false,
                     restoreDegraded = restoreOutcome?.degraded ?: false,
-                    restoreApi = restoreOutcome?.api,
+                    restoreApi = resolvedRestoreApi,
                     restoreError = restoreOutcome?.error,
                     taskAppearanceConfirmed = true,
                     taskAppearanceWaitMs = 0L,
-                    display0TaskIdBefore = restoreOutcome?.display0TaskIdBefore,
-                    display0PackageBefore = restoreOutcome?.display0PackageBefore,
+                    display0TaskIdBefore = restoreOutcome?.display0TaskIdBefore ?: d0FgTask?.taskId,
+                    display0PackageBefore = restoreOutcome?.display0PackageBefore ?: d0FgTask?.packageName,
                     focusedDisplayIdBefore = restoreOutcome?.focusedDisplayIdBefore ?: focusedDisplayBefore,
-                    focusedDisplayIdAfter = restoreOutcome?.focusedDisplayIdAfter,
+                    focusedDisplayIdAfter = resolvedFocusedAfter,
                     restoreAttempts = restoreOutcome?.attempts.orEmpty(),
+                    focusDriftDetected = driftDetectedFlag,
+                    imeDesyncDetected = imeDesyncDetectedFlag ?: restoreOutcome?.imeDesyncDetected,
+                    imeHealthyAfter = resolvedImeHealthyAfter,
+                    imeConnectionHealthyAfter = resolvedImeConnectionHealthyAfter,
+                    imeInputShownPreserved = resolvedImeInputShownPreserved,
+                    imeInputShownBefore = baselineFocusAndIme?.ime?.imeInputShown,
+                    imeInputShownAfter = resolvedImeInputShownAfter,
+                    display0PackageAfter = latestState?.focusedWindowPackage
+                        ?: runCatching { backend.getDisplay0ForegroundTask()?.packageName ?: backend.getDisplay0ForegroundPackage() }.getOrNull()
+                        ?: d0FgTask?.packageName,
+                    imeDisplayIdBefore = baselineFocusAndIme?.ime?.imeDisplayId,
+                    imeDisplayIdAfter = latestState?.ime?.imeDisplayId,
+                    imeFocusedWindowPackageBefore = baselineFocusAndIme?.ime?.imeFocusedWindowPackage,
+                    imeFocusedWindowPackageAfter = latestState?.ime?.imeFocusedWindowPackage,
+                    imeBoundToMethodBefore = baselineFocusAndIme?.ime?.imeBoundToMethod,
+                    imeBoundToMethodAfter = latestState?.ime?.imeBoundToMethod,
+                    moveTaskToFront = true,
                 )
             }
         }
@@ -1439,17 +2065,66 @@ internal class MuseShizukuServiceCore(
         var waitedMs = 0L
         var taskAppeared = false
         var afterTasks = runCatching { backend.listDisplayTasks(displayId) }.getOrDefault(emptyList())
+        var restoreOutcome: HiddenApiSupport.FocusRestoreOutcome? = null
+        var driftDetectedFlag: Boolean? = null
+        var imeDesyncDetectedFlag: Boolean? = null
+        var latestState: HiddenApiSupport.MainDisplayFocusAndImeState? = null
+        var sawAnyProbeSignal = false
+
+        fun checkAndRecoverLaunchDriftIfNeeded() {
+            val (state, eval) = probeDriftEvaluation(strictImeInputShownCheck = true)
+            if (state != null) {
+                latestState = state
+            }
+            if (eval != null) {
+                sawAnyProbeSignal = true
+                driftDetectedFlag = (driftDetectedFlag == true) || eval.driftDetected
+                imeDesyncDetectedFlag = (imeDesyncDetectedFlag == true) || eval.imeDesynced
+                val shouldRecover = if (eval.driftDetected) {
+                    if (restoreOutcome == null) {
+                        true
+                    } else {
+                        eval.focusDrifted ||
+                            eval.imeConnectionDesynced ||
+                            (eval.imeInputShownHidden && restoreOutcome?.imeInputShownAfter == true)
+                    }
+                } else {
+                    false
+                }
+                if (shouldRecover) {
+                    restoreOutcome = safeRestoreMainDisplayFocus(
+                        d0FgTask?.taskId,
+                        d0FgTask?.packageName,
+                        focusedDisplayBefore,
+                        baselineFocusAndIme,
+                    )
+                }
+            }
+        }
+
         if (restoreFocus) {
+            checkAndRecoverLaunchDriftIfNeeded()
             taskAppeared = hasLaunchedTaskAppeared(afterTasks, beforeTaskIds, pkg)
             while (!taskAppeared && waitedMs < FOCUS_RESTORE_POLL_MAX_MS) {
                 runCatching { backend.sleepMs(FOCUS_RESTORE_POLL_STEP_MS) }
                 waitedMs += FOCUS_RESTORE_POLL_STEP_MS
                 afterTasks = runCatching { backend.listDisplayTasks(displayId) }.getOrDefault(emptyList())
                 taskAppeared = hasLaunchedTaskAppeared(afterTasks, beforeTaskIds, pkg)
+                checkAndRecoverLaunchDriftIfNeeded()
             }
             val settleMs = if (waitedMs == 0L) FOCUS_RESTORE_INITIAL_SETTLE_MS else FOCUS_RESTORE_POST_APPEAR_SETTLE_MS
             runCatching { backend.sleepMs(settleMs) }
             waitedMs += settleMs
+            checkAndRecoverLaunchDriftIfNeeded()
+            if (restoreOutcome == null && !sawAnyProbeSignal) {
+                // 所有焦点/IME 探针均不可用时的保守兜底
+                restoreOutcome = safeRestoreMainDisplayFocus(
+                    d0FgTask?.taskId,
+                    d0FgTask?.packageName,
+                    focusedDisplayBefore,
+                    baselineFocusAndIme,
+                )
+            }
         }
 
         recordLaunchedTasksRetention(
@@ -1462,15 +2137,47 @@ internal class MuseShizukuServiceCore(
         )
 
         val launchedTaskId = afterTasks.firstOrNull {
-            it.taskId !in beforeTaskIds && it.packageName.equals(pkg, ignoreCase = true)
+            it.taskId !in beforeTaskIds && isSameApplicationPackage(pkg, it.packageName)
         }?.taskId
             ?: afterTasks.firstOrNull { it.taskId !in beforeTaskIds }?.taskId
-            ?: afterTasks.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }?.taskId
+            ?: afterTasks.firstOrNull { isSameApplicationPackage(pkg, it.packageName) }?.taskId
 
-        val restoreOutcome = if (restoreFocus) {
-            safeRestoreMainDisplayFocus(d0FgTask, focusedDisplayBefore)
+        val resolvedRestoreApi = when {
+            restoreOutcome != null -> restoreOutcome?.api
+            restoreFocus -> RESTORE_API_SKIPPED_NO_FOCUS_DRIFT
+            else -> null
+        }
+        val resolvedFocusedAfter = latestState?.focusedDisplayId
+            ?: restoreOutcome?.focusedDisplayIdAfter
+            ?: focusedDisplayBefore
+        val finalEval = latestState?.let { state ->
+            if (baselineFocusAndIme?.hasAnySignal == true || state.hasAnySignal) {
+                HiddenApiSupport.evaluateMainDisplayFocusAndIme(
+                    current = state,
+                    baseline = baselineFocusAndIme,
+                    expectedDisplay0TaskId = d0FgTask?.taskId,
+                    expectedDisplay0Package = d0FgTask?.packageName,
+                    strictImeInputShownCheck = true,
+                )
+            } else {
+                null
+            }
+        }
+        val resolvedImeInputShownAfter = latestState?.ime?.imeInputShown
+            ?: restoreOutcome?.imeInputShownAfter
+        val resolvedImeConnectionHealthyAfter = if (latestState?.ime != null && finalEval != null) {
+            !finalEval.focusDrifted && !finalEval.imeConnectionDesynced
         } else {
-            null
+            restoreOutcome?.imeConnectionHealthyAfter
+        }
+        val resolvedImeInputShownPreserved = HiddenApiSupport.computeImeInputShownPreserved(
+            before = baselineFocusAndIme?.ime?.imeInputShown,
+            after = resolvedImeInputShownAfter,
+        ) ?: restoreOutcome?.imeInputShownPreserved
+        val resolvedImeHealthyAfter = if (latestState?.ime != null && finalEval != null) {
+            finalEval.healthy
+        } else {
+            restoreOutcome?.imeHealthyAfter
         }
 
         return VirtualDisplayLaunchResult(
@@ -1493,15 +2200,32 @@ internal class MuseShizukuServiceCore(
             restoreAttempted = restoreOutcome?.attempted ?: false,
             restoreSucceeded = restoreOutcome?.restored ?: false,
             restoreDegraded = restoreOutcome?.degraded ?: false,
-            restoreApi = restoreOutcome?.api,
+            restoreApi = resolvedRestoreApi,
             restoreError = restoreOutcome?.error,
             taskAppearanceConfirmed = if (restoreFocus) taskAppeared else null,
             taskAppearanceWaitMs = if (restoreFocus) waitedMs else null,
-            display0TaskIdBefore = restoreOutcome?.display0TaskIdBefore,
-            display0PackageBefore = restoreOutcome?.display0PackageBefore,
+            display0TaskIdBefore = restoreOutcome?.display0TaskIdBefore ?: d0FgTask?.taskId,
+            display0PackageBefore = restoreOutcome?.display0PackageBefore ?: d0FgTask?.packageName,
             focusedDisplayIdBefore = restoreOutcome?.focusedDisplayIdBefore ?: focusedDisplayBefore,
-            focusedDisplayIdAfter = restoreOutcome?.focusedDisplayIdAfter,
+            focusedDisplayIdAfter = resolvedFocusedAfter,
             restoreAttempts = restoreOutcome?.attempts.orEmpty(),
+            focusDriftDetected = driftDetectedFlag,
+            imeDesyncDetected = imeDesyncDetectedFlag ?: restoreOutcome?.imeDesyncDetected,
+            imeHealthyAfter = resolvedImeHealthyAfter,
+            imeConnectionHealthyAfter = resolvedImeConnectionHealthyAfter,
+            imeInputShownPreserved = resolvedImeInputShownPreserved,
+            imeInputShownBefore = baselineFocusAndIme?.ime?.imeInputShown,
+            imeInputShownAfter = resolvedImeInputShownAfter,
+            display0PackageAfter = latestState?.focusedWindowPackage
+                ?: runCatching { backend.getDisplay0ForegroundTask()?.packageName ?: backend.getDisplay0ForegroundPackage() }.getOrNull()
+                ?: d0FgTask?.packageName,
+            imeDisplayIdBefore = baselineFocusAndIme?.ime?.imeDisplayId,
+            imeDisplayIdAfter = latestState?.ime?.imeDisplayId,
+            imeFocusedWindowPackageBefore = baselineFocusAndIme?.ime?.imeFocusedWindowPackage,
+            imeFocusedWindowPackageAfter = latestState?.ime?.imeFocusedWindowPackage,
+            imeBoundToMethodBefore = baselineFocusAndIme?.ime?.imeBoundToMethod,
+            imeBoundToMethodAfter = latestState?.ime?.imeBoundToMethod,
+            moveTaskToFront = false,
         )
     }
 
@@ -1511,23 +2235,29 @@ internal class MuseShizukuServiceCore(
         pkg: String,
     ): Boolean {
         return afterTasks.any { it.taskId !in beforeTaskIds } ||
-            afterTasks.any { it.packageName.equals(pkg, ignoreCase = true) }
+            afterTasks.any { isSameApplicationPackage(pkg, it.packageName) }
     }
 
     private fun safeRestoreMainDisplayFocus(
-        d0FgTask: HiddenApiSupport.DisplayTaskRecord?,
+        display0TaskId: Int?,
+        display0Package: String?,
         focusedDisplayBefore: Int?,
+        baselineState: HiddenApiSupport.MainDisplayFocusAndImeState? = null,
     ): HiddenApiSupport.FocusRestoreOutcome {
         return try {
-            backend.restoreMainDisplayFocus(d0FgTask?.taskId, d0FgTask?.packageName)
+            if (baselineState != null) {
+                backend.restoreMainDisplayFocusWithBaseline(display0TaskId, display0Package, baselineState)
+            } else {
+                backend.restoreMainDisplayFocus(display0TaskId, display0Package)
+            }
         } catch (t: Throwable) {
             HiddenApiSupport.FocusRestoreOutcome(
                 attempted = true,
                 restored = false,
                 degraded = true,
                 error = "exception:${t.javaClass.simpleName}:${t.message ?: "unknown"}",
-                display0TaskIdBefore = d0FgTask?.taskId,
-                display0PackageBefore = d0FgTask?.packageName,
+                display0TaskIdBefore = display0TaskId,
+                display0PackageBefore = display0Package,
                 focusedDisplayIdBefore = focusedDisplayBefore,
             )
         }
@@ -1538,14 +2268,19 @@ internal class MuseShizukuServiceCore(
         taskId: Int,
         packageName: String,
         keepTaskOnDestroy: Boolean,
+        actualTaskPackageName: String? = null,
     ) {
         val pkgKey = packageName.lowercase()
+        val actualPkgKey = actualTaskPackageName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && it != pkgKey }
         synchronized(sessionLock) {
             val state = retentionStates.getOrPut(displayId) { DisplayTaskRetentionState() }
             if (keepTaskOnDestroy) {
                 state.keptTaskIds.add(taskId)
                 state.tempTaskIds.remove(taskId)
                 state.packagePolicies[pkgKey] = true
+                if (actualPkgKey != null) {
+                    state.packagePolicies[actualPkgKey] = true
+                }
             } else {
                 // 若任务已被显式标记为长任务（例如 Gemini 深度研究），后续默认 launch(keep=false) 复用唤醒时不降级丢失保留标记；
                 // 调用方仍可通过 display.destroy(migrate_tasks=false) 强制不回迁。
@@ -1553,6 +2288,9 @@ internal class MuseShizukuServiceCore(
                     state.tempTaskIds.add(taskId)
                     if (!state.packagePolicies.containsKey(pkgKey)) {
                         state.packagePolicies[pkgKey] = false
+                    }
+                    if (actualPkgKey != null && !state.packagePolicies.containsKey(actualPkgKey)) {
+                        state.packagePolicies[actualPkgKey] = false
                     }
                 }
             }
@@ -1572,12 +2310,12 @@ internal class MuseShizukuServiceCore(
         synchronized(sessionLock) {
             val state = retentionStates.getOrPut(displayId) { DisplayTaskRetentionState() }
             val hasActiveKeptTaskForPkg = existingTasks.any {
-                it.packageName.equals(packageName, ignoreCase = true) && it.taskId in state.keptTaskIds
+                isSameApplicationPackage(packageName, it.packageName) && it.taskId in state.keptTaskIds
             }
             if (keepTaskOnDestroy) {
                 state.packagePolicies[pkgKey] = true
                 for (t in diffTasks) {
-                    if (t.packageName.equals(packageName, ignoreCase = true) || diffTasks.size == 1) {
+                    if (isSameApplicationPackage(packageName, t.packageName) || diffTasks.size == 1) {
                         state.keptTaskIds.add(t.taskId)
                         state.tempTaskIds.remove(t.taskId)
                     }
@@ -1672,7 +2410,7 @@ internal class MuseShizukuServiceCore(
                 ?: throw IllegalStateException(
                     "${ErrorCodes.ERR_APP_NOT_FOUND}: 虚拟屏 displayId=$displayId 中未找到任务 task_id=$taskId",
                 )
-            if (pkg != null && !byId.packageName.equals(pkg, ignoreCase = true)) {
+            if (pkg != null && !isSameApplicationPackage(pkg, byId.packageName)) {
                 throw IllegalArgumentException(
                     "${ErrorCodes.ERR_INVALID_PARAMS}: task_id=$taskId 所属包名 (${byId.packageName}) 与 package_name=$pkg 不一致",
                 )
@@ -1680,6 +2418,7 @@ internal class MuseShizukuServiceCore(
             byId
         } else {
             tasks.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }
+                ?: tasks.firstOrNull { isSameApplicationPackage(pkg, it.packageName) }
                 ?: throw IllegalStateException(
                     "${ErrorCodes.ERR_APP_NOT_FOUND}: 虚拟屏 displayId=$displayId 中未找到应用 $pkg 的任务",
                 )
@@ -1845,6 +2584,108 @@ internal class MuseShizukuServiceCore(
         return backend.queryBatteryStats(pkgFilter, topN)
     }
 
+    fun probeMainDisplayFocusAndIme(): String {
+        return json.encodeToString(probeMainDisplayFocusAndImeInternal())
+    }
+
+    internal fun probeMainDisplayFocusAndImeInternal(): MainDisplayFocusAndImeReport {
+        val d0Task = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+        val d0Pkg = d0Task?.packageName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val state = runCatching { backend.getMainDisplayFocusAndImeState() }.getOrNull()
+            ?: runCatching { backend.getFocusedDisplayId() }
+                .getOrNull()
+                ?.let { HiddenApiSupport.MainDisplayFocusAndImeState(focusedDisplayId = it) }
+        return MainDisplayFocusAndImeReport.fromState(
+            state = state,
+            display0TaskId = d0Task?.taskId,
+            display0Package = d0Pkg,
+        )
+    }
+
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baselineJson: String?,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean = false,
+    ): String {
+        val baselineReport = baselineJson?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+            runCatching { decodeJson.decodeFromString<MainDisplayFocusAndImeReport>(raw) }.getOrNull()
+        }
+        return json.encodeToString(
+            recoverMainDisplayImeBindingInternal(
+                virtualDisplayId = virtualDisplayId,
+                baselineReport = baselineReport,
+                allowFocusBounce = allowFocusBounce,
+                bounceOnImeInputHidden = bounceOnImeInputHidden,
+            ),
+        )
+    }
+
+    internal fun recoverMainDisplayImeBindingInternal(
+        virtualDisplayId: Int,
+        baselineReport: MainDisplayFocusAndImeReport? = null,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean = false,
+    ): ImeBindingRecoveryReport {
+        if (virtualDisplayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
+            throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止对主屏或无效 displayId=$virtualDisplayId 执行 IME 绑定恢复")
+        }
+        val d0Task = runCatching { backend.getDisplay0ForegroundTask() }.getOrNull()
+        val resolvedD0TaskId = baselineReport?.display0TaskId?.takeIf { it > 0 } ?: d0Task?.taskId
+        val resolvedD0Pkg = baselineReport?.display0Package?.trim()?.takeIf { it.isNotEmpty() }
+            ?: d0Task?.packageName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { backend.getDisplay0ForegroundPackage() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val baselineState = baselineReport?.toState()
+        val outcome = backend.recoverMainDisplayImeBinding(
+            virtualDisplayId = virtualDisplayId,
+            display0TaskId = resolvedD0TaskId,
+            display0Package = resolvedD0Pkg,
+            baselineState = baselineState,
+            allowFocusBounce = allowFocusBounce,
+            bounceOnImeInputHidden = bounceOnImeInputHidden,
+        )
+        val imeInputShownPreserved = HiddenApiSupport.computeImeInputShownPreserved(
+            before = baselineReport?.imeInputShown ?: outcome.stateBefore?.ime?.imeInputShown,
+            after = outcome.stateAfter?.ime?.imeInputShown,
+        )
+        return ImeBindingRecoveryReport(
+            virtualDisplayId = virtualDisplayId,
+            attempted = outcome.attempted,
+            recovered = outcome.recovered,
+            degraded = outcome.degraded,
+            triggerReason = outcome.triggerReason,
+            regularRestoreAttempted = outcome.regularRestoreAttempted,
+            regularRestoreSucceeded = outcome.regularRestoreSucceeded,
+            regularRestoreApi = outcome.regularRestoreOutcome?.api,
+            regularRestoreError = outcome.regularRestoreOutcome?.error,
+            regularRestoreAttempts = outcome.regularRestoreOutcome?.attempts.orEmpty(),
+            bounceTriggered = outcome.bounceTriggered,
+            bounceTriggerReason = outcome.bounceTriggerReason,
+            bounceSucceeded = outcome.bounceSucceeded,
+            bounceStrategy = outcome.bounceStrategy,
+            bounceError = outcome.bounceError,
+            bounceAttempts = outcome.bounceAttempts,
+            skippedReason = outcome.skippedReason,
+            imeInputShownPreserved = imeInputShownPreserved,
+            imeInputShownAfter = outcome.stateAfter?.ime?.imeInputShown,
+            stateBefore = MainDisplayFocusAndImeReport.fromState(
+                state = outcome.stateBefore,
+                display0TaskId = resolvedD0TaskId,
+                display0Package = resolvedD0Pkg,
+            ),
+            stateAfter = MainDisplayFocusAndImeReport.fromState(
+                state = outcome.stateAfter,
+                display0TaskId = resolvedD0TaskId,
+                display0Package = resolvedD0Pkg,
+            ),
+        )
+    }
+
+    private val decodeJson = Json {
+        ignoreUnknownKeys = true
+    }
+
     private fun requireVirtualDisplayExists(displayId: Int, actionName: String) {
         if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
             throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止对主屏或无效 displayId=$displayId 执行 $actionName")
@@ -1886,6 +2727,7 @@ internal class MuseShizukuServiceCore(
         internal const val FOCUS_MODE_RESTORE_MAIN_FOCUS = "restore_main_focus"
         internal const val FOCUS_MODE_LAUNCH_BEHIND_RESTORE = "launch_behind_restore"
         internal const val DEFAULT_FOCUS_MODE = FOCUS_MODE_LAUNCH_BEHIND_RESTORE
+        internal const val DEFAULT_IME_POLICY_MODE = HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE
         internal val SUPPORTED_FOCUS_MODES = setOf(
             FOCUS_MODE_DEFAULT,
             FOCUS_MODE_LAUNCH_BEHIND,
@@ -1898,6 +2740,47 @@ internal class MuseShizukuServiceCore(
         internal const val FOCUS_RESTORE_INITIAL_SETTLE_MS = 80L
         internal const val FOCUS_RESTORE_POST_APPEAR_SETTLE_MS = 50L
         internal const val FOCUS_RESTORE_REUSE_SETTLE_MS = 80L
+        internal const val DESTROY_FOCUS_RECHECK_DELAY_MS = 100L
+        internal const val LAUNCH_API_ALREADY_FOREGROUND_REUSED = "already_foreground_reused"
+        internal const val RESTORE_API_SKIPPED_ALREADY_FOREGROUND = "skipped_already_foreground"
+        internal const val RESTORE_API_SKIPPED_NO_FOCUS_DRIFT = "skipped_no_focus_drift"
+
+        /**
+         * 可扩展的应用包名别名等价表：同一集合内的包名在「同一虚拟屏内任务复用判定」中视为同一应用。
+         * - Gemini 独立启动器包 com.google.android.apps.bard 实际运行在 com.google.android.googlequicksearchbox 任务内。
+         */
+        internal val PACKAGE_ALIAS_GROUPS: List<Set<String>> = listOf(
+            setOf(
+                "com.google.android.apps.bard",
+                "com.google.android.googlequicksearchbox",
+            ),
+        )
+
+        private val DEFAULT_PACKAGE_ALIAS_LOOKUP: Map<String, Set<String>> =
+            buildPackageAliasLookup(PACKAGE_ALIAS_GROUPS)
+
+        internal fun buildPackageAliasLookup(groups: List<Set<String>>): Map<String, Set<String>> {
+            val lookup = LinkedHashMap<String, MutableSet<String>>()
+            for (group in groups) {
+                val normalized = group.mapNotNull { it.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
+                if (normalized.size < 2) continue
+                for (pkg in normalized) {
+                    lookup.getOrPut(pkg) { LinkedHashSet() }.addAll(normalized)
+                }
+            }
+            return lookup.mapValues { it.value.toSet() }
+        }
+
+        internal fun isSameApplicationPackage(
+            requestedPackage: String?,
+            candidatePackage: String?,
+            aliasLookup: Map<String, Set<String>> = DEFAULT_PACKAGE_ALIAS_LOOKUP,
+        ): Boolean {
+            val req = requestedPackage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            val cand = candidatePackage?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+            if (req == cand) return true
+            return aliasLookup[req]?.contains(cand) == true
+        }
 
         internal fun normalizeFocusMode(raw: String?): String? {
             if (raw == null) return DEFAULT_FOCUS_MODE
@@ -1989,6 +2872,22 @@ class MuseShizukuUserService private constructor(
         ownFocus: Boolean,
     ): String = core.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus = ownFocus)
 
+    override fun createVirtualDisplayWithImePolicy(
+        name: String?,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        ownFocus: Boolean,
+        imePolicyMode: String?,
+    ): String = core.createVirtualDisplayWithReport(
+        name = name,
+        width = width,
+        height = height,
+        densityDpi = densityDpi,
+        ownFocus = ownFocus,
+        imePolicyMode = imePolicyMode,
+    )
+
     override fun destroyVirtualDisplay(displayId: Int): Boolean =
         core.destroyVirtualDisplay(displayId)
 
@@ -2066,6 +2965,32 @@ class MuseShizukuUserService private constructor(
 
     override fun queryBatteryStats(packageName: String?, topN: Int): String =
         core.queryBatteryStats(packageName, topN)
+
+    override fun probeMainDisplayFocusAndIme(): String =
+        core.probeMainDisplayFocusAndIme()
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baselineJson: String?,
+        allowFocusBounce: Boolean,
+    ): String = core.recoverMainDisplayImeBinding(
+        virtualDisplayId = virtualDisplayId,
+        baselineJson = baselineJson,
+        allowFocusBounce = allowFocusBounce,
+        bounceOnImeInputHidden = false,
+    )
+
+    override fun recoverMainDisplayImeBindingWithOptions(
+        virtualDisplayId: Int,
+        baselineJson: String?,
+        allowFocusBounce: Boolean,
+        bounceOnImeInputHidden: Boolean,
+    ): String = core.recoverMainDisplayImeBinding(
+        virtualDisplayId = virtualDisplayId,
+        baselineJson = baselineJson,
+        allowFocusBounce = allowFocusBounce,
+        bounceOnImeInputHidden = bounceOnImeInputHidden,
+    )
 
     companion object {
         const val DEFAULT_VIRTUAL_DISPLAY_NAME = "muse-vd"

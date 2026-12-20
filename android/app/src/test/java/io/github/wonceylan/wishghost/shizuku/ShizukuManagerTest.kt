@@ -178,12 +178,15 @@ class ShizukuManagerTest {
         var lastLaunchKeepTask: Boolean? = null
         var lastLaunchFocusMode: String? = null
         var lastCreateOwnFocus: Boolean? = null
+        var lastCreateImePolicyMode: String? = null
         var lastDestroyPolicy: String? = null
         var nextCreateImeApplied = true
-        var nextCreateImePolicy: Int? = 2
-        var nextCreateImePolicyName: String? = "HIDE"
+        var nextCreateImePolicy: Int? = 0
+        var nextCreateImePolicyName: String? = "LOCAL"
         var nextCreateImeDegraded = false
         var nextCreateImeError: String? = null
+        var lastRecoverCall: String? = null
+        var lastRecoverBounceOnHidden: Boolean? = null
 
         val fakeService = object : IMuseShizukuService {
             override fun asBinder(): android.os.IBinder? = null
@@ -204,8 +207,25 @@ class ShizukuManagerTest {
             ): String {
                 throwOnCall?.let { throw it }
                 lastCreateOwnFocus = ownFocus
+                lastCreateImePolicyMode = "local"
                 val flags = if (ownFocus) 22281 else 5897
                 return """{"display_id":2,"own_focus":$ownFocus,"flags":$flags,"flags_hex":"0x${flags.toString(16)}","ime_policy_applied":$nextCreateImeApplied,"ime_policy":$nextCreateImePolicy,"ime_policy_name":${nextCreateImePolicyName?.let { "\"$it\"" }},"ime_policy_degraded":$nextCreateImeDegraded,"ime_policy_error":${nextCreateImeError?.let { "\"$it\"" }}}"""
+            }
+            override fun createVirtualDisplayWithImePolicy(
+                name: String?,
+                width: Int,
+                height: Int,
+                densityDpi: Int,
+                ownFocus: Boolean,
+                imePolicyMode: String?,
+            ): String {
+                throwOnCall?.let { throw it }
+                lastCreateOwnFocus = ownFocus
+                lastCreateImePolicyMode = imePolicyMode
+                val flags = if (ownFocus) 22281 else 5897
+                val policy = if (imePolicyMode == "hide") 2 else 0
+                val policyName = if (imePolicyMode == "hide") "HIDE" else "LOCAL"
+                return """{"display_id":2,"own_focus":$ownFocus,"flags":$flags,"flags_hex":"0x${flags.toString(16)}","ime_policy_applied":true,"ime_policy":$policy,"ime_policy_name":"$policyName","ime_policy_requested":"$policyName","ime_policy_degraded":false}"""
             }
             override fun destroyVirtualDisplay(displayId: Int): Boolean = true
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
@@ -305,6 +325,34 @@ class ShizukuManagerTest {
                 throwOnCall?.let { throw it }
                 lastDestroyPolicy = migratePolicy
                 return """{"display_id":$displayId,"destroyed":true,"migrate_policy":"${migratePolicy ?: "auto"}","migration_attempted":false,"migrated_task_ids":[],"failed_task_ids":[],"migration_degraded":false,"display0_foreground_restored":false}"""
+            }
+
+            override fun probeMainDisplayFocusAndIme(): String {
+                throwOnCall?.let { throw it }
+                return """{"available":true,"focused_display_id":0,"display0_task_id":50,"display0_package":"com.tencent.mm","ime_display_id":0,"ime_focused_window_package":"com.tencent.mm","ime_focused_window_present":true,"ime_bound_to_method":true,"ime_input_shown":true}"""
+            }
+
+            override fun recoverMainDisplayImeBinding(
+                virtualDisplayId: Int,
+                baselineJson: String?,
+                allowFocusBounce: Boolean,
+            ): String {
+                throwOnCall?.let { throw it }
+                lastRecoverCall = "legacy"
+                lastRecoverBounceOnHidden = false
+                return """{"virtual_display_id":$virtualDisplayId,"attempted":true,"recovered":true,"degraded":false,"regular_restore_attempted":true,"regular_restore_succeeded":false,"bounce_triggered":true,"bounce_trigger_reason":"main_display_already_focused_short_circuit:ime_client_on_display_$virtualDisplayId","bounce_succeeded":$allowFocusBounce,"bounce_strategy":"display_focus_bounce"}"""
+            }
+
+            override fun recoverMainDisplayImeBindingWithOptions(
+                virtualDisplayId: Int,
+                baselineJson: String?,
+                allowFocusBounce: Boolean,
+                bounceOnImeInputHidden: Boolean,
+            ): String {
+                throwOnCall?.let { throw it }
+                lastRecoverCall = "options"
+                lastRecoverBounceOnHidden = bounceOnImeInputHidden
+                return """{"virtual_display_id":$virtualDisplayId,"attempted":true,"recovered":true,"degraded":false,"regular_restore_attempted":false,"regular_restore_succeeded":false,"bounce_triggered":$bounceOnImeInputHidden,"bounce_trigger_reason":"ime_input_hidden_rebuild_connection:ime_input_hidden_after_baseline_shown","bounce_succeeded":${allowFocusBounce && bounceOnImeInputHidden},"bounce_strategy":"display_focus_bounce","ime_input_shown_preserved":false}"""
             }
         }
 
@@ -418,9 +466,14 @@ class ShizukuManagerTest {
         assertEquals(2, createReport.value.displayId)
         assertTrue(createReport.value.ownFocus)
         assertTrue(createReport.value.imePolicyApplied)
-        assertEquals(2, createReport.value.imePolicy)
-        assertEquals("HIDE", createReport.value.imePolicyName)
+        assertEquals(0, createReport.value.imePolicy)
+        assertEquals("LOCAL", createReport.value.imePolicyName)
         assertFalse(createReport.value.imePolicyDegraded)
+
+        val createHidePolicy = bridge.createVirtualDisplayWithReport("vd", 720, 1600, 320, ownFocus = true, imePolicyMode = "hide") as ShizukuOperationResult.Success
+        assertEquals("hide", lastCreateImePolicyMode)
+        assertEquals(2, createHidePolicy.value.imePolicy)
+        assertEquals("HIDE", createHidePolicy.value.imePolicyName)
 
         val createNoOwnFocus = bridge.createVirtualDisplayWithReport("vd", 720, 1600, 320, ownFocus = false) as ShizukuOperationResult.Success
         assertEquals(false, lastCreateOwnFocus)
@@ -456,6 +509,35 @@ class ShizukuManagerTest {
         assertEquals("default", lastLaunchFocusMode)
         assertEquals("default", launchExplicitDefault.value.focusMode)
         assertFalse(launchExplicitDefault.value.restoreAttempted)
+
+        val probeOk = bridge.probeMainDisplayFocusAndIme() as ShizukuOperationResult.Success
+        assertTrue(probeOk.value.available)
+        assertEquals(0, probeOk.value.focusedDisplayId)
+        assertEquals(0, probeOk.value.imeDisplayId)
+        assertEquals("com.tencent.mm", probeOk.value.imeFocusedWindowPackage)
+        assertEquals(true, probeOk.value.imeBoundToMethod)
+        assertEquals(true, probeOk.value.imeInputShown)
+
+        val recoverOk = bridge.recoverMainDisplayImeBinding(2, probeOk.value, allowFocusBounce = true) as ShizukuOperationResult.Success
+        assertEquals("legacy", lastRecoverCall)
+        assertEquals(false, lastRecoverBounceOnHidden)
+        assertTrue(recoverOk.value.attempted)
+        assertTrue(recoverOk.value.recovered)
+        assertTrue(recoverOk.value.bounceTriggered)
+        assertTrue(recoverOk.value.bounceSucceeded)
+        assertEquals("display_focus_bounce", recoverOk.value.bounceStrategy)
+
+        val recoverWithHiddenOption = bridge.recoverMainDisplayImeBinding(
+            virtualDisplayId = 2,
+            baseline = probeOk.value,
+            allowFocusBounce = true,
+            bounceOnImeInputHidden = true,
+        ) as ShizukuOperationResult.Success
+        assertEquals("options", lastRecoverCall)
+        assertEquals(true, lastRecoverBounceOnHidden)
+        assertTrue(recoverWithHiddenOption.value.bounceTriggered)
+        assertTrue(recoverWithHiddenOption.value.bounceSucceeded)
+        assertEquals(false, recoverWithHiddenOption.value.imeInputShownPreserved)
 
         assertEquals(
             ErrorCodes.ERR_INVALID_PARAMS,
@@ -504,8 +586,12 @@ class ShizukuManagerTest {
             override fun createVirtualDisplayWithReport(name: String?, width: Int, height: Int, densityDpi: Int): String = """{"display_id":5,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
             override fun launchAppOnDisplayWithOptions(packageName: String?, activityName: String?, displayId: Int, keepTaskOnDestroy: Boolean): Boolean = true
             override fun destroyVirtualDisplayWithPolicy(displayId: Int, migratePolicy: String?): String = """{"display_id":$displayId,"destroyed":true,"migrate_policy":"${migratePolicy ?: "auto"}"}"""
-            override fun createVirtualDisplayWithOptions(name: String?, width: Int, height: Int, densityDpi: Int, ownFocus: Boolean): String = """{"display_id":5,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":2,"ime_policy_name":"HIDE","ime_policy_degraded":false}"""
+            override fun createVirtualDisplayWithOptions(name: String?, width: Int, height: Int, densityDpi: Int, ownFocus: Boolean): String = """{"display_id":5,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":0,"ime_policy_name":"LOCAL","ime_policy_degraded":false}"""
+            override fun createVirtualDisplayWithImePolicy(name: String?, width: Int, height: Int, densityDpi: Int, ownFocus: Boolean, imePolicyMode: String?): String = """{"display_id":5,"own_focus":$ownFocus,"flags":0,"ime_policy_applied":true,"ime_policy":0,"ime_policy_name":"LOCAL","ime_policy_degraded":false}"""
             override fun launchAppOnDisplayWithFocusMode(packageName: String?, activityName: String?, displayId: Int, keepTaskOnDestroy: Boolean, focusMode: String?): String = """{"launched":true,"display_id":$displayId,"package_name":"${packageName ?: ""}","keep_task_on_destroy":$keepTaskOnDestroy,"focus_mode":"${focusMode ?: "launch_behind_restore"}"}"""
+            override fun probeMainDisplayFocusAndIme(): String = """{"available":false}"""
+            override fun recoverMainDisplayImeBinding(virtualDisplayId: Int, baselineJson: String?, allowFocusBounce: Boolean): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false}"""
+            override fun recoverMainDisplayImeBindingWithOptions(virtualDisplayId: Int, baselineJson: String?, allowFocusBounce: Boolean, bounceOnImeInputHidden: Boolean): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false}"""
         }
 
         val boundService = AtomicReference<IMuseShizukuService?>(null)

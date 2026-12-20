@@ -1,5 +1,6 @@
 package io.github.wonceylan.wishghost.service
 
+import android.content.SharedPreferences
 import io.github.wonceylan.wishghost.audit.AuditEntry
 import io.github.wonceylan.wishghost.audit.AuditHashChain
 import io.github.wonceylan.wishghost.audit.AuditLogRepository
@@ -82,11 +83,15 @@ class NotificationEventReporterTest {
     )
 
     @Test
-    fun `default whitelist contains Gemini package and drops non-whitelisted without logging or uploading`() = runBlocking {
+    fun `default whitelist contains Gemini and Doubao packages and drops non-whitelisted without logging or uploading`() = runBlocking {
         assertTrue(NotificationFilterPolicy.DEFAULT_WHITELIST_PACKAGES.contains("com.google.android.googlequicksearchbox"))
+        assertTrue(NotificationFilterPolicy.DEFAULT_WHITELIST_PACKAGES.contains("com.larus.doubaom"))
 
         val whitelistStore = InMemoryNotificationWhitelistStore()
-        assertEquals(setOf("com.google.android.googlequicksearchbox"), whitelistStore.getWhitelist())
+        assertEquals(
+            setOf("com.google.android.googlequicksearchbox", "com.larus.doubaom"),
+            whitelistStore.getWhitelist(),
+        )
 
         val brainKeys = SoftwarePhoneKeyProvider()
         val phoneKeys = SoftwarePhoneKeyProvider()
@@ -174,6 +179,30 @@ class NotificationEventReporterTest {
             assertFalse(auditSummary.contains("Gemini"))
             assertFalse(auditSummary.contains("research summary"))
             assertTrue(auditLog.verifyIntegrity().valid)
+
+            // Whitelisted Doubao package also passes by default
+            reporter.onNotificationPosted(
+                packageName = "com.larus.doubaom",
+                title = "豆包",
+                text = "任务已完成",
+                postTime = 1_800_001_001_000L,
+                isOngoing = false,
+            )
+            delay(150L)
+
+            assertEquals(2, sentEnvelopes.size)
+            assertEquals(2L, eventSeqStore.currentSeq())
+            val openedDoubao = EnvelopeCodec.openEnvelope(
+                rawEnvelopeJson = sentEnvelopes[1],
+                expectedMsgType = CryptoConstants.MSG_TYPE_EVENT_NOTIFICATION,
+                expectedSenderId = config.deviceId,
+                expectedRecipientId = config.brainId,
+                senderSignPubKey = phoneKeys.signKeyPair.public,
+                recipientKeys = brainKeys,
+                replayStore = InMemoryReplayStore(),
+                nowSec = 1_800_001_002L,
+            )
+            assertEquals("com.larus.doubaom", (openedDoubao.innerJson["package"] as? JsonPrimitive)?.contentOrNull)
         } finally {
             reporter.shutdown()
             scope.cancel()
@@ -538,5 +567,130 @@ class NotificationEventReporterTest {
         assertEquals(true, (obj["connected"] as? JsonPrimitive)?.booleanOrNull)
         assertEquals("connected", (obj["status"] as? JsonPrimitive)?.contentOrNull)
         assertEquals(1, (obj["whitelistCount"] as? JsonPrimitive)?.intOrNull)
+    }
+
+    private class FakeSharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = data[key] as? String ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? {
+            val existing = data[key] as? Set<String> ?: return defValues
+            return LinkedHashSet(existing)
+        }
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (data[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun edit(): SharedPreferences.Editor = EditorImpl()
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+
+        private inner class EditorImpl : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = values?.let { LinkedHashSet(it) }
+            }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = value
+            }
+            override fun remove(key: String?): SharedPreferences.Editor = apply {
+                if (key != null) pending[key] = null
+            }
+            override fun clear(): SharedPreferences.Editor = apply {
+                clearAll = true
+                pending.clear()
+            }
+            override fun commit(): Boolean {
+                apply()
+                return true
+            }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for ((k, v) in pending) {
+                    if (v == null) data.remove(k) else data[k] = v
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `SharedPrefsNotificationWhitelistStore merges new defaults on version upgrade without losing customizations`() {
+        // 1. 全新安装（无历史键）：直接返回包含 Gemini 与豆包的默认白名单
+        val freshPrefs = FakeSharedPreferences()
+        val freshStore = SharedPrefsNotificationWhitelistStore(freshPrefs)
+        assertEquals(
+            setOf(
+                NotificationFilterPolicy.GEMINI_PACKAGE_NAME,
+                NotificationFilterPolicy.DOUBAO_PACKAGE_NAME,
+            ),
+            freshStore.getWhitelist(),
+        )
+
+        // 2. 老用户升级（已有自定义列表且无版本号键）：自动合并 com.larus.doubaom 并保留已有自定义
+        val legacyPrefs = FakeSharedPreferences().apply {
+            edit()
+                .putStringSet(
+                    "notification_whitelist_v1",
+                    linkedSetOf(
+                        NotificationFilterPolicy.GEMINI_PACKAGE_NAME,
+                        "com.example.customapp",
+                    ),
+                )
+                .apply()
+        }
+        val upgradedStore = SharedPrefsNotificationWhitelistStore(legacyPrefs)
+        assertEquals(
+            setOf(
+                NotificationFilterPolicy.GEMINI_PACKAGE_NAME,
+                "com.example.customapp",
+                NotificationFilterPolicy.DOUBAO_PACKAGE_NAME,
+            ),
+            upgradedStore.getWhitelist(),
+        )
+        assertEquals(
+            SharedPrefsNotificationWhitelistStore.CURRENT_DEFAULTS_VERSION,
+            legacyPrefs.getInt(SharedPrefsNotificationWhitelistStore.KEY_WHITELIST_DEFAULTS_VERSION, -1),
+        )
+
+        // 3. 升级后用户主动移除 com.larus.doubaom，再次读取绝不复活已移除默认项
+        val afterRemove = upgradedStore.removePackage(NotificationFilterPolicy.DOUBAO_PACKAGE_NAME)
+        assertTrue(afterRemove is WhitelistMutationResult.Updated)
+        assertEquals(
+            setOf(NotificationFilterPolicy.GEMINI_PACKAGE_NAME, "com.example.customapp"),
+            upgradedStore.getWhitelist(),
+        )
+        assertEquals(
+            setOf(NotificationFilterPolicy.GEMINI_PACKAGE_NAME, "com.example.customapp"),
+            SharedPrefsNotificationWhitelistStore(legacyPrefs).getWhitelist(),
+        )
+
+        // 4. 老用户曾主动移除旧默认 Gemini（仅保留自定义包），升级后合并新增的豆包且不复活旧默认 Gemini
+        val removedGeminiLegacyPrefs = FakeSharedPreferences().apply {
+            edit()
+                .putStringSet("notification_whitelist_v1", linkedSetOf("com.example.onlycustom"))
+                .apply()
+        }
+        val mergedStore = SharedPrefsNotificationWhitelistStore(removedGeminiLegacyPrefs)
+        assertEquals(
+            setOf("com.example.onlycustom", NotificationFilterPolicy.DOUBAO_PACKAGE_NAME),
+            mergedStore.getWhitelist(),
+        )
     }
 }

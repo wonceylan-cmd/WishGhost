@@ -48,6 +48,7 @@ class UiChangeEventReporter(
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
     private val nowSecProvider: () -> Long = { nowMsProvider() / 1000L },
     private val taskIdFactory: () -> String = { "evt-ui-${UUID.randomUUID()}" },
+    private val sendLock: Any = eventSeqStore.sendLock,
 ) : UiEventReporterHook {
 
     private data class PendingDisplayEvent(
@@ -60,7 +61,6 @@ class UiChangeEventReporter(
     )
 
     private val lock = Any()
-    private val sendLock = Any()
     private val pendingByDisplay = HashMap<Int, PendingDisplayEvent>()
     private val pendingJobs = HashMap<Int, Job>()
 

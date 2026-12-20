@@ -28,6 +28,19 @@ data class ChainVerificationResult(
 )
 
 /**
+ * 审计日志滚动保留策略常量与节流判定（控制修剪频率，避免每次写入全表扫描）。
+ */
+object AuditRetentionPolicy {
+    const val DEFAULT_MAX_ENTRIES: Int = 5_000
+    const val DEFAULT_PRUNE_INTERVAL: Int = 100
+
+    fun shouldAttemptPrune(
+        writesSinceLastPrune: Int,
+        pruneInterval: Int = DEFAULT_PRUNE_INTERVAL,
+    ): Boolean = writesSinceLastPrune >= pruneInterval.coerceAtLeast(1)
+}
+
+/**
  * 纯逻辑 SHA-256 哈希链构造、校验与 JSONL 导出工具。
  */
 object AuditHashChain {
@@ -99,9 +112,18 @@ object AuditHashChain {
         )
     }
 
-    fun verifyChain(entriesAscending: List<AuditEntry>): ChainVerificationResult {
-        var expectedPrevHash = GENESIS_HASH
-        entriesAscending.forEachIndexed { index, entry ->
+    fun verifyChain(
+        entriesAscending: List<AuditEntry>,
+        initialPrevHash: String = GENESIS_HASH,
+    ): ChainVerificationResult = verifyChainStreaming(entriesAscending.asSequence(), initialPrevHash)
+
+    fun verifyChainStreaming(
+        entriesAscending: Sequence<AuditEntry>,
+        initialPrevHash: String = GENESIS_HASH,
+    ): ChainVerificationResult {
+        var expectedPrevHash = initialPrevHash
+        var index = 0
+        for (entry in entriesAscending) {
             if (entry.prevHash != expectedPrevHash) {
                 return ChainVerificationResult(
                     valid = false,
@@ -129,18 +151,31 @@ object AuditHashChain {
                 )
             }
             expectedPrevHash = entry.entryHash
+            index++
         }
         return ChainVerificationResult(
             valid = true,
-            checkedCount = entriesAscending.size,
+            checkedCount = index,
         )
+    }
+
+    fun streamToJsonl(entries: Sequence<AuditEntry>, out: Appendable): Int {
+        var count = 0
+        for (entry in entries) {
+            if (count > 0) {
+                out.append('\n')
+            }
+            out.append(json.encodeToString(entry))
+            count++
+        }
+        return count
     }
 
     fun toJsonl(entries: List<AuditEntry>): String {
         if (entries.isEmpty()) return ""
-        return entries.joinToString(separator = "\n") { entry ->
-            json.encodeToString(entry)
-        }
+        val sb = StringBuilder(entries.size * 192)
+        streamToJsonl(entries.asSequence(), sb)
+        return sb.toString()
     }
 
     private fun sanitizeField(value: String): String =

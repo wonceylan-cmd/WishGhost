@@ -2,6 +2,8 @@ package io.github.wonceylan.wishghost.transport
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -174,5 +176,62 @@ class TransportPoliciesTest {
                 inFlightDispatchCount = 0,
             ),
         )
+    }
+
+    @Test
+    fun `RelayOkHttpClientFactory reuses client via newBuilder and shuts down old dispatcher when replaced`() {
+        val c1 = RelayOkHttpClientFactory.buildOrReuse(
+            previousClient = null,
+            previousPingIntervalSec = 60L,
+            previousTlsCaPem = null,
+            targetPingIntervalSec = 60L,
+            targetTlsCaPem = null,
+        )
+        var c2: okhttp3.OkHttpClient? = null
+        var c3: okhttp3.OkHttpClient? = null
+        try {
+            // Same TLS and ping interval -> exact same OkHttpClient instance
+            c2 = RelayOkHttpClientFactory.buildOrReuse(
+                previousClient = c1,
+                previousPingIntervalSec = 60L,
+                previousTlsCaPem = null,
+                targetPingIntervalSec = 60L,
+                targetTlsCaPem = null,
+            )
+            assertSame(c1, c2)
+            RelayOkHttpClientFactory.retireReplacedClient(c1, c2)
+            assertFalse(c1.dispatcher.executorService.isShutdown)
+
+            // Changed ping interval with same TLS -> derived via newBuilder sharing dispatcher & pool
+            c3 = RelayOkHttpClientFactory.buildOrReuse(
+                previousClient = c2,
+                previousPingIntervalSec = 60L,
+                previousTlsCaPem = null,
+                targetPingIntervalSec = 120L,
+                targetTlsCaPem = null,
+            )
+            assertNotSame(c2, c3)
+            assertEquals(120_000, c3.pingIntervalMillis)
+            assertSame(c2.dispatcher, c3.dispatcher)
+            assertSame(c2.connectionPool, c3.connectionPool)
+            RelayOkHttpClientFactory.retireReplacedClient(c2, c3)
+            assertFalse(c3.dispatcher.executorService.isShutdown)
+
+            // Different standalone client replaced -> retireReplacedClient shuts down old dispatcher
+            val standalone = okhttp3.OkHttpClient.Builder().build()
+            try {
+                RelayOkHttpClientFactory.retireReplacedClient(c3, standalone)
+                assertTrue(c3.dispatcher.executorService.isShutdown)
+                assertFalse(standalone.dispatcher.executorService.isShutdown)
+            } finally {
+                standalone.dispatcher.executorService.shutdown()
+                standalone.connectionPool.evictAll()
+            }
+        } finally {
+            c3?.dispatcher?.executorService?.shutdown()
+            c3?.connectionPool?.evictAll()
+            c1.dispatcher.executorService.shutdown()
+            c1.connectionPool.evictAll()
+        }
     }
 }

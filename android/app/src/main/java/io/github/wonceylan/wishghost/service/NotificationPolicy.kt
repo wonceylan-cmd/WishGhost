@@ -69,15 +69,17 @@ interface NotificationWhitelistRepository {
 /**
  * 通知监听白名单与黑名单强制过滤策略：
  * - 黑名单包（银行/钱包/支付/密码管理器/系统安全设置/执行器自身）拥有绝对优先级，即使误入白名单也永久拒绝；
- * - 仅允许白名单内应用包名通过（默认包含 Gemini 实际包名 com.google.android.googlequicksearchbox）；
+ * - 仅允许白名单内应用包名通过（默认包含 Gemini 实际包名 com.google.android.googlequicksearchbox 与豆包 com.larus.doubaom）；
  * - 非白名单包直接丢弃，不记录不上传。
  */
 object NotificationFilterPolicy {
 
     const val GEMINI_PACKAGE_NAME = "com.google.android.googlequicksearchbox"
+    const val DOUBAO_PACKAGE_NAME = "com.larus.doubaom"
 
     val DEFAULT_WHITELIST_PACKAGES: Set<String> = linkedSetOf(
         GEMINI_PACKAGE_NAME,
+        DOUBAO_PACKAGE_NAME,
     )
 
     private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
@@ -339,20 +341,21 @@ class InMemoryNotificationWhitelistStore(
 /**
  * 基于 SharedPreferences 的通知白名单持久化存储器。
  */
-class SharedPrefsNotificationWhitelistStore(
-    context: Context,
+class SharedPrefsNotificationWhitelistStore internal constructor(
+    private val prefs: SharedPreferences,
 ) : NotificationWhitelistRepository {
 
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
+
     private val lock = Any()
-    private val prefs: SharedPreferences = context.applicationContext
-        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     override fun getWhitelist(): Set<String> = synchronized(lock) {
         if (!prefs.contains(KEY_WHITELIST_PACKAGES)) {
             return LinkedHashSet(NotificationFilterPolicy.DEFAULT_WHITELIST_PACKAGES)
         }
-        val stored = prefs.getStringSet(KEY_WHITELIST_PACKAGES, emptySet()).orEmpty()
-        NotificationFilterPolicy.sanitizeWhitelist(stored)
+        ensureVersionMergedLocked()
     }
 
     override fun addPackage(packageName: String): WhitelistMutationResult = synchronized(lock) {
@@ -365,7 +368,7 @@ class SharedPrefsNotificationWhitelistStore(
         }
         val next = LinkedHashSet(getWhitelist())
         next.add(pkg)
-        prefs.edit().putStringSet(KEY_WHITELIST_PACKAGES, LinkedHashSet(next)).apply()
+        persistWhitelistLocked(next)
         WhitelistMutationResult.Updated(next)
     }
 
@@ -373,25 +376,62 @@ class SharedPrefsNotificationWhitelistStore(
         val pkg = packageName.trim()
         val next = LinkedHashSet(getWhitelist())
         next.removeIf { it.equals(pkg, ignoreCase = true) }
-        prefs.edit().putStringSet(KEY_WHITELIST_PACKAGES, LinkedHashSet(next)).apply()
+        persistWhitelistLocked(next)
         WhitelistMutationResult.Updated(next)
     }
 
     override fun setWhitelist(packages: Collection<String>): WhitelistMutationResult = synchronized(lock) {
         val next = LinkedHashSet(NotificationFilterPolicy.sanitizeWhitelist(packages))
-        prefs.edit().putStringSet(KEY_WHITELIST_PACKAGES, LinkedHashSet(next)).apply()
+        persistWhitelistLocked(next)
         WhitelistMutationResult.Updated(next)
     }
 
     override fun resetToDefault(): Set<String> = synchronized(lock) {
         val defaults = LinkedHashSet(NotificationFilterPolicy.DEFAULT_WHITELIST_PACKAGES)
-        prefs.edit().putStringSet(KEY_WHITELIST_PACKAGES, LinkedHashSet(defaults)).apply()
+        persistWhitelistLocked(defaults)
         defaults
+    }
+
+    /**
+     * 对已落盘的老版本白名单执行版本号增量合并：
+     * - 保留老用户已有自定义增删结果；
+     * - 仅将 storedVersion 之后新增的默认包名合并进白名单并更新版本号。
+     */
+    private fun ensureVersionMergedLocked(): Set<String> {
+        val stored = prefs.getStringSet(KEY_WHITELIST_PACKAGES, emptySet()).orEmpty()
+        val sanitized = LinkedHashSet(NotificationFilterPolicy.sanitizeWhitelist(stored))
+        val storedVersion = prefs.getInt(KEY_WHITELIST_DEFAULTS_VERSION, INITIAL_DEFAULTS_VERSION)
+        if (storedVersion >= CURRENT_DEFAULTS_VERSION) {
+            return sanitized
+        }
+
+        val merged = LinkedHashSet(sanitized)
+        for (version in (storedVersion + 1)..CURRENT_DEFAULTS_VERSION) {
+            val additions = VERSION_DEFAULT_ADDITIONS[version] ?: continue
+            merged.addAll(NotificationFilterPolicy.sanitizeWhitelist(additions))
+        }
+        persistWhitelistLocked(merged)
+        return merged
+    }
+
+    private fun persistWhitelistLocked(packages: Set<String>) {
+        prefs.edit()
+            .putStringSet(KEY_WHITELIST_PACKAGES, LinkedHashSet(packages))
+            .putInt(KEY_WHITELIST_DEFAULTS_VERSION, CURRENT_DEFAULTS_VERSION)
+            .apply()
     }
 
     companion object {
         private const val PREFS_NAME = "muse_executor_notification_prefs"
         private const val KEY_WHITELIST_PACKAGES = "notification_whitelist_v1"
+        internal const val KEY_WHITELIST_DEFAULTS_VERSION = "notification_whitelist_defaults_version"
+        internal const val INITIAL_DEFAULTS_VERSION = 1
+        internal const val CURRENT_DEFAULTS_VERSION = 2
+
+        private val VERSION_DEFAULT_ADDITIONS: Map<Int, Set<String>> = mapOf(
+            1 to setOf(NotificationFilterPolicy.GEMINI_PACKAGE_NAME),
+            2 to setOf(NotificationFilterPolicy.DOUBAO_PACKAGE_NAME),
+        )
     }
 }
 

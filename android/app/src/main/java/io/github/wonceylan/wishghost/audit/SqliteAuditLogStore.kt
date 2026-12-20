@@ -26,14 +26,21 @@ interface AuditLogRepository {
 
 /**
  * 基于 Android SQLite 的防篡改哈希链审计日志存储。
- * 每条记录在数据库事务内读取上一条 entry_hash 作为 prev_hash，写入后不可修改。
+ * - 每条记录在数据库事务内读取上一条 entry_hash 作为 prev_hash，写入后不可修改；
+ * - 滚动保留最近 5000 条记录（按写入批次节流清理，并记录被清理边界的 anchor_prev_hash）；
+ * - 导出与完整性校验采用按主键游标分页的流式读取，避免全表载入内存。
  */
 class SqliteAuditLogStore(
     context: Context,
     dbName: String = DEFAULT_DB_NAME,
+    maxEntries: Int = AuditRetentionPolicy.DEFAULT_MAX_ENTRIES,
+    pruneInterval: Int = AuditRetentionPolicy.DEFAULT_PRUNE_INTERVAL,
 ) : SQLiteOpenHelper(context.applicationContext, dbName, null, DB_VERSION), AuditLogRepository {
 
     private val lock = Any()
+    private val safeMaxEntries = maxEntries.coerceAtLeast(1)
+    private val safePruneInterval = pruneInterval.coerceAtLeast(1)
+    private var writesSinceLastPrune: Int = safePruneInterval
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -53,10 +60,14 @@ class SqliteAuditLogStore(
             """.trimIndent(),
         )
         db.execSQL("CREATE INDEX idx_audit_timestamp ON $TABLE_AUDIT(timestamp_sec DESC)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS $TABLE_META (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Phase 1 schema v1: future migrations must preserve existing hash chain records.
+        // Phase 1 schema v1 -> v2: preserve existing hash chain records and add retention anchor metadata table.
+        if (oldVersion < 2) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS $TABLE_META (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        }
     }
 
     override fun append(
@@ -71,7 +82,7 @@ class SqliteAuditLogStore(
         val db = writableDatabase
         db.beginTransaction()
         try {
-            val prevHash = queryLatestEntryHash(db) ?: AuditHashChain.GENESIS_HASH
+            val prevHash = queryLatestEntryHash(db) ?: queryAnchorPrevHash(db) ?: AuditHashChain.GENESIS_HASH
             val entry = AuditHashChain.createChainedEntry(
                 prevHash = prevHash,
                 timestampSec = timestampSec,
@@ -94,6 +105,12 @@ class SqliteAuditLogStore(
                 put("entry_hash", entry.entryHash)
             }
             val rowId = db.insertOrThrow(TABLE_AUDIT, null, values)
+            if (AuditRetentionPolicy.shouldAttemptPrune(writesSinceLastPrune, safePruneInterval)) {
+                pruneExcessEntriesLocked(db)
+                writesSinceLastPrune = 0
+            } else {
+                writesSinceLastPrune++
+            }
             db.setTransactionSuccessful()
             entry.copy(id = rowId)
         } finally {
@@ -116,29 +133,101 @@ class SqliteAuditLogStore(
     }
 
     override fun exportJsonl(limit: Int?): String = synchronized(lock) {
-        val entries = if (limit == null) {
-            queryAllAscending()
-        } else {
-            recent(limit).asReversed()
-        }
-        AuditHashChain.toJsonl(entries)
+        val sb = StringBuilder()
+        exportJsonlToLocked(sb, limit)
+        sb.toString()
+    }
+
+    fun exportJsonlTo(out: Appendable, limit: Int? = null): Int = synchronized(lock) {
+        exportJsonlToLocked(out, limit)
     }
 
     override fun verifyIntegrity(): ChainVerificationResult = synchronized(lock) {
-        AuditHashChain.verifyChain(queryAllAscending())
+        val db = readableDatabase
+        val anchorPrevHash = queryAnchorPrevHash(db) ?: AuditHashChain.GENESIS_HASH
+        AuditHashChain.verifyChainStreaming(
+            entriesAscending = streamEntriesAscending(db, limit = null),
+            initialPrevHash = anchorPrevHash,
+        )
     }
 
-    private fun queryAllAscending(): List<AuditEntry> {
-        val list = mutableListOf<AuditEntry>()
-        readableDatabase.rawQuery(
-            "SELECT * FROM $TABLE_AUDIT ORDER BY id ASC",
-            null,
+    private fun exportJsonlToLocked(out: Appendable, limit: Int?): Int {
+        return AuditHashChain.streamToJsonl(
+            entries = streamEntriesAscending(readableDatabase, limit),
+            out = out,
+        )
+    }
+
+    private fun pruneExcessEntriesLocked(db: SQLiteDatabase) {
+        db.rawQuery(
+            "SELECT id, entry_hash FROM $TABLE_AUDIT ORDER BY id DESC LIMIT 1 OFFSET ?",
+            arrayOf(safeMaxEntries.toString()),
         ).use { cursor ->
-            while (cursor.moveToNext()) {
-                list.add(cursor.toAuditEntry())
+            if (cursor.moveToFirst()) {
+                val cutoffId = cursor.getLong(0)
+                val cutoffEntryHash = cursor.getString(1)
+                val metaValues = ContentValues().apply {
+                    put("key", META_KEY_ANCHOR_PREV_HASH)
+                    put("value", cutoffEntryHash)
+                }
+                db.insertWithOnConflict(TABLE_META, null, metaValues, SQLiteDatabase.CONFLICT_REPLACE)
+                db.delete(TABLE_AUDIT, "id <= ?", arrayOf(cutoffId.toString()))
             }
         }
-        return list
+    }
+
+    private fun streamEntriesAscending(db: SQLiteDatabase, limit: Int?): Sequence<AuditEntry> = sequence {
+        if (limit != null && limit <= 0) return@sequence
+
+        var lastSeenId = if (limit != null) {
+            val offset = (limit - 1).coerceAtLeast(0)
+            var minIdInclusive = 0L
+            db.rawQuery(
+                "SELECT id FROM $TABLE_AUDIT ORDER BY id DESC LIMIT 1 OFFSET ?",
+                arrayOf(offset.toString()),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) {
+                    minIdInclusive = cursor.getLong(0)
+                }
+            }
+            (minIdInclusive - 1L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+
+        var remaining = limit ?: Int.MAX_VALUE
+        val batch = ArrayList<AuditEntry>(STREAM_BATCH_SIZE)
+        while (remaining > 0) {
+            batch.clear()
+            val batchLimit = minOf(STREAM_BATCH_SIZE, remaining)
+            db.rawQuery(
+                "SELECT * FROM $TABLE_AUDIT WHERE id > ? ORDER BY id ASC LIMIT ?",
+                arrayOf(lastSeenId.toString(), batchLimit.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val entry = cursor.toAuditEntry()
+                    batch.add(entry)
+                    lastSeenId = entry.id
+                }
+            }
+            if (batch.isEmpty()) break
+            for (entry in batch) {
+                yield(entry)
+            }
+            remaining -= batch.size
+            if (batch.size < batchLimit) break
+        }
+    }
+
+    private fun queryAnchorPrevHash(db: SQLiteDatabase): String? {
+        return runCatching {
+            db.rawQuery(
+                "SELECT value FROM $TABLE_META WHERE key = ? LIMIT 1",
+                arrayOf(META_KEY_ANCHOR_PREV_HASH),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun queryLatestEntryHash(db: SQLiteDatabase): String? {
@@ -165,7 +254,10 @@ class SqliteAuditLogStore(
 
     companion object {
         const val DEFAULT_DB_NAME = "muse_executor_audit.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
         private const val TABLE_AUDIT = "audit_logs"
+        private const val TABLE_META = "audit_meta"
+        private const val META_KEY_ANCHOR_PREV_HASH = "anchor_prev_hash"
+        private const val STREAM_BATCH_SIZE = 200
     }
 }

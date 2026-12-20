@@ -268,7 +268,7 @@ class AndroidSensitiveConfirmationPrompter(
             ).toInt()
 
             val backdrop = FrameLayout(context).apply {
-                setBackgroundColor(Color.parseColor("#88000000"))
+                setBackgroundColor(Color.parseColor("#7A0F172A"))
                 isClickable = true
                 isFocusable = true
             }
@@ -277,26 +277,45 @@ class AndroidSensitiveConfirmationPrompter(
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply {
                     setColor(Color.WHITE)
-                    cornerRadius = dp(16).toFloat()
-                    setStroke(dp(1), Color.parseColor("#F59E0B"))
+                    cornerRadius = dp(20).toFloat()
+                    setStroke(dp(1), Color.parseColor("#E5E9F0"))
                 }
                 val p = dp(20)
                 setPadding(p, p, p, p)
-                elevation = dp(12).toFloat()
+                elevation = dp(16).toFloat()
+            }
+
+            val badgeView = TextView(context).apply {
+                text = "安全护栏 · 本地人工确认"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#B45309"))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FFFBEB"))
+                    cornerRadius = dp(20).toFloat()
+                    setStroke(dp(1), Color.parseColor("#FDE68A"))
+                }
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = dp(8)
+                }
             }
 
             val titleView = TextView(context).apply {
                 text = "敏感操作本地确认"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#B45309"))
+                setTextColor(Color.parseColor("#0F172A"))
             }
 
             val subtitleView = TextView(context).apply {
-                text = "远端任务请求执行命中敏感词的操作，请确认是否放行："
+                text = "远端任务请求执行命中敏感词的操作，请核对详情后决定是否放行："
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTextColor(Color.parseColor("#4B5563"))
-                setPadding(0, dp(6), 0, dp(12))
+                setTextColor(Color.parseColor("#475569"))
+                setPadding(0, dp(4), 0, dp(12))
             }
 
             val displayDesc = if (request.displayId > 0) {
@@ -308,9 +327,9 @@ class AndroidSensitiveConfirmationPrompter(
             val detailsBox = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#FFFBEB"))
-                    cornerRadius = dp(10).toFloat()
-                    setStroke(dp(1), Color.parseColor("#FDE68A"))
+                    setColor(Color.parseColor("#F8FAFC"))
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), Color.parseColor("#E2E8F0"))
                 }
                 val p = dp(12)
                 setPadding(p, p, p, p)
@@ -318,8 +337,8 @@ class AndroidSensitiveConfirmationPrompter(
 
             fun infoLine(label: String, value: String): TextView = TextView(context).apply {
                 text = "$label：$value"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTextColor(Color.parseColor("#111827"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(Color.parseColor("#0F172A"))
                 setPadding(0, dp(2), 0, dp(2))
             }
 
@@ -336,9 +355,9 @@ class AndroidSensitiveConfirmationPrompter(
             detailsBox.addView(
                 TextView(context).apply {
                     text = "提示：确认后 30 分钟内同应用同类「${request.category.displayNameZh}」动作免重复弹窗（虚拟屏销毁或过期后重新确认）。"
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                    setTextColor(Color.parseColor("#92400E"))
-                    setPadding(0, dp(4), 0, 0)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#64748B"))
+                    setPadding(0, dp(6), 0, 0)
                 },
             )
 
@@ -346,6 +365,7 @@ class AndroidSensitiveConfirmationPrompter(
                 val secs = ((request.timeoutMs + 999L) / 1000L).coerceAtLeast(1L)
                 text = "$secs 秒后自动拒绝"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.parseColor("#B91C1C"))
                 setPadding(0, dp(10), 0, dp(14))
             }
@@ -358,10 +378,18 @@ class AndroidSensitiveConfirmationPrompter(
             val denyBtn = Button(context).apply {
                 text = "拒绝"
                 isAllCaps = false
-                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.parseColor("#B91C1C"))
+                stateListAnimator = null
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#DC2626"))
-                    cornerRadius = dp(8).toFloat()
+                    setColor(Color.parseColor("#FEF2F2"))
+                    cornerRadius = dp(10).toFloat()
+                    setStroke(dp(1), Color.parseColor("#FECACA"))
                 }
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = dp(10)
@@ -372,10 +400,17 @@ class AndroidSensitiveConfirmationPrompter(
             val approveBtn = Button(context).apply {
                 text = "确认执行"
                 isAllCaps = false
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
+                stateListAnimator = null
+                minHeight = dp(44)
+                minimumHeight = dp(44)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#059669"))
-                    cornerRadius = dp(8).toFloat()
+                    setColor(Color.parseColor("#2563EB"))
+                    cornerRadius = dp(10).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener { onApprove() }
@@ -384,6 +419,7 @@ class AndroidSensitiveConfirmationPrompter(
             btnRow.addView(denyBtn)
             btnRow.addView(approveBtn)
 
+            card.addView(badgeView)
             card.addView(titleView)
             card.addView(subtitleView)
             card.addView(detailsBox)

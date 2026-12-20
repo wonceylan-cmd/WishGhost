@@ -75,10 +75,15 @@ class ExecutorForegroundService : Service() {
     private lateinit var keepAliveController: TaskKeepAliveController
     private lateinit var passwordHandoffCoordinator: PasswordHandoffCoordinator
     private lateinit var ocrEngine: MlKitChineseOcrEngine
+    private lateinit var virtualDisplayHandlers: VirtualDisplayActionHandlers
 
     private var notificationObserverJob: Job? = null
     private var followModeCheckJob: Job? = null
     private var shizukuObserverJob: Job? = null
+
+    private val shizukuUserServiceLostListener: (String) -> Unit = { reason ->
+        cleanupOnShizukuUserServiceLost(reason)
+    }
 
     @Volatile
     private var isStoppingForFollowSleep: Boolean = false
@@ -173,6 +178,29 @@ class ExecutorForegroundService : Service() {
 
         ocrEngine = MlKitChineseOcrEngine()
 
+        virtualDisplayHandlers = VirtualDisplayActionHandlers(
+            onVirtualDisplayCreated = { displayId ->
+                keepAliveController.onVirtualDisplayCreated(displayId)
+            },
+            onVirtualDisplayDestroyed = { displayId ->
+                keepAliveController.onVirtualDisplayDestroyed(displayId)
+            },
+            sensitiveConfirmGate = sensitiveConfirmGate,
+            passwordHandoffCoordinator = passwordHandoffCoordinator,
+            ocrEngine = ocrEngine,
+            auditLogger = { action, resultCode, summary ->
+                runCatching {
+                    auditStore.append(
+                        taskId = "vd-lifecycle",
+                        action = action,
+                        resultCode = resultCode,
+                        localRequiresApproval = false,
+                        summary = summary,
+                    )
+                }
+            },
+        )
+
         taskEngine = TaskExecutionEngine(
             configProvider = { configStore.load() },
             phoneKeys = phoneKeys,
@@ -196,28 +224,7 @@ class ExecutorForegroundService : Service() {
                     ExecutorRuntimeState.relayTransportHook?.onKeepAliveStateChanged()
                 }
             },
-            virtualDisplayExecutor = VirtualDisplayActionHandlers(
-                onVirtualDisplayCreated = { displayId ->
-                    keepAliveController.onVirtualDisplayCreated(displayId)
-                },
-                onVirtualDisplayDestroyed = { displayId ->
-                    keepAliveController.onVirtualDisplayDestroyed(displayId)
-                },
-                sensitiveConfirmGate = sensitiveConfirmGate,
-                passwordHandoffCoordinator = passwordHandoffCoordinator,
-                ocrEngine = ocrEngine,
-                auditLogger = { action, resultCode, summary ->
-                    runCatching {
-                        auditStore.append(
-                            taskId = "vd-lifecycle",
-                            action = action,
-                            resultCode = resultCode,
-                            localRequiresApproval = false,
-                            summary = summary,
-                        )
-                    }
-                },
-            ),
+            virtualDisplayExecutor = virtualDisplayHandlers,
             selfUpdateExecutor = SelfUpdateActionHandlers.createAndroid(
                 context = this,
                 configProvider = { configStore.load() },
@@ -277,6 +284,7 @@ class ExecutorForegroundService : Service() {
         )
 
         ensureNotificationChannel()
+        ShizukuManager.addUserServiceLostListener(shizukuUserServiceLostListener)
         ShizukuManager.initialize(this)
         ensureBackgroundWatchers()
     }
@@ -442,6 +450,7 @@ class ExecutorForegroundService : Service() {
         notificationEventReporter.shutdown()
         keepAliveController.forceReleaseAll("service_destroy")
         sensitiveConfirmGate.clearAllSessions("service_destroy")
+        ShizukuManager.removeUserServiceLostListener(shizukuUserServiceLostListener)
         if (ShizukuManager.state.value.isUserServiceBound) {
             ShizukuManager.unbindUserService(this)
         }
@@ -496,10 +505,15 @@ class ExecutorForegroundService : Service() {
                         snapshot.userServiceBindState == UserServiceBindState.UNBOUND)
                 ) {
                     hadBoundUserService = false
-                    keepAliveController.clearVirtualDisplays("shizuku_user_service_lost")
+                    cleanupOnShizukuUserServiceLost("shizuku_user_service_lost")
                 }
             }
         }
+    }
+
+    private fun cleanupOnShizukuUserServiceLost(reason: String) {
+        keepAliveController.clearVirtualDisplays(reason)
+        virtualDisplayHandlers.clearVirtualDisplayState(reason)
     }
 
     private fun observeStateForNotification() {
@@ -672,7 +686,7 @@ class ExecutorForegroundService : Service() {
             else -> "$appLabel 位于虚拟屏 #${state.displayId}，请切回主屏亲自填写后点击「已填好，继续」"
         }
         val notification = NotificationCompat.Builder(this, HANDOFF_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setSmallIcon(io.github.wonceylan.wishghost.R.drawable.ic_stat_wishghost)
             .setContentTitle("需要您在主屏填写${state.reasonDisplayZh()}（$appLabel）")
             .setContentText("$vdHint（超时 ${state.timeoutSec}s，绝不代填）")
             .setStyle(
@@ -720,7 +734,7 @@ class ExecutorForegroundService : Service() {
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_lock)
+            .setSmallIcon(io.github.wonceylan.wishghost.R.drawable.ic_stat_wishghost)
             .setContentTitle(title)
             .setContentText(detail.ifBlank { state.displayNameZh })
             .setOngoing(true)

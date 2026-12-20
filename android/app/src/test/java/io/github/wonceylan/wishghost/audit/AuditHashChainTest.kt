@@ -93,4 +93,66 @@ class AuditHashChainTest {
         assertFalse(prevResult.valid)
         assertEquals(1, prevResult.brokenIndex)
     }
+
+    @Test
+    fun `streaming export and verification support rolling retention anchor hash and throttled pruning`() {
+        val allEntries = mutableListOf<AuditEntry>()
+        var prevHash = AuditHashChain.GENESIS_HASH
+        for (i in 1..10) {
+            val entry = AuditHashChain.createChainedEntry(
+                id = i.toLong(),
+                prevHash = prevHash,
+                timestampSec = 1_797_336_600L + i,
+                taskId = "task-$i",
+                action = "ui.tree",
+                resultCode = ErrorCodes.OK,
+                localRequiresApproval = false,
+                redactedCount = 0,
+                summary = "step $i",
+            )
+            allEntries.add(entry)
+            prevHash = entry.entryHash
+        }
+
+        // Streaming JSONL matches list-based toJsonl
+        val streamedOut = StringBuilder()
+        val exportedCount = AuditHashChain.streamToJsonl(allEntries.asSequence(), streamedOut)
+        assertEquals(10, exportedCount)
+        assertEquals(AuditHashChain.toJsonl(allEntries), streamedOut.toString())
+
+        // Simulate rolling retention keeping the latest 6 entries (indices 4..9), anchored at entry 3's entryHash
+        val retained = allEntries.drop(4)
+        val anchorPrevHash = allEntries[3].entryHash
+        val retainedVerified = AuditHashChain.verifyChainStreaming(
+            entriesAscending = retained.asSequence(),
+            initialPrevHash = anchorPrevHash,
+        )
+        assertTrue(retainedVerified.valid)
+        assertEquals(6, retainedVerified.checkedCount)
+
+        // Tampering or wrong anchor hash is still detected
+        val wrongAnchor = AuditHashChain.verifyChainStreaming(
+            entriesAscending = retained.asSequence(),
+            initialPrevHash = AuditHashChain.GENESIS_HASH,
+        )
+        assertFalse(wrongAnchor.valid)
+        assertEquals(0, wrongAnchor.brokenIndex)
+
+        val tamperedRetained = retained.toMutableList().apply {
+            this[2] = this[2].copy(summary = "tampered")
+        }
+        val tamperedRes = AuditHashChain.verifyChainStreaming(
+            entriesAscending = tamperedRetained.asSequence(),
+            initialPrevHash = anchorPrevHash,
+        )
+        assertFalse(tamperedRes.valid)
+        assertEquals(2, tamperedRes.brokenIndex)
+
+        // Prune frequency throttling
+        assertEquals(5_000, AuditRetentionPolicy.DEFAULT_MAX_ENTRIES)
+        assertEquals(100, AuditRetentionPolicy.DEFAULT_PRUNE_INTERVAL)
+        assertFalse(AuditRetentionPolicy.shouldAttemptPrune(0, 100))
+        assertFalse(AuditRetentionPolicy.shouldAttemptPrune(99, 100))
+        assertTrue(AuditRetentionPolicy.shouldAttemptPrune(100, 100))
+    }
 }

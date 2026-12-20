@@ -28,4 +28,8 @@ interface IMuseShizukuService {
     String destroyVirtualDisplayWithPolicy(int displayId, String migratePolicy) = 19;
     String createVirtualDisplayWithOptions(String name, int width, int height, int densityDpi, boolean ownFocus) = 20;
     String launchAppOnDisplayWithFocusMode(String packageName, String activityName, int displayId, boolean keepTaskOnDestroy, String focusMode) = 21;
+    String probeMainDisplayFocusAndIme() = 22;
+    String recoverMainDisplayImeBinding(int virtualDisplayId, String baselineJson, boolean allowFocusBounce) = 23;
+    String recoverMainDisplayImeBindingWithOptions(int virtualDisplayId, String baselineJson, boolean allowFocusBounce, boolean bounceOnImeInputHidden) = 24;
+    String createVirtualDisplayWithImePolicy(String name, int width, int height, int densityDpi, boolean ownFocus, String imePolicyMode) = 25;
 }

@@ -9,12 +9,14 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import io.github.wonceylan.wishghost.guard.ErrorCodes
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuProvider
@@ -123,6 +125,16 @@ interface ShizukuVirtualDisplayOperations {
             is ShizukuOperationResult.Failure -> res
         }
 
+    fun createVirtualDisplayWithReport(
+        name: String = "muse-vd",
+        width: Int = HiddenApiSupport.DEFAULT_VD_WIDTH,
+        height: Int = HiddenApiSupport.DEFAULT_VD_HEIGHT,
+        densityDpi: Int = HiddenApiSupport.DEFAULT_VD_DPI,
+        ownFocus: Boolean,
+        imePolicyMode: String,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)
+
     fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit>
     fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> =
         when (val res = destroyVirtualDisplay(displayId)) {
@@ -225,6 +237,31 @@ interface ShizukuVirtualDisplayOperations {
         taskId: Int? = null,
         packageName: String? = null,
     ): ShizukuOperationResult<VirtualDisplaySwitchResult>
+
+    fun probeMainDisplayFocusAndIme(): ShizukuOperationResult<MainDisplayFocusAndImeReport> =
+        ShizukuOperationResult.Success(MainDisplayFocusAndImeReport(available = false))
+
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport? = null,
+        allowFocusBounce: Boolean = true,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> =
+        ShizukuOperationResult.Success(
+            ImeBindingRecoveryReport(
+                virtualDisplayId = virtualDisplayId,
+                attempted = false,
+                recovered = false,
+                skippedReason = "not_implemented",
+            ),
+        )
+
+    fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport? = null,
+        allowFocusBounce: Boolean = true,
+        bounceOnImeInputHidden: Boolean,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> =
+        recoverMainDisplayImeBinding(virtualDisplayId, baseline, allowFocusBounce)
 }
 
 /**
@@ -510,6 +547,23 @@ internal class ShizukuServiceBridge(
         height: Int,
         densityDpi: Int,
         ownFocus: Boolean,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        createVirtualDisplayWithReport(
+            name = name,
+            width = width,
+            height = height,
+            densityDpi = densityDpi,
+            ownFocus = ownFocus,
+            imePolicyMode = HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE,
+        )
+
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        ownFocus: Boolean,
+        imePolicyMode: String,
     ): ShizukuOperationResult<VirtualDisplayCreateResult> {
         val status = refreshStatusProvider()
         ShizukuStatusResolver.checkExecutionPrecondition(status, "createVirtualDisplay")?.let { failure ->
@@ -523,11 +577,21 @@ internal class ShizukuServiceBridge(
                 status = status,
             )
         }
+        val normalizedImePolicy = HiddenApiSupport.normalizeImePolicyMode(imePolicyMode)
+            ?: return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "createVirtualDisplay 参数非法：ime_policy 仅支持 local 或 hide",
+                status = status,
+            )
         return invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
-            val rawJson = if (ownFocus) {
-                service.createVirtualDisplayWithReport(name, width, height, densityDpi)
+            val rawJson = if (normalizedImePolicy == HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE) {
+                if (ownFocus) {
+                    service.createVirtualDisplayWithReport(name, width, height, densityDpi)
+                } else {
+                    service.createVirtualDisplayWithOptions(name, width, height, densityDpi, ownFocus)
+                }
             } else {
-                service.createVirtualDisplayWithOptions(name, width, height, densityDpi, ownFocus)
+                service.createVirtualDisplayWithImePolicy(name, width, height, densityDpi, ownFocus, normalizedImePolicy)
             }
             if (rawJson.isNullOrBlank()) {
                 ShizukuOperationResult.Failure(
@@ -1130,6 +1194,85 @@ internal class ShizukuServiceBridge(
         }
     }
 
+    override fun probeMainDisplayFocusAndIme(): ShizukuOperationResult<MainDisplayFocusAndImeReport> {
+        return invokeServiceOperation(actionName = "probeMainDisplayFocusAndIme", displayId = null) { service ->
+            val rawJson = service.probeMainDisplayFocusAndIme()
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService probeMainDisplayFocusAndIme 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<MainDisplayFocusAndImeReport>(rawJson)
+                }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析主屏焦点与 IME 状态探测结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport?,
+        allowFocusBounce: Boolean,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> =
+        recoverMainDisplayImeBinding(
+            virtualDisplayId = virtualDisplayId,
+            baseline = baseline,
+            allowFocusBounce = allowFocusBounce,
+            bounceOnImeInputHidden = false,
+        )
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport?,
+        allowFocusBounce: Boolean,
+        bounceOnImeInputHidden: Boolean,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> {
+        return invokeServiceOperation(actionName = "recoverMainDisplayImeBinding", displayId = virtualDisplayId) { service ->
+            val baselineJson = baseline?.let { json.encodeToString(it) }
+            val rawJson = if (!bounceOnImeInputHidden) {
+                service.recoverMainDisplayImeBinding(virtualDisplayId, baselineJson, allowFocusBounce)
+            } else {
+                service.recoverMainDisplayImeBindingWithOptions(
+                    virtualDisplayId,
+                    baselineJson,
+                    allowFocusBounce,
+                    true,
+                )
+            }
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService recoverMainDisplayImeBinding 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<ImeBindingRecoveryReport>(rawJson)
+                }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析主屏 IME 绑定恢复结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
     private inline fun <T> invokeServiceOperation(
         actionName: String,
         displayId: Int?,
@@ -1191,7 +1334,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
     const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
-    private const val USER_SERVICE_VERSION = 8
+    private const val USER_SERVICE_VERSION = 9
     private const val USER_SERVICE_TAG = "muse_shizuku_service"
     private const val USER_SERVICE_PROCESS_SUFFIX = "shizuku"
 
@@ -1210,6 +1353,22 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
 
     @Volatile
     private var boundServiceArgs: Shizuku.UserServiceArgs? = null
+
+    private val userServiceLostListeners = CopyOnWriteArraySet<(String) -> Unit>()
+
+    fun addUserServiceLostListener(listener: (String) -> Unit) {
+        userServiceLostListeners.add(listener)
+    }
+
+    fun removeUserServiceLostListener(listener: (String) -> Unit) {
+        userServiceLostListeners.remove(listener)
+    }
+
+    private fun notifyUserServiceLost(reason: String) {
+        for (listener in userServiceLostListeners) {
+            runCatching { listener(reason) }
+        }
+    }
 
     private val bindCoordinator = UserServiceBindCoordinator(
         serviceProvider = { userService },
@@ -1254,7 +1413,10 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        var lost = false
         synchronized(lock) {
+            val prev = _state.value
+            lost = userService != null || prev.isUserServiceBound
             userService = null
             boundServiceArgs = null
             val installed = appContext?.let { isShizukuInstalled(it) } ?: false
@@ -1268,6 +1430,9 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             )
         }
         bindCoordinator.signalStateChanged()
+        if (lost) {
+            notifyUserServiceLost("shizuku_binder_dead")
+        }
     }
 
     private val permissionResultListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -1318,6 +1483,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 )
             }
             bindCoordinator.signalStateChanged()
+            notifyUserServiceLost("shizuku_user_service_disconnected")
         }
     }
 
@@ -1399,10 +1565,12 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     }
 
     private fun updateSnapshot(nextStatus: ShizukuStatus): ShizukuStatus {
+        var lost = false
         synchronized(lock) {
             val prev = _state.value
             val wasReadyOrBound = prev.status == ShizukuStatus.READY || prev.isUserServiceBound
             if (nextStatus != ShizukuStatus.READY) {
+                lost = userService != null || prev.isUserServiceBound
                 userService = null
                 boundServiceArgs = null
             }
@@ -1434,6 +1602,9 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         }
         if (nextStatus != ShizukuStatus.READY) {
             bindCoordinator.signalStateChanged()
+        }
+        if (lost) {
+            notifyUserServiceLost("shizuku_status_${nextStatus.wireValue}")
         }
         return nextStatus
     }
@@ -1539,8 +1710,10 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
 
     fun unbindUserService(context: Context) {
         val appCtx = context.applicationContext
+        var hadService = false
         val args = synchronized(lock) {
             val currentArgs = boundServiceArgs
+            hadService = userService != null || _state.value.isUserServiceBound
             userService = null
             boundServiceArgs = null
             currentArgs
@@ -1561,6 +1734,9 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             )
         }
         bindCoordinator.signalStateChanged()
+        if (hadService) {
+            notifyUserServiceLost("shizuku_user_service_unbound")
+        }
     }
 
     override fun ping(): ShizukuOperationResult<String> = serviceBridge.ping()
@@ -1588,6 +1764,16 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         ownFocus: Boolean,
     ): ShizukuOperationResult<VirtualDisplayCreateResult> =
         serviceBridge.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)
+
+    override fun createVirtualDisplayWithReport(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        ownFocus: Boolean,
+        imePolicyMode: String,
+    ): ShizukuOperationResult<VirtualDisplayCreateResult> =
+        serviceBridge.createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus, imePolicyMode)
 
     override fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit> =
         serviceBridge.destroyVirtualDisplay(displayId)
@@ -1677,6 +1863,29 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         packageName: String?,
     ): ShizukuOperationResult<VirtualDisplaySwitchResult> =
         serviceBridge.switchTaskOnDisplay(displayId, taskId, packageName)
+
+    override fun probeMainDisplayFocusAndIme(): ShizukuOperationResult<MainDisplayFocusAndImeReport> =
+        serviceBridge.probeMainDisplayFocusAndIme()
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport?,
+        allowFocusBounce: Boolean,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> =
+        serviceBridge.recoverMainDisplayImeBinding(virtualDisplayId, baseline, allowFocusBounce)
+
+    override fun recoverMainDisplayImeBinding(
+        virtualDisplayId: Int,
+        baseline: MainDisplayFocusAndImeReport?,
+        allowFocusBounce: Boolean,
+        bounceOnImeInputHidden: Boolean,
+    ): ShizukuOperationResult<ImeBindingRecoveryReport> =
+        serviceBridge.recoverMainDisplayImeBinding(
+            virtualDisplayId,
+            baseline,
+            allowFocusBounce,
+            bounceOnImeInputHidden,
+        )
 
     private fun handleBindTimeout(
         actionName: String,

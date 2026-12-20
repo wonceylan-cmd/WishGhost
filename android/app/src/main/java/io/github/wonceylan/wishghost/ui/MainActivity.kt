@@ -7,9 +7,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -21,6 +23,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
@@ -29,6 +32,9 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import io.github.wonceylan.wishghost.R
 import io.github.wonceylan.wishghost.audit.AuditEntry
 import io.github.wonceylan.wishghost.audit.SqliteAuditLogStore
 import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
@@ -41,6 +47,7 @@ import io.github.wonceylan.wishghost.guard.LowRiskConfirmWhitelistPolicy
 import io.github.wonceylan.wishghost.guard.LowRiskWhitelistMutationResult
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
 import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
+import io.github.wonceylan.wishghost.service.ConnectionState
 import io.github.wonceylan.wishghost.service.ExecutorForegroundService
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
 import io.github.wonceylan.wishghost.service.FollowModePolicy
@@ -73,11 +80,55 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 第一阶段极简本地控制台（纯 Kotlin 视图布局，零额外 UI 库依赖）。
- * 提供：实时连接状态展示、本机 Keystore 公钥导出与复制、配对 JSON 导入并启动连接、
- * 无障碍与电池优化快捷入口、一键停用开关及最近哈希链审计日志展示。
+ * WishGhost 本地控制台（纯 Kotlin 轻量化视图系统，零额外 UI 库依赖）。
+ * 提供：实时连接与权限总览、本机 Keystore 公钥导出、配对 JSON 导入与连接、
+ * 通知/低风险白名单管理、一键停用与敏感操作确认开关，以及本地哈希链审计日志。
  */
 class MainActivity : ComponentActivity() {
+
+    private enum class ConsoleTab {
+        OVERVIEW,
+        PERMISSIONS,
+        PAIRING,
+        AUDIT,
+    }
+
+    private object Palette {
+        val BG_CANVAS = Color.parseColor("#F5F7FA")
+        val BG_SURFACE = Color.parseColor("#FFFFFF")
+        val BG_SUBTLE = Color.parseColor("#F8FAFC")
+        val BG_SEGMENT = Color.parseColor("#E9EEF5")
+        val BORDER_HAIRLINE = Color.parseColor("#E5E9F0")
+        val BORDER_INPUT = Color.parseColor("#CBD5E1")
+
+        val TEXT_PRIMARY = Color.parseColor("#0F172A")
+        val TEXT_BODY = Color.parseColor("#334155")
+        val TEXT_MUTED = Color.parseColor("#64748B")
+
+        val BRAND = Color.parseColor("#2563EB")
+        val BRAND_DARK = Color.parseColor("#1D4ED8")
+        val BRAND_SOFT = Color.parseColor("#EFF6FF")
+        val BRAND_BORDER = Color.parseColor("#BFDBFE")
+
+        val OK_TEXT = Color.parseColor("#047857")
+        val OK_BG = Color.parseColor("#ECFDF5")
+        val OK_BORDER = Color.parseColor("#A7F3D0")
+        val OK_DOT = Color.parseColor("#10B981")
+
+        val WARN_TEXT = Color.parseColor("#B45309")
+        val WARN_BG = Color.parseColor("#FFFBEB")
+        val WARN_BORDER = Color.parseColor("#FDE68A")
+        val WARN_DOT = Color.parseColor("#F59E0B")
+
+        val ERR_TEXT = Color.parseColor("#B91C1C")
+        val ERR_BG = Color.parseColor("#FEF2F2")
+        val ERR_BORDER = Color.parseColor("#FECACA")
+        val ERR_DOT = Color.parseColor("#EF4444")
+
+        val NEUTRAL_TEXT = Color.parseColor("#475569")
+        val NEUTRAL_BG = Color.parseColor("#F1F5F9")
+        val NEUTRAL_BORDER = Color.parseColor("#E2E8F0")
+    }
 
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var stateObserverJob: Job? = null
@@ -88,7 +139,15 @@ class MainActivity : ComponentActivity() {
     private lateinit var notificationWhitelistStore: SharedPrefsNotificationWhitelistStore
     private lateinit var lowRiskWhitelistStore: SharedPrefsLowRiskWhitelistStore
 
+    private lateinit var contentScroll: ScrollView
+    private val tabButtons = mutableMapOf<ConsoleTab, TextView>()
+    private val tabContainers = mutableMapOf<ConsoleTab, LinearLayout>()
+    private var currentTab: ConsoleTab = ConsoleTab.OVERVIEW
+
+    private lateinit var headerStatusPill: TextView
     private lateinit var connectionStatusView: TextView
+    private lateinit var connectionDotView: View
+    private lateinit var connectionPillContainer: LinearLayout
     private lateinit var connectionDetailView: TextView
     private lateinit var handoffCardView: LinearLayout
     private lateinit var handoffInfoView: TextView
@@ -96,11 +155,16 @@ class MainActivity : ComponentActivity() {
     private lateinit var followModeStatusView: TextView
     private lateinit var lastMuseSeenView: TextView
     private lateinit var accessibilityStatusView: TextView
+    private lateinit var accessibilityDotView: View
     private lateinit var notificationListenerStatusView: TextView
+    private lateinit var notificationListenerDotView: View
     private lateinit var shizukuStatusView: TextView
+    private lateinit var shizukuDotView: View
     private lateinit var shizukuErrorView: TextView
     private lateinit var batteryStatusView: TextView
+    private lateinit var batteryDotView: View
     private lateinit var pairingSummaryView: TextView
+    private lateinit var pauseRowContainer: LinearLayout
     private lateinit var pauseSwitch: Switch
     private lateinit var sensitiveConfirmSwitch: Switch
     private lateinit var sensitiveConfirmStatsView: TextView
@@ -262,262 +326,595 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildConsoleView(): View {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#F4F6F8"))
-            isFillViewport = true
-        }
-
-        val root = LinearLayout(this).apply {
+        val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            val pad = dp(16)
-            setPadding(pad, pad, pad, dp(28))
+            setBackgroundColor(Palette.BG_CANVAS)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT,
+            )
         }
 
-        // 标题栏
-        root.addView(
-            TextView(this).apply {
-                text = "WishGhost 执行器控制台"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-                setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#111827"))
-            },
-        )
-        root.addView(
-            TextView(this).apply {
-                text = "零入站监听 · E2EE 双向验签 · 本地黑名单与脱敏 · 写操作强制拦截"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTextColor(Color.parseColor("#4B5563"))
-                setPadding(0, dp(4), 0, dp(12))
-            },
-        )
+        // 顶部固定导航与品牌栏
+        val topChrome = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.BG_CANVAS)
+            setPadding(dp(16), dp(12), dp(16), dp(10))
+        }
 
-        // 0. 密码/验证码主屏交接提示卡片（仅在等待人工填写时展示，绝不代填或读取密码）
-        handoffCardView = createCard("需要您在主屏亲自填写密码/验证码").apply {
+        topChrome.addView(buildBrandHeader())
+        topChrome.addView(buildHandoffCard())
+        topChrome.addView(buildSegmentedBar())
+
+        val divider = View(this).apply {
+            setBackgroundColor(Palette.BORDER_HAIRLINE)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1),
+            )
+        }
+
+        contentScroll = ScrollView(this).apply {
+            setBackgroundColor(Palette.BG_CANVAS)
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+        }
+
+        val pageHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(28))
+        }
+
+        val overviewTab = buildOverviewTab().also { tabContainers[ConsoleTab.OVERVIEW] = it }
+        val permissionsTab = buildPermissionsTab().also { tabContainers[ConsoleTab.PERMISSIONS] = it }
+        val pairingTab = buildPairingTab().also { tabContainers[ConsoleTab.PAIRING] = it }
+        val auditTab = buildAuditTab().also { tabContainers[ConsoleTab.AUDIT] = it }
+
+        pageHost.addView(overviewTab)
+        pageHost.addView(permissionsTab)
+        pageHost.addView(pairingTab)
+        pageHost.addView(auditTab)
+
+        contentScroll.addView(pageHost)
+
+        shell.addView(topChrome)
+        shell.addView(divider)
+        shell.addView(contentScroll)
+
+        ViewCompat.setOnApplyWindowInsetsListener(shell) { view, insets ->
+            val sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(sysBars.left, sysBars.top, sysBars.right, sysBars.bottom)
+            insets
+        }
+
+        selectTab(ConsoleTab.OVERVIEW)
+        return shell
+    }
+
+    private fun buildBrandHeader(): View {
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val logo = ImageView(this).apply {
+            setImageResource(R.drawable.ic_wishghost_logo)
+            contentDescription = "WishGhost"
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
+                marginEnd = dp(10)
+            }
+        }
+
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val titleView = TextView(this).apply {
+            text = "WishGhost"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            letterSpacing = -0.02f
+            maxLines = 1
+            isSingleLine = true
+        }
+
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        }.getOrDefault("")
+        val versionBadge = TextView(this).apply {
+            text = if (versionName.isNotBlank()) "v$versionName" else "控制台"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.BRAND_DARK)
+            maxLines = 1
+            isSingleLine = true
+            background = createPillDrawable(Palette.BRAND_SOFT, Palette.BRAND_BORDER, 8)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+
+        titleRow.addView(titleView)
+        titleRow.addView(versionBadge)
+
+        headerStatusPill = TextView(this).apply {
+            text = "检查中"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            isSingleLine = true
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = createPillDrawable(Palette.NEUTRAL_BG, Palette.NEUTRAL_BORDER, 20)
+            setTextColor(Palette.NEUTRAL_TEXT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(8)
+            }
+            setOnClickListener { selectTab(ConsoleTab.OVERVIEW) }
+        }
+
+        topRow.addView(logo)
+        topRow.addView(titleRow)
+        topRow.addView(headerStatusPill)
+
+        val subtitleView = TextView(this).apply {
+            text = "零入站监听 · E2EE 双向验签 · 本地隐私硬拦截"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Palette.TEXT_MUTED)
+            setPadding(0, dp(6), 0, 0)
+        }
+
+        header.addView(topRow)
+        header.addView(subtitleView)
+        return header
+    }
+
+    private fun buildHandoffCard(): View {
+        handoffCardView = createCard("需要您在主屏亲自填写密码/验证码", accentStroke = Palette.WARN_DOT).apply {
             visibility = View.GONE
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FFFBEB"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(2), Color.parseColor("#D97706"))
+                setColor(Palette.WARN_BG)
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), Palette.WARN_DOT)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(10)
             }
         }
         handoffInfoView = createInfoLine().apply {
-            setTextColor(Color.parseColor("#92400E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(Palette.WARN_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         }
-        handoffResumeBtn = Button(this).apply {
-            text = "已填好，继续"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTypeface(null, Typeface.BOLD)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#059669"))
-                cornerRadius = dp(8).toFloat()
+        handoffResumeBtn = createPrimaryButton("已填好，继续", fillColor = Palette.OK_TEXT) {
+            onHandoffResumeClicked()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
             }
-            val lp = LinearLayout.LayoutParams(
+        }
+        handoffCardView.addView(handoffInfoView)
+        handoffCardView.addView(handoffResumeBtn)
+        return handoffCardView
+    }
+
+    private fun buildSegmentedBar(): View {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                setColor(Palette.BG_SEGMENT)
+                cornerRadius = dp(12).toFloat()
+            }
+            val pad = dp(4)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val tabs = listOf(
+            ConsoleTab.OVERVIEW to "总览",
+            ConsoleTab.PERMISSIONS to "权限",
+            ConsoleTab.PAIRING to "密钥配对",
+            ConsoleTab.AUDIT to "审计日志",
+        )
+
+        tabs.forEach { (tab, label) ->
+            val btn = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+                maxLines = 2
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { selectTab(tab) }
+            }
+            tabButtons[tab] = btn
+            bar.addView(btn)
+        }
+
+        return bar
+    }
+
+    private fun selectTab(tab: ConsoleTab) {
+        currentTab = tab
+        tabContainers.forEach { (key, view) ->
+            view.visibility = if (key == tab) View.VISIBLE else View.GONE
+        }
+        tabButtons.forEach { (key, btn) ->
+            val selected = key == tab
+            btn.setTextColor(if (selected) Palette.BRAND_DARK else Palette.TEXT_MUTED)
+            btn.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            btn.background = if (selected) {
+                GradientDrawable().apply {
+                    setColor(Palette.BG_SURFACE)
+                    cornerRadius = dp(9).toFloat()
+                }
+            } else {
+                null
+            }
+            btn.elevation = if (selected) dp(1).toFloat() else 0f
+        }
+        if (::contentScroll.isInitialized) {
+            contentScroll.post { contentScroll.scrollTo(0, 0) }
+        }
+    }
+
+    private fun buildOverviewTab(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // 1. 实时连接与运行总览卡
+        val heroCard = createCard("运行状态与信道总览")
+
+        val heroBadgesRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        connectionPillContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = createPillDrawable(Palette.NEUTRAL_BG, Palette.NEUTRAL_BORDER, 20)
+            setPadding(dp(10), dp(5), dp(12), dp(5))
+        }
+        connectionDotView = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Palette.TEXT_MUTED)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(6)
+            }
+        }
+        connectionStatusView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+        }
+        connectionPillContainer.addView(connectionDotView)
+        connectionPillContainer.addView(connectionStatusView)
+
+        followModeStatusView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = createPillDrawable(Palette.NEUTRAL_BG, Palette.NEUTRAL_BORDER, 20)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+
+        val connectionPillSlot = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        connectionPillSlot.addView(connectionPillContainer)
+
+        heroBadgesRow.addView(connectionPillSlot)
+        heroBadgesRow.addView(followModeStatusView)
+
+        connectionDetailView = createInfoLine().apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Palette.TEXT_BODY)
+        }
+        lastMuseSeenView = createInfoLine().apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Palette.TEXT_MUTED)
+        }
+
+        pairingSummaryView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Palette.TEXT_BODY)
+            background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
                 topMargin = dp(8)
             }
-            layoutParams = lp
-            setOnClickListener { onHandoffResumeClicked() }
+            setOnClickListener { selectTab(ConsoleTab.PAIRING) }
         }
-        handoffCardView.addView(handoffInfoView)
-        handoffCardView.addView(handoffResumeBtn)
-        root.addView(handoffCardView)
 
-        // 1. 状态与一键停用卡片
-        val statusCard = createCard("运行状态与应急控制")
-        connectionStatusView = createInfoLine().apply {
-            setTypeface(null, Typeface.BOLD)
-        }
-        connectionDetailView = createInfoLine().apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.parseColor("#4B5563"))
-        }
-        followModeStatusView = createInfoLine().apply {
-            setTypeface(null, Typeface.BOLD)
-        }
-        lastMuseSeenView = createInfoLine().apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.parseColor("#4B5563"))
-        }
-        accessibilityStatusView = createInfoLine()
-        notificationListenerStatusView = createInfoLine().apply {
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { openNotificationListenerSettings() }
-        }
-        shizukuStatusView = createInfoLine().apply {
-            setTypeface(null, Typeface.BOLD)
-        }
-        shizukuErrorView = createInfoLine().apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        }
-        batteryStatusView = createInfoLine()
-        pairingSummaryView = createInfoLine()
+        heroCard.addView(heroBadgesRow)
+        heroCard.addView(connectionDetailView)
+        heroCard.addView(lastMuseSeenView)
+        heroCard.addView(pairingSummaryView)
+        container.addView(heroCard)
 
-        val pauseRow = LinearLayout(this).apply {
+        // 2. 2x2 系统能力就绪矩阵（点击直达对应授权页）
+        val matrixCard = createCard("系统能力与权限就绪")
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val a11yTile = createStatusTile("无障碍服务") { openAccessibilitySettings() }
+        accessibilityDotView = a11yTile.dotView
+        accessibilityStatusView = a11yTile.statusView
+
+        val notifTile = createStatusTile("通知监听") { openNotificationListenerSettings() }
+        notificationListenerDotView = notifTile.dotView
+        notificationListenerStatusView = notifTile.statusView
+
+        val shizukuTile = createStatusTile("Shizuku 桥接") { onShizukuAuthClicked() }
+        shizukuDotView = shizukuTile.dotView
+        shizukuStatusView = shizukuTile.statusView
+
+        val batteryTile = createStatusTile("电池保活") { requestBatteryOptimizationExemption() }
+        batteryDotView = batteryTile.dotView
+        batteryStatusView = batteryTile.statusView
+
+        (a11yTile.rootView.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        (shizukuTile.rootView.layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
+        row1.addView(a11yTile.rootView)
+        row1.addView(notifTile.rootView)
+        row2.addView(shizukuTile.rootView)
+        row2.addView(batteryTile.rootView)
+
+        shizukuErrorView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = createPillDrawable(Palette.WARN_BG, Palette.WARN_BORDER, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(10)
+            }
+            visibility = View.GONE
+        }
+
+        val quickActionsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+            }
         }
-        val pauseLabel = TextView(this).apply {
-            text = "一键停用开关（开启后立即断连且拒绝一切任务）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#B91C1C"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val quickStartBtn = createPrimaryButton("启动 / 刷新常驻服务") {
+            startForegroundServiceSafely()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f).apply {
+                marginEnd = dp(8)
+            }
         }
-        pauseSwitch = Switch(this).apply {
+        val managePermsBtn = createSecondaryButton("权限与白名单 ›") {
+            selectTab(ConsoleTab.PERMISSIONS)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
+        }
+        quickActionsRow.addView(quickStartBtn)
+        quickActionsRow.addView(managePermsBtn)
+
+        matrixCard.addView(row1)
+        matrixCard.addView(row2)
+        matrixCard.addView(shizukuErrorView)
+        matrixCard.addView(quickActionsRow)
+        container.addView(matrixCard)
+
+        // 3. 应急控制与安全护栏开关卡
+        val controlCard = createCard("应急控制与安全护栏")
+
+        pauseRowContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        val pauseTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
+        }
+        pauseTextCol.addView(
+            TextView(this).apply {
+                text = "一键停用开关"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Palette.ERR_TEXT)
+            },
+        )
+        pauseTextCol.addView(
+            TextView(this).apply {
+                text = "开启后立即断开连接并拒绝一切远端任务"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Palette.TEXT_MUTED)
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        pauseSwitch = createStyledSwitch(Palette.ERR_DOT).apply {
             setOnCheckedChangeListener { _, isChecked ->
                 if (suppressPauseListener) return@setOnCheckedChangeListener
                 onPauseToggled(isChecked)
             }
         }
-        pauseRow.addView(pauseLabel)
-        pauseRow.addView(pauseSwitch)
+        pauseRowContainer.addView(pauseTextCol)
+        pauseRowContainer.addView(pauseSwitch)
 
-        val sensitiveConfirmRow = LinearLayout(this).apply {
+        val confirmRowContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(2))
+            background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
-        val sensitiveConfirmLabel = TextView(this).apply {
-            text = "敏感词本地确认弹窗（默认开，仅本机手动可关，远端不可关闭）"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#B45309"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val confirmTextCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(10)
+            }
         }
-        sensitiveConfirmSwitch = Switch(this).apply {
+        confirmTextCol.addView(
+            TextView(this).apply {
+                text = "敏感词本地确认弹窗"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Palette.TEXT_PRIMARY)
+            },
+        )
+        confirmTextCol.addView(
+            TextView(this).apply {
+                text = "默认开启，仅本机手动可关，远端不可关闭"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Palette.TEXT_MUTED)
+                setPadding(0, dp(2), 0, 0)
+            },
+        )
+        sensitiveConfirmSwitch = createStyledSwitch(Palette.BRAND).apply {
             isChecked = true
             setOnCheckedChangeListener { _, isChecked ->
                 if (suppressSensitiveConfirmListener) return@setOnCheckedChangeListener
                 onSensitiveConfirmToggled(isChecked)
             }
         }
-        sensitiveConfirmRow.addView(sensitiveConfirmLabel)
-        sensitiveConfirmRow.addView(sensitiveConfirmSwitch)
-        sensitiveConfirmStatsView = createInfoLine().apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#4B5563"))
+        confirmRowContainer.addView(confirmTextCol)
+        confirmRowContainer.addView(sensitiveConfirmSwitch)
+
+        sensitiveConfirmStatsView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Palette.TEXT_MUTED)
+            setPadding(dp(2), dp(8), dp(2), 0)
         }
 
-        statusCard.addView(connectionStatusView)
-        statusCard.addView(connectionDetailView)
-        statusCard.addView(followModeStatusView)
-        statusCard.addView(lastMuseSeenView)
-        statusCard.addView(accessibilityStatusView)
-        statusCard.addView(notificationListenerStatusView)
-        statusCard.addView(shizukuStatusView)
-        statusCard.addView(shizukuErrorView)
-        statusCard.addView(batteryStatusView)
-        statusCard.addView(pairingSummaryView)
-        statusCard.addView(pauseRow)
-        statusCard.addView(sensitiveConfirmRow)
-        statusCard.addView(sensitiveConfirmStatsView)
-        root.addView(statusCard)
+        controlCard.addView(pauseRowContainer)
+        controlCard.addView(confirmRowContainer)
+        controlCard.addView(sensitiveConfirmStatsView)
+        container.addView(controlCard)
 
-        // 2. 本机公钥卡片（Android Keystore，供配对复制）
-        val keyCard = createCard("本机公钥（Android Keystore，供大脑端配对）")
-        phoneKeyStorageView = createInfoLine()
-        phoneSignPubKeyView = createMonospaceInfoLine()
-        phoneEcdhPubKeyView = createMonospaceInfoLine()
+        return container
+    }
 
-        val copyJsonBtn = createActionButton("复制配对公钥 JSON（SPKI Base64）") {
-            copyPhoneKeysJsonToClipboard()
+    private fun buildPermissionsTab(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        val pemRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val copySignPemBtn = createActionButton("复制签名 PEM") {
-            copyTextToClipboard("phone_sign_pubkey_pem", cachedSignPubPem, "已复制手机签名公钥 (PEM)")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-                topMargin = dp(6)
-            }
-        }
-        val copyEcdhPemBtn = createActionButton("复制协商 PEM") {
-            copyTextToClipboard("phone_ecdh_pubkey_pem", cachedEcdhPubPem, "已复制手机协商公钥 (PEM)")
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                topMargin = dp(6)
-            }
-        }
-        pemRow.addView(copySignPemBtn)
-        pemRow.addView(copyEcdhPemBtn)
 
-        keyCard.addView(phoneKeyStorageView)
-        keyCard.addView(phoneSignPubKeyView)
-        keyCard.addView(phoneEcdhPubKeyView)
-        keyCard.addView(copyJsonBtn)
-        keyCard.addView(pemRow)
-        root.addView(keyCard)
-
-        // 3. 系统权限与设置快捷入口卡片
-        val systemCard = createCard("系统权限与常驻服务")
-        val accessibilityBtn = createActionButton("打开无障碍服务设置") {
-            openAccessibilitySettings()
-        }
-        notificationAccessBtn = createActionButton("打开通知访问权限设置（需手动授权）") {
+        // 1. 系统权限与常驻服务
+        val systemCard = createCard("系统权限与服务调度")
+        systemCard.addView(
+            createSecondaryButton("打开无障碍服务设置") {
+                openAccessibilitySettings()
+            },
+        )
+        notificationAccessBtn = createSecondaryButton("通知访问权限设置") {
             openNotificationListenerSettings()
         }
-        shizukuAuthBtn = createActionButton("申请 Shizuku 授权 / 刷新状态") {
+        shizukuAuthBtn = createSecondaryButton("申请 Shizuku 授权 / 刷新状态") {
             onShizukuAuthClicked()
         }
-        val shizukuBindTestBtn = createActionButton("测试绑定 Shizuku UserService（骨架）") {
+        val shizukuBindTestBtn = createSecondaryButton("测试绑定 Shizuku UserService（骨架）") {
             onShizukuBindTestClicked()
         }
-        val batteryBtn = createActionButton("申请电池优化豁免") {
+        val batteryBtn = createSecondaryButton("申请电池优化豁免") {
             requestBatteryOptimizationExemption()
         }
-        val serviceBtn = createActionButton("启动 / 刷新常驻连接服务") {
+        val serviceBtn = createPrimaryButton("启动 / 刷新常驻连接服务") {
             startForegroundServiceSafely()
         }
-        systemCard.addView(accessibilityBtn)
+
         systemCard.addView(notificationAccessBtn)
         systemCard.addView(shizukuAuthBtn)
         systemCard.addView(shizukuBindTestBtn)
         systemCard.addView(batteryBtn)
         systemCard.addView(serviceBtn)
-        root.addView(systemCard)
+        container.addView(systemCard)
 
-        // 3.5 通知监听白名单查看与管理卡片
+        // 2. 通知监听白名单
         val notifWhitelistCard = createCard("通知监听白名单（默认含 Gemini）")
         notificationWhitelistSummaryView = createInfoLine().apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.parseColor("#4B5563"))
+            setTextColor(Palette.TEXT_MUTED)
         }
         notificationWhitelistListView = createMonospaceInfoLine()
-        notificationWhitelistInput = EditText(this).apply {
-            hint = "输入可配置白名单包名（如 com.example.app），黑名单包永久拒绝"
-            setSingleLine(true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setBackgroundColor(Color.parseColor("#F9FAFB"))
-            val p = dp(10)
-            setPadding(p, p, p, p)
-        }
+        notificationWhitelistInput = createStyledInput(
+            hintText = "输入应用包名（如 com.example.app）",
+            singleLine = true,
+        )
         val whitelistBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
         }
-        val addWhitelistBtn = createActionButton("添加包名") {
+        val addWhitelistBtn = createPrimaryButton("添加") {
             onAddNotificationWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        val removeWhitelistBtn = createActionButton("移除包名") {
+        val removeWhitelistBtn = createSecondaryButton("移除") {
             onRemoveNotificationWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        val resetWhitelistBtn = createActionButton("恢复默认") {
+        val resetWhitelistBtn = createSecondaryButton("恢复默认") {
             onResetNotificationWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -530,43 +927,39 @@ class MainActivity : ComponentActivity() {
         notifWhitelistCard.addView(notificationWhitelistListView)
         notifWhitelistCard.addView(notificationWhitelistInput)
         notifWhitelistCard.addView(whitelistBtnRow)
-        root.addView(notifWhitelistCard)
+        container.addView(notifWhitelistCard)
 
-        // 3.6 敏感词确认低风险应用白名单与会话授权管理卡片
-        val lowRiskCard = createCard("敏感确认低风险白名单（免弹窗，默认含 Gemini/计算器/便签）")
+        // 3. 敏感确认低风险白名单
+        val lowRiskCard = createCard("低风险免弹窗白名单（默认含 Gemini/计算器/便签）")
         lowRiskWhitelistSummaryView = createInfoLine().apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.parseColor("#4B5563"))
+            setTextColor(Palette.TEXT_MUTED)
         }
         lowRiskWhitelistListView = createMonospaceInfoLine()
-        lowRiskWhitelistInput = EditText(this).apply {
-            hint = "输入低风险应用包名（如 com.example.notes），黑名单与硬拒绝永不豁免"
-            setSingleLine(true)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setBackgroundColor(Color.parseColor("#F9FAFB"))
-            val p = dp(10)
-            setPadding(p, p, p, p)
-        }
+        lowRiskWhitelistInput = createStyledInput(
+            hintText = "输入低风险应用包名（黑名单永不豁免）",
+            singleLine = true,
+        )
         val lowRiskBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, 0)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
         }
-        val addLowRiskBtn = createActionButton("添加包名") {
+        val addLowRiskBtn = createPrimaryButton("添加") {
             onAddLowRiskWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        val removeLowRiskBtn = createActionButton("移除包名") {
+        val removeLowRiskBtn = createSecondaryButton("移除") {
             onRemoveLowRiskWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(6)
             }
         }
-        val resetLowRiskBtn = createActionButton("恢复默认") {
+        val resetLowRiskBtn = createSecondaryButton("恢复默认") {
             onResetLowRiskWhitelistClicked()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -574,7 +967,7 @@ class MainActivity : ComponentActivity() {
         lowRiskBtnRow.addView(addLowRiskBtn)
         lowRiskBtnRow.addView(removeLowRiskBtn)
         lowRiskBtnRow.addView(resetLowRiskBtn)
-        val clearSessionsBtn = createActionButton("清除当前全部会话级免弹授权") {
+        val clearSessionsBtn = createDangerOutlineButton("清除当前全部会话级免弹授权") {
             onClearSensitiveSessionsClicked()
         }
 
@@ -583,38 +976,85 @@ class MainActivity : ComponentActivity() {
         lowRiskCard.addView(lowRiskWhitelistInput)
         lowRiskCard.addView(lowRiskBtnRow)
         lowRiskCard.addView(clearSessionsBtn)
-        root.addView(lowRiskCard)
+        container.addView(lowRiskCard)
 
-        // 4. 配对配置 JSON 导入卡片
-        val pairingCard = createCard("配对配置导入（保存后自动建立 WSS 连接）")
-        pairingJsonInput = EditText(this).apply {
-            hint = """粘贴配对 JSON（支持可选 brain_ecdh_pubkey、sender_id/brain_id、tls_ca_pem）：
-{"relay_url":"wss://relay.example.com:8443/v1/ws","device_id":"YOUR_DEVICE_ID","device_token":"<token>","brain_sign_pubkey":"<P256_SPKI_B64>"}"""
-            minLines = 4
-            maxLines = 8
-            gravity = Gravity.TOP or Gravity.START
+        return container
+    }
+
+    private fun buildPairingTab(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // 1. 本机公钥卡片
+        val keyCard = createCard("本机公钥（Android Keystore）")
+        phoneKeyStorageView = createInfoLine().apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setBackgroundColor(Color.parseColor("#F9FAFB"))
-            val p = dp(10)
-            setPadding(p, p, p, p)
+            setTextColor(Palette.BRAND_DARK)
+            setTypeface(null, Typeface.BOLD)
+        }
+        phoneSignPubKeyView = createMonospaceInfoLine()
+        phoneEcdhPubKeyView = createMonospaceInfoLine()
+
+        val copyJsonBtn = createPrimaryButton("复制配对公钥 JSON（SPKI Base64）") {
+            copyPhoneKeysJsonToClipboard()
+        }
+        val pemRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val copySignPemBtn = createSecondaryButton("复制签名 PEM") {
+            copyTextToClipboard("phone_sign_pubkey_pem", cachedSignPubPem, "已复制手机签名公钥 (PEM)")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val copyEcdhPemBtn = createSecondaryButton("复制协商 PEM") {
+            copyTextToClipboard("phone_ecdh_pubkey_pem", cachedEcdhPubPem, "已复制手机协商公钥 (PEM)")
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        pemRow.addView(copySignPemBtn)
+        pemRow.addView(copyEcdhPemBtn)
+
+        keyCard.addView(phoneKeyStorageView)
+        keyCard.addView(phoneSignPubKeyView)
+        keyCard.addView(phoneEcdhPubKeyView)
+        keyCard.addView(copyJsonBtn)
+        keyCard.addView(pemRow)
+        container.addView(keyCard)
+
+        // 2. 配对配置导入卡片
+        val pairingCard = createCard("配对配置导入（保存后自动建立 WSS 连接）")
+        pairingJsonInput = createStyledInput(
+            hintText = """粘贴配对 JSON（支持可选 brain_ecdh_pubkey、sender_id/brain_id、tls_ca_pem）：
+{"relay_url":"wss://relay.example.com:8443/v1/ws","device_id":"YOUR_DEVICE_ID","device_token":"<token>","brain_sign_pubkey":"<P256_SPKI_B64>"}""",
+            singleLine = false,
+        ).apply {
+            minLines = 5
+            maxLines = 9
+            gravity = Gravity.TOP or Gravity.START
+            typeface = Typeface.MONOSPACE
         }
         pairingFeedbackView = TextView(this).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTextColor(Color.parseColor("#374151"))
-            setPadding(0, dp(6), 0, dp(6))
+            setTextColor(Palette.TEXT_BODY)
+            setPadding(dp(2), dp(8), dp(2), dp(8))
         }
         val pairingBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        val importBtn = createActionButton("校验保存并连接") {
+        val importBtn = createPrimaryButton("校验保存并连接") {
             importPairingConfig()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
             }
         }
-        val clearBtn = createActionButton("清除配对并断开") {
+        val clearBtn = createDangerOutlineButton("清除配对并断开") {
             clearPairingConfig()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -625,33 +1065,47 @@ class MainActivity : ComponentActivity() {
         pairingCard.addView(pairingJsonInput)
         pairingCard.addView(pairingFeedbackView)
         pairingCard.addView(pairingBtnRow)
-        root.addView(pairingCard)
+        container.addView(pairingCard)
 
-        // 5. 哈希链审计日志卡片
+        return container
+    }
+
+    private fun buildAuditTab(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
         val auditCard = createCard("本地哈希链审计日志（最近 20 条）")
-        auditSummaryView = createInfoLine()
+        auditSummaryView = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_BODY)
+            background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
         val auditBtnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(10))
         }
-        val refreshAuditBtn = createActionButton("刷新") {
+        val refreshAuditBtn = createSecondaryButton("刷新") {
             refreshAuditSection()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f).apply {
                 marginEnd = dp(6)
             }
         }
-        val verifyChainBtn = createActionButton("校验链完整性") {
+        val verifyChainBtn = createPrimaryButton("校验链完整性") {
             verifyAuditChain()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
                 marginEnd = dp(6)
             }
         }
-        val copyJsonlBtn = createActionButton("复制 JSONL") {
+        val copyJsonlBtn = createSecondaryButton("复制 JSONL") {
             copyAuditJsonlToClipboard()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
         }
         auditBtnRow.addView(refreshAuditBtn)
         auditBtnRow.addView(verifyChainBtn)
@@ -663,10 +1117,9 @@ class MainActivity : ComponentActivity() {
         auditCard.addView(auditSummaryView)
         auditCard.addView(auditBtnRow)
         auditCard.addView(auditListContainer)
-        root.addView(auditCard)
+        container.addView(auditCard)
 
-        scroll.addView(root)
-        return scroll
+        return container
     }
 
     private fun copyPhoneKeysJsonToClipboard() {
@@ -744,7 +1197,7 @@ class MainActivity : ComponentActivity() {
         when (val parsed = PairingConfigParser.parseAndValidate(raw)) {
             is PairingParseResult.Invalid -> {
                 val msg = "校验失败：\n• " + parsed.errors.joinToString("\n• ")
-                pairingFeedbackView.setTextColor(Color.parseColor("#B91C1C"))
+                pairingFeedbackView.setTextColor(Palette.ERR_TEXT)
                 pairingFeedbackView.text = msg
                 auditStore.append(
                     taskId = "local-pairing",
@@ -760,7 +1213,7 @@ class MainActivity : ComponentActivity() {
                 }.onSuccess {
                     pairingJsonInput.setText("")
                     val paused = configStore.isPaused()
-                    pairingFeedbackView.setTextColor(Color.parseColor("#047857"))
+                    pairingFeedbackView.setTextColor(Palette.OK_TEXT)
                     pairingFeedbackView.text = if (paused) {
                         "已通过 Keystore AES-256-GCM 加密保存（当前处于一键停用状态，恢复启用后自动连接）"
                     } else {
@@ -775,7 +1228,7 @@ class MainActivity : ComponentActivity() {
                     )
                     runCatching { ExecutorForegroundService.reloadConfig(this) }
                 }.onFailure { err ->
-                    pairingFeedbackView.setTextColor(Color.parseColor("#B91C1C"))
+                    pairingFeedbackView.setTextColor(Palette.ERR_TEXT)
                     pairingFeedbackView.text = "加密存储失败：${err.message ?: err.javaClass.simpleName}"
                 }
             }
@@ -787,7 +1240,7 @@ class MainActivity : ComponentActivity() {
         configStore.clear()
         ExecutorRuntimeState.relayTransportHook?.stop("config_cleared")
         runCatching { ExecutorForegroundService.reloadConfig(this) }
-        pairingFeedbackView.setTextColor(Color.parseColor("#374151"))
+        pairingFeedbackView.setTextColor(Palette.TEXT_BODY)
         pairingFeedbackView.text = "已清除本地配对配置并断开中继连接"
         auditStore.append(
             taskId = "local-pairing",
@@ -808,7 +1261,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openNotificationListenerSettings() {
-        // 严格遵守手动授权原则：仅跳转到系统「通知使用权」设置页，由用户手动开启，绝不代点
         runCatching {
             startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
         }.onFailure {
@@ -1133,6 +1585,12 @@ class MainActivity : ComponentActivity() {
         pauseSwitch.isChecked = paused
         suppressPauseListener = false
 
+        pauseRowContainer.background = if (paused) {
+            createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 12)
+        } else {
+            createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        }
+
         val confirmEnabled = ExecutorRuntimeState.sensitiveConfirmEnabled.value
         suppressSensitiveConfirmListener = true
         sensitiveConfirmSwitch.isChecked = confirmEnabled
@@ -1140,77 +1598,129 @@ class MainActivity : ComponentActivity() {
         val confirmStats = SensitiveConfirmationGate.defaultAuditTracker.snapshot()
         val activeSessionGrants = SensitiveConfirmationGate.defaultSessionGrantManager.activeGrantCount()
         sensitiveConfirmStatsView.text =
-            "敏感确认统计：请求 ${confirmStats.requestedCount} | 确认 ${confirmStats.approvedCount} | 白名单免弹 ${confirmStats.whitelistedBypassCount} | 会话免弹 ${confirmStats.sessionGrantBypassCount} | 拒绝 ${confirmStats.deniedCount} | 超时 ${confirmStats.timeoutCount} | 不可用 ${confirmStats.unavailableCount} | 活跃会话授权 $activeSessionGrants"
+            "统计：请求 ${confirmStats.requestedCount} · 确认 ${confirmStats.approvedCount} · 白名单 ${confirmStats.whitelistedBypassCount} · 会话 ${confirmStats.sessionGrantBypassCount} · 拒绝 ${confirmStats.deniedCount} · 超时 ${confirmStats.timeoutCount} · 活跃授权 $activeSessionGrants"
 
-        connectionStatusView.text = "连接状态：${ExecutorRuntimeState.connectionState.value.displayNameZh}"
-        connectionDetailView.text = "连接详情：${ExecutorRuntimeState.connectionDetail.value}"
+        val connState = ExecutorRuntimeState.connectionState.value
+        connectionStatusView.text = connState.displayNameZh
+        connectionDetailView.text = ExecutorRuntimeState.connectionDetail.value
+
+        val (connBg, connBorder, connText, connDot) = when {
+            paused -> QuadTone(Palette.ERR_BG, Palette.ERR_BORDER, Palette.ERR_TEXT, Palette.ERR_DOT)
+            connState == ConnectionState.CONNECTED -> QuadTone(Palette.OK_BG, Palette.OK_BORDER, Palette.OK_TEXT, Palette.OK_DOT)
+            connState == ConnectionState.HIBERNATING_SCREEN_OFF -> QuadTone(Palette.WARN_BG, Palette.WARN_BORDER, Palette.WARN_TEXT, Palette.WARN_DOT)
+            connState == ConnectionState.CONNECTING -> QuadTone(Palette.BRAND_SOFT, Palette.BRAND_BORDER, Palette.BRAND_DARK, Palette.BRAND)
+            else -> QuadTone(Palette.NEUTRAL_BG, Palette.NEUTRAL_BORDER, Palette.NEUTRAL_TEXT, Palette.TEXT_MUTED)
+        }
+        connectionPillContainer.background = createPillDrawable(connBg, connBorder, 20)
+        connectionStatusView.setTextColor(connText)
+        (connectionDotView.background as? GradientDrawable)?.setColor(connDot)
+
+        headerStatusPill.text = shortConnectionLabel(paused, connState)
+        headerStatusPill.background = createPillDrawable(connBg, connBorder, 20)
+        headerStatusPill.setTextColor(connText)
 
         val followState = if (paused) FollowModeState.PAUSED else ExecutorRuntimeState.followModeState.value
-        followModeStatusView.text = "跟随模式：${followState.displayNameZh}（跟随 ${FollowModePolicy.MUSE_PACKAGE_NAME}）"
-        followModeStatusView.setTextColor(
-            when (followState) {
-                FollowModeState.STANDBY -> Color.parseColor("#047857")
-                FollowModeState.SLEEPING -> Color.parseColor("#B45309")
-                FollowModeState.PAUSED -> Color.parseColor("#B91C1C")
-            },
-        )
-        lastMuseSeenView.text = "上次见到跟随应用：${formatLastMuseSeen(ExecutorRuntimeState.lastMuseSeenMs.value)}"
+        followModeStatusView.text = "跟随：${followState.displayNameZh}"
+        when (followState) {
+            FollowModeState.STANDBY -> {
+                followModeStatusView.background = createPillDrawable(Palette.OK_BG, Palette.OK_BORDER, 20)
+                followModeStatusView.setTextColor(Palette.OK_TEXT)
+            }
+            FollowModeState.SLEEPING -> {
+                followModeStatusView.background = createPillDrawable(Palette.WARN_BG, Palette.WARN_BORDER, 20)
+                followModeStatusView.setTextColor(Palette.WARN_TEXT)
+            }
+            FollowModeState.PAUSED -> {
+                followModeStatusView.background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 20)
+                followModeStatusView.setTextColor(Palette.ERR_TEXT)
+            }
+        }
+        lastMuseSeenView.text = "跟随目标（${FollowModePolicy.MUSE_PACKAGE_NAME}）最近活跃：${formatLastMuseSeen(ExecutorRuntimeState.lastMuseSeenMs.value)}"
 
         val a11yEnabled = isAccessibilityServiceEnabled()
         val a11yBound = ExecutorRuntimeState.accessibilityConnected.value
-        accessibilityStatusView.text = when {
-            a11yEnabled && a11yBound -> "无障碍服务：已启用且已绑定（只读模式）"
-            a11yEnabled -> "无障碍服务：系统已启用（等待绑定）"
-            else -> "无障碍服务：未启用"
+        when {
+            a11yEnabled && a11yBound -> {
+                accessibilityStatusView.text = "已启用且已绑定"
+                accessibilityStatusView.setTextColor(Palette.OK_TEXT)
+                setDotColor(accessibilityDotView, Palette.OK_DOT)
+            }
+            a11yEnabled -> {
+                accessibilityStatusView.text = "已启用（等待绑定）"
+                accessibilityStatusView.setTextColor(Palette.WARN_TEXT)
+                setDotColor(accessibilityDotView, Palette.WARN_DOT)
+            }
+            else -> {
+                accessibilityStatusView.text = "未启用（点击开启）"
+                accessibilityStatusView.setTextColor(Palette.ERR_TEXT)
+                setDotColor(accessibilityDotView, Palette.ERR_DOT)
+            }
         }
 
         val notifSnapshot = NotificationListenerStatusHelper.buildStatusSnapshot(this, notificationWhitelistStore)
-        notificationListenerStatusView.text = when (notifSnapshot.status) {
-            NotificationListenerStatus.CONNECTED -> "通知访问权限：已授权（服务已绑定，白名单 ${notifSnapshot.whitelistCount} 项）"
-            NotificationListenerStatus.AUTHORIZED_UNBOUND -> "通知访问权限：已授权（等待系统绑定，点击可查看设置）"
-            NotificationListenerStatus.UNAUTHORIZED -> "通知访问权限：未授权（点击前往系统设置手动开启）"
+        when (notifSnapshot.status) {
+            NotificationListenerStatus.CONNECTED -> {
+                notificationListenerStatusView.text = "已绑定（白名单 ${notifSnapshot.whitelistCount} 项）"
+                notificationListenerStatusView.setTextColor(Palette.OK_TEXT)
+                setDotColor(notificationListenerDotView, Palette.OK_DOT)
+            }
+            NotificationListenerStatus.AUTHORIZED_UNBOUND -> {
+                notificationListenerStatusView.text = "已授权（等待绑定）"
+                notificationListenerStatusView.setTextColor(Palette.WARN_TEXT)
+                setDotColor(notificationListenerDotView, Palette.WARN_DOT)
+            }
+            NotificationListenerStatus.UNAUTHORIZED -> {
+                notificationListenerStatusView.text = "未授权（点击开启）"
+                notificationListenerStatusView.setTextColor(Palette.ERR_TEXT)
+                setDotColor(notificationListenerDotView, Palette.ERR_DOT)
+            }
         }
-        notificationListenerStatusView.setTextColor(
-            when (notifSnapshot.status) {
-                NotificationListenerStatus.CONNECTED -> Color.parseColor("#047857")
-                NotificationListenerStatus.AUTHORIZED_UNBOUND -> Color.parseColor("#B45309")
-                NotificationListenerStatus.UNAUTHORIZED -> Color.parseColor("#B91C1C")
-            },
-        )
         if (::notificationAccessBtn.isInitialized) {
             notificationAccessBtn.text = if (notifSnapshot.authorized) {
-                "通知访问权限：已授权（点击打开系统设置）"
+                "通知访问权限：已授权（点此设置）"
             } else {
-                "通知访问权限：未授权（点击前往系统设置手动开启）"
+                "通知访问权限：未授权（点此开启）"
             }
         }
 
         val shizukuSnapshot = ShizukuManager.state.value
-        shizukuStatusView.text = when (shizukuSnapshot.status) {
-            ShizukuStatus.NOT_INSTALLED -> "Shizuku 状态：未安装（not_installed）"
-            ShizukuStatus.NOT_RUNNING -> "Shizuku 状态：未运行 / 已掉线（not_running）"
-            ShizukuStatus.UNAUTHORIZED -> "Shizuku 状态：未授权（unauthorized）"
-            ShizukuStatus.READY ->
-                "Shizuku 状态：已就绪（ready | UserService：${shizukuSnapshot.userServiceBindState.displayNameZh}）"
+        when (shizukuSnapshot.status) {
+            ShizukuStatus.READY -> {
+                shizukuStatusView.text = "已就绪 · ${shizukuSnapshot.userServiceBindState.displayNameZh}"
+                shizukuStatusView.setTextColor(Palette.OK_TEXT)
+                setDotColor(shizukuDotView, Palette.OK_DOT)
+            }
+            ShizukuStatus.UNAUTHORIZED -> {
+                shizukuStatusView.text = "未授权（点击授权）"
+                shizukuStatusView.setTextColor(Palette.WARN_TEXT)
+                setDotColor(shizukuDotView, Palette.WARN_DOT)
+            }
+            ShizukuStatus.NOT_INSTALLED -> {
+                shizukuStatusView.text = "未安装"
+                shizukuStatusView.setTextColor(Palette.ERR_TEXT)
+                setDotColor(shizukuDotView, Palette.ERR_DOT)
+            }
+            ShizukuStatus.NOT_RUNNING -> {
+                shizukuStatusView.text = "未运行 / 已掉线"
+                shizukuStatusView.setTextColor(Palette.ERR_TEXT)
+                setDotColor(shizukuDotView, Palette.ERR_DOT)
+            }
         }
-        shizukuStatusView.setTextColor(
-            when (shizukuSnapshot.status) {
-                ShizukuStatus.READY -> Color.parseColor("#047857")
-                ShizukuStatus.UNAUTHORIZED -> Color.parseColor("#B45309")
-                ShizukuStatus.NOT_INSTALLED, ShizukuStatus.NOT_RUNNING -> Color.parseColor("#B91C1C")
-            },
-        )
+
         if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank()) {
             shizukuErrorView.visibility = View.VISIBLE
             shizukuErrorView.text = "Shizuku 报错 [${shizukuSnapshot.lastErrorCode ?: ErrorCodes.ERR_SHIZUKU_INACTIVE}]：${shizukuSnapshot.lastErrorMessage}"
-            shizukuErrorView.setTextColor(Color.parseColor("#B91C1C"))
+            shizukuErrorView.background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 10)
+            shizukuErrorView.setTextColor(Palette.ERR_TEXT)
         } else if (shizukuSnapshot.status != ShizukuStatus.READY) {
             shizukuErrorView.visibility = View.VISIBLE
-            shizukuErrorView.text = "Shizuku 限制：${ShizukuStatusResolver.buildInactiveMessage(shizukuSnapshot.status, "虚拟屏操作")}"
-            shizukuErrorView.setTextColor(Color.parseColor("#B45309"))
+            shizukuErrorView.text = "Shizuku 提示：${ShizukuStatusResolver.buildInactiveMessage(shizukuSnapshot.status, "虚拟屏操作")}"
+            shizukuErrorView.background = createPillDrawable(Palette.WARN_BG, Palette.WARN_BORDER, 10)
+            shizukuErrorView.setTextColor(Palette.WARN_TEXT)
         } else {
             shizukuErrorView.visibility = View.GONE
         }
+
         if (::shizukuAuthBtn.isInitialized) {
             shizukuAuthBtn.text = when (shizukuSnapshot.status) {
                 ShizukuStatus.NOT_INSTALLED -> "检测 Shizuku 状态（未安装）"
@@ -1226,17 +1736,21 @@ class MainActivity : ComponentActivity() {
 
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val ignoringBattery = pm.isIgnoringBatteryOptimizations(packageName)
-        batteryStatusView.text = if (ignoringBattery) {
-            "电池优化豁免：已豁免（后台保活就绪）"
+        if (ignoringBattery) {
+            batteryStatusView.text = "已豁免（保活就绪）"
+            batteryStatusView.setTextColor(Palette.OK_TEXT)
+            setDotColor(batteryDotView, Palette.OK_DOT)
         } else {
-            "电池优化豁免：未豁免（建议开启）"
+            batteryStatusView.text = "未豁免（建议开启）"
+            batteryStatusView.setTextColor(Palette.WARN_TEXT)
+            setDotColor(batteryDotView, Palette.WARN_DOT)
         }
 
         val savedConfig = configStore.load()
         pairingSummaryView.text = if (savedConfig != null) {
-            "当前配对：${savedConfig.safeDisplaySummary()}"
+            "当前配对：${savedConfig.safeDisplaySummary()}  ›"
         } else {
-            "当前配对：尚未导入配对配置"
+            "当前配对：尚未导入配对配置（点击前往导入）  ›"
         }
 
         refreshNotificationWhitelistSection()
@@ -1247,13 +1761,13 @@ class MainActivity : ComponentActivity() {
     private fun refreshLowRiskWhitelistSection() {
         val whitelist = lowRiskWhitelistStore.getWhitelist()
         lowRiskWhitelistSummaryView.text =
-            "白名单应用内触发 Tier 2 敏感词（如发送/删除）直接免弹窗放行并写审计日志（当前 ${whitelist.size} 项）；微信/短信/邮件保留弹窗；付款/银行/钱包/密码/验证码/账号安全与黑名单永远硬拒绝。"
+            "白名单应用内触发 Tier 2 敏感词（如发送/删除）免弹窗放行并记审计日志（当前 ${whitelist.size} 项）；微信/短信/邮件保留弹窗；付款/银行/钱包/密码/验证码/账号安全与黑名单永远硬拒绝。"
         lowRiskWhitelistListView.text = if (whitelist.isEmpty()) {
             "（低风险白名单为空，所有敏感词动作均需弹窗确认）"
         } else {
             whitelist.joinToString("\n") { pkg ->
                 val label = LowRiskConfirmWhitelistPolicy.DEFAULT_PACKAGE_LABELS[pkg]
-                if (label != null) "• $pkg（$label）" else "• $pkg"
+                if (label != null) "• $pkg  ($label)" else "• $pkg"
             }
         }
     }
@@ -1266,10 +1780,12 @@ class MainActivity : ComponentActivity() {
             "（白名单为空，当前不会采集任何通知）"
         } else {
             whitelist.joinToString("\n") { pkg ->
-                if (pkg.equals(NotificationFilterPolicy.GEMINI_PACKAGE_NAME, ignoreCase = true)) {
-                    "• $pkg（Gemini / Google 默认）"
-                } else {
-                    "• $pkg"
+                when {
+                    pkg.equals(NotificationFilterPolicy.GEMINI_PACKAGE_NAME, ignoreCase = true) ->
+                        "• $pkg  (Gemini / Google 默认)"
+                    pkg.equals(NotificationFilterPolicy.DOUBAO_PACKAGE_NAME, ignoreCase = true) ->
+                        "• $pkg  (豆包默认)"
+                    else -> "• $pkg"
                 }
             }
         }
@@ -1278,10 +1794,14 @@ class MainActivity : ComponentActivity() {
     private fun refreshAuditSection() {
         val entries = auditStore.recent(limit = 20)
         val integrity = auditStore.verifyIntegrity()
-        auditSummaryView.text = if (integrity.valid) {
-            "链状态：完整（共 ${integrity.checkedCount} 条，展示最近 ${entries.size} 条）"
+        if (integrity.valid) {
+            auditSummaryView.text = "哈希链完整 · 共 ${integrity.checkedCount} 条记录（展示最近 ${entries.size} 条）"
+            auditSummaryView.background = createPillDrawable(Palette.OK_BG, Palette.OK_BORDER, 10)
+            auditSummaryView.setTextColor(Palette.OK_TEXT)
         } else {
-            "链状态：异常（${integrity.reason}）"
+            auditSummaryView.text = "哈希链异常 · ${integrity.reason}"
+            auditSummaryView.background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 10)
+            auditSummaryView.setTextColor(Palette.ERR_TEXT)
         }
 
         auditListContainer.removeAllViews()
@@ -1290,7 +1810,8 @@ class MainActivity : ComponentActivity() {
                 TextView(this).apply {
                     text = "暂无审计记录。切换停用开关、导入配对或执行远端任务后将自动写入哈希链。"
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                    setTextColor(Color.parseColor("#6B7280"))
+                    setTextColor(Palette.TEXT_MUTED)
+                    setPadding(dp(2), dp(6), dp(2), dp(6))
                 },
             )
             return
@@ -1305,20 +1826,68 @@ class MainActivity : ComponentActivity() {
     private fun buildAuditRow(entry: AuditEntry, formatter: SimpleDateFormat): View {
         val ts = formatter.format(Date(entry.timestampSec * 1000L))
         val hashPrefix = entry.entryHash.take(8)
-        return TextView(this).apply {
-            text = "[$ts] ${entry.action} -> ${entry.resultCode} (脱敏:${entry.redactedCount} | #$hashPrefix)\n${entry.summary}"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(Color.parseColor("#1F2937"))
-            setBackgroundColor(Color.parseColor("#F9FAFB"))
-            val p = dp(8)
+        val isOk = entry.resultCode == ErrorCodes.OK
+
+        val rowCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+            val p = dp(10)
             setPadding(p, p, p, p)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                bottomMargin = dp(6)
+                bottomMargin = dp(8)
             }
         }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val actionView = TextView(this).apply {
+            text = entry.action
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val resultBadge = TextView(this).apply {
+            text = entry.resultCode
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            if (isOk) {
+                background = createPillDrawable(Palette.OK_BG, Palette.OK_BORDER, 6)
+                setTextColor(Palette.OK_TEXT)
+            } else {
+                background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 6)
+                setTextColor(Palette.ERR_TEXT)
+            }
+        }
+        topRow.addView(actionView)
+        topRow.addView(resultBadge)
+
+        val summaryView = TextView(this).apply {
+            text = entry.summary
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Palette.TEXT_BODY)
+            setPadding(0, dp(5), 0, dp(5))
+        }
+
+        val metaView = TextView(this).apply {
+            text = "$ts · 脱敏 ${entry.redactedCount} · #$hashPrefix"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.TEXT_MUTED)
+        }
+
+        rowCard.addView(topRow)
+        rowCard.addView(summaryView)
+        rowCard.addView(metaView)
+        return rowCard
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
@@ -1333,15 +1902,87 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun createCard(title: String): LinearLayout {
+    private data class QuadTone(
+        val bg: Int,
+        val border: Int,
+        val text: Int,
+        val dot: Int,
+    )
+
+    private data class StatusTileViews(
+        val rootView: LinearLayout,
+        val dotView: View,
+        val statusView: TextView,
+    )
+
+    private fun createStatusTile(title: String, onClick: () -> Unit): StatusTileViews {
+        val tileBg = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        val ripple = RippleDrawable(
+            ColorStateList.valueOf(Color.parseColor("#182563EB")),
+            tileBg,
+            tileBg,
+        )
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ripple
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Palette.TEXT_MUTED)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply {
+                marginEnd = dp(6)
+            }
+        }
+        val titleView = TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val chevron = TextView(this).apply {
+            text = "›"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextColor(Palette.TEXT_MUTED)
+        }
+        headerRow.addView(dot)
+        headerRow.addView(titleView)
+        headerRow.addView(chevron)
+
+        val statusView = TextView(this).apply {
+            text = "检测中..."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Palette.TEXT_MUTED)
+            setPadding(0, dp(4), 0, 0)
+        }
+
+        tile.addView(headerRow)
+        tile.addView(statusView)
+        return StatusTileViews(tile, dot, statusView)
+    }
+
+    private fun createCard(title: String, accentStroke: Int = Palette.BORDER_HAIRLINE): LinearLayout {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(10).toFloat()
-                setStroke(dp(1), Color.parseColor("#E5E7EB"))
+                setColor(Palette.BG_SURFACE)
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), accentStroke)
             }
-            val p = dp(14)
+            elevation = dp(1).toFloat()
+            val p = dp(16)
             setPadding(p, p, p, p)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -1355,8 +1996,8 @@ class MainActivity : ComponentActivity() {
                 text = title
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#111827"))
-                setPadding(0, 0, 0, dp(8))
+                setTextColor(Palette.TEXT_PRIMARY)
+                setPadding(0, 0, 0, dp(10))
             },
         )
         return card
@@ -1364,37 +2005,152 @@ class MainActivity : ComponentActivity() {
 
     private fun createInfoLine(): TextView = TextView(this).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-        setTextColor(Color.parseColor("#374151"))
+        setTextColor(Palette.TEXT_BODY)
         setPadding(0, dp(2), 0, dp(2))
     }
 
     private fun createMonospaceInfoLine(): TextView = TextView(this).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         typeface = Typeface.MONOSPACE
-        setTextColor(Color.parseColor("#1F2937"))
-        setBackgroundColor(Color.parseColor("#F9FAFB"))
+        setTextColor(Palette.TEXT_PRIMARY)
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 10)
         setTextIsSelectable(true)
-        val p = dp(8)
+        val p = dp(10)
         setPadding(p, p, p, p)
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
-            topMargin = dp(4)
+            topMargin = dp(6)
             bottomMargin = dp(4)
         }
     }
 
-    private fun createActionButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        setOnClickListener { onClick() }
+    private fun createStyledInput(hintText: String, singleLine: Boolean): EditText = EditText(this).apply {
+        hint = hintText
+        setHintTextColor(Color.parseColor("#94A3B8"))
+        setTextColor(Palette.TEXT_PRIMARY)
+        setSingleLine(singleLine)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        inputType = if (singleLine) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        } else {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_INPUT, 10)
+        val p = dp(11)
+        setPadding(p, p, p, p)
+        setOnFocusChangeListener { v, hasFocus ->
+            v.background = createPillDrawable(
+                if (hasFocus) Palette.BG_SURFACE else Palette.BG_SUBTLE,
+                if (hasFocus) Palette.BRAND else Palette.BORDER_INPUT,
+                10,
+            )
+        }
         layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply {
             topMargin = dp(6)
         }
+    }
+
+    private fun createPrimaryButton(
+        label: String,
+        fillColor: Int = Palette.BRAND,
+        onClick: () -> Unit,
+    ): Button = createPillButton(
+        label = label,
+        bgColor = fillColor,
+        strokeColor = fillColor,
+        textColor = Color.WHITE,
+        rippleColor = Color.parseColor("#33FFFFFF"),
+        onClick = onClick,
+    )
+
+    private fun createSecondaryButton(label: String, onClick: () -> Unit): Button = createPillButton(
+        label = label,
+        bgColor = Palette.BG_SUBTLE,
+        strokeColor = Palette.BORDER_INPUT,
+        textColor = Palette.TEXT_PRIMARY,
+        rippleColor = Color.parseColor("#182563EB"),
+        onClick = onClick,
+    )
+
+    private fun createDangerOutlineButton(label: String, onClick: () -> Unit): Button = createPillButton(
+        label = label,
+        bgColor = Palette.ERR_BG,
+        strokeColor = Palette.ERR_BORDER,
+        textColor = Palette.ERR_TEXT,
+        rippleColor = Color.parseColor("#18DC2626"),
+        onClick = onClick,
+    )
+
+    private fun createPillButton(
+        label: String,
+        bgColor: Int,
+        strokeColor: Int,
+        textColor: Int,
+        rippleColor: Int,
+        onClick: () -> Unit,
+    ): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        gravity = Gravity.CENTER
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(textColor)
+        stateListAnimator = null
+        elevation = 0f
+        minHeight = dp(44)
+        minimumHeight = dp(44)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        val shape = createPillDrawable(bgColor, strokeColor, 10)
+        background = RippleDrawable(ColorStateList.valueOf(rippleColor), shape, shape)
+        setOnClickListener { onClick() }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(8)
+        }
+    }
+
+    private fun shortConnectionLabel(paused: Boolean, connState: ConnectionState): String {
+        if (paused) return "已停用"
+        return when (connState) {
+            ConnectionState.USER_PAUSED -> "已停用"
+            ConnectionState.DISCONNECTED -> "未连接"
+            ConnectionState.CONNECTING -> "连接中"
+            ConnectionState.CONNECTED -> "已连接"
+            ConnectionState.BACKOFF_RETRY -> "重连中"
+            ConnectionState.HIBERNATING_SCREEN_OFF -> "休眠中"
+        }
+    }
+
+    private fun createStyledSwitch(checkedTrackColor: Int): Switch = Switch(this).apply {
+        thumbTintList = ColorStateList.valueOf(Color.WHITE)
+        trackTintList = ColorStateList(
+            arrayOf(
+                intArrayOf(android.R.attr.state_checked),
+                intArrayOf(),
+            ),
+            intArrayOf(
+                checkedTrackColor,
+                Color.parseColor("#CBD5E1"),
+            ),
+        )
+    }
+
+    private fun createPillDrawable(fillColor: Int, strokeColor: Int, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), strokeColor)
+        }
+
+    private fun setDotColor(dot: View, color: Int) {
+        (dot.background as? GradientDrawable)?.setColor(color)
     }
 
     private fun formatLastMuseSeen(lastSeenMs: Long): String {

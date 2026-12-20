@@ -6,7 +6,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.os.Build
@@ -16,6 +18,9 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.text.InputType
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -23,7 +28,9 @@ import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
+import io.github.wonceylan.wishghost.ocr.OcrCoordinateMapper
 import io.github.wonceylan.wishghost.ocr.OcrImageFrame
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -57,6 +64,8 @@ class MuseAccessibilityService : AccessibilityService() {
     @Volatile
     private var configStore: EncryptedPairingConfigStore? = null
 
+    private val activeBounceOverlays = CopyOnWriteArraySet<View>()
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         val store = getOrCreateConfigStore()
@@ -76,6 +85,26 @@ class MuseAccessibilityService : AccessibilityService() {
             eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
         ) {
             return
+        }
+
+        val rawEventPkg = event.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        when (
+            AccessibilityEventEntryPolicy.evaluate(
+                isPaused = ExecutorRuntimeState.isPaused.value,
+                followModeState = ExecutorRuntimeState.followModeState.value,
+                connectionState = ExecutorRuntimeState.connectionState.value,
+                isRelayConnected = ExecutorRuntimeState.relayTransportHook?.isConnected() == true,
+                eventType = eventType,
+                eventPackageName = rawEventPkg,
+            )
+        ) {
+            AccessibilityEventEntryAction.SHORT_CIRCUIT -> return
+            AccessibilityEventEntryAction.WAKE_MUSE_ONLY -> {
+                ExecutorRuntimeState.updateForegroundWindow(rawEventPkg, event.className?.toString())
+                handleMuseForegroundDetected()
+                return
+            }
+            AccessibilityEventEntryAction.PROCESS_FULL -> Unit
         }
 
         val resolved = extractEventDisplayAndPackage(event)
@@ -105,12 +134,19 @@ class MuseAccessibilityService : AccessibilityService() {
             } else {
                 null
             }
+        val nowMs = System.currentTimeMillis()
+        ExecutorRuntimeState.uiSnapshotRegistry.notifyUiChanged(
+            displayId = effectiveDisplayId,
+            eventType = eventType,
+            packageName = effectivePkg,
+            timestampMs = nowMs,
+        )
         if (!effectivePkg.isNullOrEmpty()) {
             ExecutorRuntimeState.uiEventReporterHook?.onUiEvent(
                 displayId = effectiveDisplayId,
                 packageName = effectivePkg,
                 eventType = eventType,
-                timestampMs = System.currentTimeMillis(),
+                timestampMs = nowMs,
             )
         }
     }
@@ -162,11 +198,13 @@ class MuseAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        cleanupBounceOverlays()
         ExecutorRuntimeState.unregisterAccessibilityService(this)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        cleanupBounceOverlays()
         releaseGestureCallbackThread()
         ExecutorRuntimeState.unregisterAccessibilityService(this)
         super.onDestroy()
@@ -176,34 +214,15 @@ class MuseAccessibilityService : AccessibilityService() {
      * 提供给下一包 app.foreground 动作的只读查询接口（含本地黑名单/敏感页熔断）。
      */
     fun inspectForegroundWindow(): ForegroundWindowInfo {
-        if (ExecutorRuntimeState.isPaused.value) {
-            return ForegroundWindowInfo(
-                packageName = null,
-                activityClassName = null,
-                guardCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
-                blocked = true,
-                message = "执行器已处于一键停用状态",
-            )
-        }
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString() ?: ExecutorRuntimeState.foregroundPackage
-        val cls = ExecutorRuntimeState.foregroundClassName
-        return when (val guard = SecurityBlacklist.evaluateWindow(pkg, cls)) {
-            is WindowGuardResult.Blocked -> ForegroundWindowInfo(
-                packageName = pkg,
-                activityClassName = null,
-                guardCode = guard.code,
-                blocked = true,
-                message = guard.reason,
-            )
-            WindowGuardResult.Allowed -> ForegroundWindowInfo(
-                packageName = pkg,
-                activityClassName = cls,
-                guardCode = ErrorCodes.OK,
-                blocked = false,
-                message = "ok",
-            )
-        }
+        val root = if (ExecutorRuntimeState.isPaused.value) null else rootInActiveWindow
+        return AccessibilityForegroundInspector.inspect(
+            isPaused = ExecutorRuntimeState.isPaused.value,
+            rootNode = root,
+            packageNameExtractor = { node -> node.packageName?.toString() },
+            recycleNode = ::recycleNodeSafely,
+            fallbackPackage = ExecutorRuntimeState.foregroundPackage,
+            fallbackClassName = ExecutorRuntimeState.foregroundClassName,
+        )
     }
 
     /**
@@ -361,7 +380,11 @@ class MuseAccessibilityService : AccessibilityService() {
      * 在指定虚拟屏上查找聚焦或可编辑节点并执行 ACTION_SET_TEXT 填字。
      * 严禁回退至主屏 rootInActiveWindow 或全局 findFocus，并跳过 IME 窗口，防止输入法窜主屏；密码框硬拒绝。
      */
-    fun performDisplayInput(displayId: Int, text: String): DisplayInputResult {
+    fun performDisplayInput(
+        displayId: Int,
+        text: String,
+        allowFocusFallback: Boolean = true,
+    ): DisplayInputResult {
         if (ExecutorRuntimeState.isPaused.value) {
             return DisplayInputResult.Failure(
                 errorCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
@@ -449,6 +472,8 @@ class MuseAccessibilityService : AccessibilityService() {
                             return DisplayInputResult.Failure(
                                 errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
                                 message = "目标聚焦节点所属应用命中安全黑名单，拒绝在虚拟屏填入文本",
+                                targetWasFocused = focused.isFocused,
+                                selectionPath = VirtualDisplayInputHelper.SELECTION_PATH_FOCUS_INPUT,
                             )
                         }
                         if (focused.isEditable) {
@@ -457,6 +482,9 @@ class MuseAccessibilityService : AccessibilityService() {
                                 target = AccessibilityNodeInfoAdapter(focused),
                                 text = text,
                                 clipboardBridge = clipboardBridge,
+                                alreadyFocused = true,
+                                allowFocusFallback = allowFocusFallback,
+                                selectionPath = VirtualDisplayInputHelper.SELECTION_PATH_FOCUS_INPUT,
                             )
                         }
                     }
@@ -474,6 +502,7 @@ class MuseAccessibilityService : AccessibilityService() {
                 roots = adapters,
                 text = text,
                 clipboardBridge = clipboardBridge,
+                allowFocusFallback = allowFocusFallback,
             )
         } finally {
             candidateRoots.forEach { recycleNodeSafely(it) }
@@ -1174,25 +1203,316 @@ class MuseAccessibilityService : AccessibilityService() {
             return null
         }
 
-        val bitmap = resultRef.get() ?: return null
-        val displayWidth = resources.displayMetrics.widthPixels.takeIf { it > 0 } ?: bitmap.width
-        val displayHeight = resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: bitmap.height
+        val rawBitmap = resultRef.get() ?: return null
+        val origWidth = rawBitmap.width.coerceAtLeast(1)
+        val origHeight = rawBitmap.height.coerceAtLeast(1)
+        val displayWidth = resources.displayMetrics.widthPixels.takeIf { it > 0 } ?: origWidth
+        val displayHeight = resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: origHeight
+        val (targetW, targetH) = OcrCoordinateMapper.computeScaledDimensions(
+            srcWidth = origWidth,
+            srcHeight = origHeight,
+            maxWidth = OcrCoordinateMapper.DEFAULT_MAX_INPUT_WIDTH_PX,
+        )
+        val frameBitmap = if (targetW < origWidth) {
+            val scaled = runCatching {
+                Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true)
+            }.getOrNull()
+            if (scaled != null) {
+                if (scaled !== rawBitmap && !rawBitmap.isRecycled) {
+                    runCatching { rawBitmap.recycle() }
+                }
+                scaled
+            } else {
+                rawBitmap
+            }
+        } else {
+            rawBitmap
+        }
         return OcrImageFrame(
-            frameWidth = bitmap.width,
-            frameHeight = bitmap.height,
+            frameWidth = frameBitmap.width,
+            frameHeight = frameBitmap.height,
             displayWidth = displayWidth,
             displayHeight = displayHeight,
-            androidBitmap = bitmap,
+            androidBitmap = frameBitmap,
             onRecycle = {
-                if (!bitmap.isRecycled) {
-                    runCatching { bitmap.recycle() }
+                if (!frameBitmap.isRecycled) {
+                    runCatching { frameBitmap.recycle() }
                 }
             },
         )
     }
 
+    /**
+     * 在主屏 Display 0 上闪现 1x1 透明可聚焦悬浮窗（TYPE_ACCESSIBILITY_OVERLAY，不带 FLAG_NOT_FOCUSABLE）
+     * 停留 100-150ms 后立即移除，强迫主屏当前应用触发完整 onWindowFocusChanged(false->true) 以重建 InputConnection。
+     * 无论正常结束、超时还是异常中断，均确保不留残留窗口。
+     */
+    fun flashFocusBounceOverlay(
+        durationMs: Long = MainDisplayOverlayBounceOutcome.DEFAULT_DWELL_MS,
+        maxPostFocusDwellMs: Long? = MainDisplayOverlayBounceOutcome.MAX_POST_FOCUS_DWELL_MS,
+    ): MainDisplayOverlayBounceOutcome {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return MainDisplayOverlayBounceOutcome(
+                overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+                triggered = true,
+                added = false,
+                removed = false,
+                error = "cannot_block_main_thread",
+            )
+        }
+        val windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
+            ?: return MainDisplayOverlayBounceOutcome(
+                overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+                triggered = true,
+                added = false,
+                removed = false,
+                error = "window_manager_unavailable",
+            )
+        val mainHandler = Handler(Looper.getMainLooper())
+        val totalFuseMs = MainDisplayOverlayBounceHelper.clampDwellMs(durationMs) + OVERLAY_FORCE_REMOVE_BUFFER_MS
+        val forceRemovedByFuse = AtomicBoolean(false)
+        val fuseReasonRef = AtomicReference<String?>(null)
+
+        val outcome = MainDisplayOverlayBounceHelper.flashOverlay(
+            overlayType = MainDisplayOverlayBounceOutcome.OVERLAY_TYPE_ACCESSIBILITY,
+            requestedDwellMs = durationMs,
+            isPaused = { ExecutorRuntimeState.isPaused.value },
+            maxPostFocusDwellMs = maxPostFocusDwellMs,
+            maxTotalDwellMs = totalFuseMs,
+            addOverlay = {
+                val addLatch = CountDownLatch(1)
+                val cancelledBeforeAdd = AtomicBoolean(false)
+                val added = AtomicBoolean(false)
+                val windowFocused = AtomicBoolean(false)
+                val removedOnce = AtomicBoolean(false)
+                val postFocusFusePosted = AtomicBoolean(false)
+                val addError = AtomicReference<String?>(null)
+                val viewRef = AtomicReference<View?>(null)
+                val timeoutFuseRunnableRef = AtomicReference<Runnable?>(null)
+                val postFocusFuseRunnableRef = AtomicReference<Runnable?>(null)
+
+                fun removeViewOnMainThreadIfPending(reason: String) {
+                    if (!removedOnce.compareAndSet(false, true)) return
+                    forceRemovedByFuse.set(true)
+                    fuseReasonRef.compareAndSet(null, reason)
+                    timeoutFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                    postFocusFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                    viewRef.getAndSet(null)?.let { targetView ->
+                        activeBounceOverlays.remove(targetView)
+                        runCatching { windowManager.removeViewImmediate(targetView) }
+                            .onFailure { runCatching { windowManager.removeView(targetView) } }
+                    }
+                }
+
+                val posted = mainHandler.post {
+                    if (cancelledBeforeAdd.get()) {
+                        addLatch.countDown()
+                        return@post
+                    }
+                    try {
+                        val view = View(this).apply {
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+                            setBackgroundColor(Color.TRANSPARENT)
+                            alpha = 0f
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }
+                        val postFocusFuseRunnable = Runnable {
+                            removeViewOnMainThreadIfPending("post_focus_timeout_fuse")
+                        }
+                        val timeoutFuseRunnable = Runnable {
+                            removeViewOnMainThreadIfPending("overlay_timeout_fuse")
+                        }
+                        postFocusFuseRunnableRef.set(postFocusFuseRunnable)
+                        timeoutFuseRunnableRef.set(timeoutFuseRunnable)
+
+                        view.viewTreeObserver.addOnWindowFocusChangeListener { hasFocus ->
+                            if (hasFocus) {
+                                windowFocused.set(true)
+                                val postFocusLimit = maxPostFocusDwellMs
+                                if (postFocusLimit != null && postFocusFusePosted.compareAndSet(false, true)) {
+                                    mainHandler.postDelayed(postFocusFuseRunnable, postFocusLimit.coerceAtLeast(0L))
+                                }
+                            }
+                        }
+                        val params = WindowManager.LayoutParams(
+                            1,
+                            1,
+                            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT,
+                        ).apply {
+                            gravity = Gravity.TOP or Gravity.START
+                            x = 0
+                            y = 0
+                            title = OVERLAY_BOUNCE_WINDOW_TITLE
+                        }
+                        windowManager.addView(view, params)
+                        activeBounceOverlays.add(view)
+                        viewRef.set(view)
+                        added.set(true)
+                        mainHandler.postDelayed(timeoutFuseRunnable, totalFuseMs)
+                        view.requestFocus()
+                    } catch (t: Throwable) {
+                        addError.set("${t.javaClass.simpleName}:${t.message ?: "unknown"}")
+                        viewRef.getAndSet(null)?.let { leftover ->
+                            activeBounceOverlays.remove(leftover)
+                            runCatching { windowManager.removeViewImmediate(leftover) }
+                        }
+                    } finally {
+                        addLatch.countDown()
+                    }
+                }
+
+                if (!posted) {
+                    OverlayAddResult(added = false, error = "main_handler_post_add_failed")
+                } else {
+                    var addInterrupted = false
+                    val addFinished = try {
+                        addLatch.await(OVERLAY_OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        addInterrupted = true
+                        false
+                    }
+                    if (!addFinished || !added.get()) {
+                        cancelledBeforeAdd.set(true)
+                        timeoutFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                        postFocusFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                        viewRef.getAndSet(null)?.let { leftover ->
+                            removeOverlayViewSync(windowManager, mainHandler, leftover)
+                        }
+                        if (!addFinished) {
+                            mainHandler.post {
+                                viewRef.getAndSet(null)?.let { lateView ->
+                                    activeBounceOverlays.remove(lateView)
+                                    runCatching { windowManager.removeViewImmediate(lateView) }
+                                }
+                            }
+                        }
+                        if (addInterrupted) {
+                            Thread.currentThread().interrupt()
+                        }
+                        val errMsg = when {
+                            addInterrupted -> "overlay_add_interrupted"
+                            !addFinished -> "overlay_add_timeout"
+                            else -> addError.get() ?: "overlay_add_failed"
+                        }
+                        OverlayAddResult(added = false, error = errMsg)
+                    } else {
+                        val addedView = viewRef.get()!!
+                        val session = object : OverlayWindowSession {
+                            override fun hasGainedWindowFocus(): Boolean = windowFocused.get()
+
+                            override fun remove(): OverlayRemoveResult {
+                                timeoutFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                                postFocusFuseRunnableRef.get()?.let { mainHandler.removeCallbacks(it) }
+                                if (!removedOnce.compareAndSet(false, true)) {
+                                    return OverlayRemoveResult(removed = true)
+                                }
+                                viewRef.set(null)
+                                return removeOverlayViewSync(windowManager, mainHandler, addedView)
+                            }
+                        }
+                        OverlayAddResult(added = true, session = session)
+                    }
+                }
+            },
+        )
+        return if (forceRemovedByFuse.get()) {
+            outcome.copy(
+                forceRemoved = true,
+                forceRemoveReason = outcome.forceRemoveReason ?: fuseReasonRef.get(),
+            )
+        } else {
+            outcome
+        }
+    }
+
+    private fun removeOverlayViewSync(
+        windowManager: WindowManager,
+        mainHandler: Handler,
+        view: View,
+    ): OverlayRemoveResult {
+        val removeLatch = CountDownLatch(1)
+        val removed = AtomicBoolean(false)
+        val removeError = AtomicReference<String?>(null)
+        val posted = mainHandler.post {
+            try {
+                activeBounceOverlays.remove(view)
+                try {
+                    windowManager.removeViewImmediate(view)
+                    removed.set(true)
+                } catch (t1: Throwable) {
+                    try {
+                        windowManager.removeView(view)
+                        removed.set(true)
+                    } catch (t2: Throwable) {
+                        removeError.set(
+                            "removeViewImmediate=${t1.javaClass.simpleName}:${t1.message}; removeView=${t2.javaClass.simpleName}:${t2.message}",
+                        )
+                    }
+                }
+            } finally {
+                removeLatch.countDown()
+            }
+        }
+        if (!posted) {
+            activeBounceOverlays.remove(view)
+            return OverlayRemoveResult(removed = false, error = "main_handler_post_remove_failed")
+        }
+
+        // 即使当前工作线程被中断，也用短暂不可中断等待确认主线程完成移除，再恢复中断标记
+        var interrupted = false
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(OVERLAY_OP_TIMEOUT_MS)
+        while (true) {
+            val remainingNanos = deadlineNanos - System.nanoTime()
+            if (remainingNanos <= 0L) break
+            try {
+                if (removeLatch.await(remainingNanos, TimeUnit.NANOSECONDS)) break
+            } catch (_: InterruptedException) {
+                interrupted = true
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
+
+        return if (removed.get()) {
+            OverlayRemoveResult(removed = true)
+        } else {
+            OverlayRemoveResult(
+                removed = false,
+                error = removeError.get() ?: "overlay_remove_timeout",
+            )
+        }
+    }
+
+    private fun cleanupBounceOverlays() {
+        if (activeBounceOverlays.isEmpty()) return
+        val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
+        val snapshot = activeBounceOverlays.toList()
+        activeBounceOverlays.clear()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val removeAll = Runnable {
+            for (view in snapshot) {
+                runCatching { wm.removeViewImmediate(view) }
+                    .onFailure { runCatching { wm.removeView(view) } }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            removeAll.run()
+        } else {
+            mainHandler.post(removeAll)
+        }
+    }
+
     companion object {
         private const val OCR_SCREENSHOT_TIMEOUT_MS = 5_000L
+        private const val OVERLAY_OP_TIMEOUT_MS = 1_000L
+        private const val OVERLAY_FORCE_REMOVE_BUFFER_MS = 100L
+        private const val OVERLAY_BOUNCE_WINDOW_TITLE = "MuseImeFocusBounce"
         private const val DEFAULT_TAP_DURATION_MS = 50L
         private const val DEFAULT_LONG_PRESS_DURATION_MS = 650L
         private const val DEFAULT_SWIPE_DURATION_MS = 300L
@@ -1226,6 +1546,86 @@ class MuseAccessibilityService : AccessibilityService() {
                 }
                 else -> false
             }
+        }
+    }
+}
+
+internal enum class AccessibilityEventEntryAction {
+    SHORT_CIRCUIT,
+    WAKE_MUSE_ONLY,
+    PROCESS_FULL,
+}
+
+internal object AccessibilityEventEntryPolicy {
+    fun evaluate(
+        isPaused: Boolean,
+        followModeState: FollowModeState,
+        connectionState: ConnectionState,
+        isRelayConnected: Boolean,
+        eventType: Int,
+        eventPackageName: String?,
+    ): AccessibilityEventEntryAction {
+        if (isPaused ||
+            followModeState == FollowModeState.PAUSED ||
+            connectionState == ConnectionState.USER_PAUSED
+        ) {
+            return AccessibilityEventEntryAction.SHORT_CIRCUIT
+        }
+        if (followModeState == FollowModeState.SLEEPING ||
+            connectionState == ConnectionState.HIBERNATING_SCREEN_OFF ||
+            !isRelayConnected
+        ) {
+            if (followModeState == FollowModeState.SLEEPING &&
+                eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                FollowModePolicy.isMusePackage(eventPackageName?.trim())
+            ) {
+                return AccessibilityEventEntryAction.WAKE_MUSE_ONLY
+            }
+            return AccessibilityEventEntryAction.SHORT_CIRCUIT
+        }
+        return AccessibilityEventEntryAction.PROCESS_FULL
+    }
+}
+
+internal object AccessibilityForegroundInspector {
+    fun <T> inspect(
+        isPaused: Boolean,
+        rootNode: T?,
+        packageNameExtractor: (T) -> String?,
+        recycleNode: (T?) -> Unit,
+        fallbackPackage: String?,
+        fallbackClassName: String?,
+    ): ForegroundWindowInfo {
+        if (isPaused) {
+            recycleNode(rootNode)
+            return ForegroundWindowInfo(
+                packageName = null,
+                activityClassName = null,
+                guardCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                blocked = true,
+                message = "执行器已处于一键停用状态",
+            )
+        }
+        val pkg = try {
+            rootNode?.let(packageNameExtractor)?.takeIf { it.isNotBlank() } ?: fallbackPackage
+        } finally {
+            recycleNode(rootNode)
+        }
+        return when (val guard = SecurityBlacklist.evaluateWindow(pkg, fallbackClassName)) {
+            is WindowGuardResult.Blocked -> ForegroundWindowInfo(
+                packageName = pkg,
+                activityClassName = null,
+                guardCode = guard.code,
+                blocked = true,
+                message = guard.reason,
+            )
+            WindowGuardResult.Allowed -> ForegroundWindowInfo(
+                packageName = pkg,
+                activityClassName = fallbackClassName,
+                guardCode = ErrorCodes.OK,
+                blocked = false,
+                message = "ok",
+            )
         }
     }
 }

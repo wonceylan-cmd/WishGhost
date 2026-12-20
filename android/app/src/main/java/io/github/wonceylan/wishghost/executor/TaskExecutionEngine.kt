@@ -740,9 +740,20 @@ class TaskExecutionEngine(
         val displayId = (params["display_id"] as? JsonPrimitive)
             ?.takeIf { !it.isString }
             ?.content
+        val inputPath = (outcome.data["input_path"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.content
+            ?.takeIf { it.isNotBlank() }
         return if (textLength != null) {
             val status = if (outcome.ok) "成功" else "失败(${outcome.code})"
-            "display.input $status：display_id=${displayId ?: "?"}, text_length=$textLength"
+            buildString {
+                append("display.input ").append(status)
+                append("：display_id=").append(displayId ?: "?")
+                append(", text_length=").append(textLength)
+                if (inputPath != null) {
+                    append(", input_path=").append(inputPath)
+                }
+            }
         } else {
             "display.input 失败(${outcome.code})：参数无效"
         }

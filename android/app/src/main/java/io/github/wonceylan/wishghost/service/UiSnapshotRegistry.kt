@@ -47,6 +47,11 @@ data class UiTreeQueryResult(
     val diff: UiTreeDiffPayload?,
 )
 
+sealed class CoordSnapshotLookupResult {
+    data class Fresh(val snapshot: DisplayUiSnapshot) : CoordSnapshotLookupResult()
+    data class FallbackRequired(val reason: String) : CoordSnapshotLookupResult()
+}
+
 sealed class RefLookupResult {
     data class Resolved(
         val snapshot: DisplayUiSnapshot,
@@ -286,9 +291,13 @@ class UiSnapshotRegistry(
     private val refTtlMs: Long = DEFAULT_REF_TTL_MS,
     private val maxHistoryPerDisplay: Int = DEFAULT_MAX_HISTORY_PER_DISPLAY,
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    private val coordTapSnapshotTtlMs: Long = DEFAULT_COORD_TAP_SNAPSHOT_TTL_MS,
 ) {
     private class DisplayBucket(maxHistory: Int) {
         var latest: DisplayUiSnapshot? = null
+        var lastUiChangedAtMs: Long = 0L
+        var invalidatedSinceLastCapture: Boolean = false
+        var lastUiChangePackage: String? = null
         val history: LinkedHashMap<String, DisplayUiSnapshot> =
             object : LinkedHashMap<String, DisplayUiSnapshot>(maxHistory + 2, 0.75f, true) {
                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DisplayUiSnapshot>?): Boolean {
@@ -326,8 +335,81 @@ class UiSnapshotRegistry(
             val bucket = buckets.getOrPut(displayId) { DisplayBucket(maxHistoryPerDisplay) }
             bucket.latest = snapshot
             bucket.history[snapshot.fingerprint] = snapshot
+            if (capturedAtMs >= bucket.lastUiChangedAtMs) {
+                bucket.invalidatedSinceLastCapture = false
+                bucket.lastUiChangePackage = annotated.packageName?.trim()?.takeIf { it.isNotEmpty() }
+            }
         }
         return snapshot
+    }
+
+    /**
+     * 接收无障碍界面变化事件（TYPE_WINDOW_STATE_CHANGED / TYPE_WINDOW_CONTENT_CHANGED），
+     * 立即使对应 displayId 的坐标点按/expect 复用快照失效。
+     */
+    fun notifyUiChanged(
+        displayId: Int,
+        eventType: Int? = null,
+        packageName: String? = null,
+        timestampMs: Long = nowMsProvider(),
+    ) {
+        if (displayId < 0) return
+        synchronized(lock) {
+            val bucket = buckets.getOrPut(displayId) { DisplayBucket(maxHistoryPerDisplay) }
+            bucket.invalidatedSinceLastCapture = true
+            if (timestampMs > bucket.lastUiChangedAtMs) {
+                bucket.lastUiChangedAtMs = timestampMs
+            }
+            val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() }
+            if (pkg != null) {
+                bucket.lastUiChangePackage = pkg
+            }
+        }
+    }
+
+    fun isSnapshotInvalidated(displayId: Int, capturedAtMs: Long): Boolean = synchronized(lock) {
+        val bucket = buckets[displayId] ?: return@synchronized false
+        bucket.invalidatedSinceLastCapture || bucket.lastUiChangedAtMs > capturedAtMs
+    }
+
+    fun resolveFreshSnapshotForCoords(
+        displayId: Int,
+        expectedPackageName: String? = null,
+        expectedActivityClassName: String? = null,
+        nowMs: Long = nowMsProvider(),
+        maxAgeMs: Long = coordTapSnapshotTtlMs,
+    ): CoordSnapshotLookupResult {
+        val normExpectedPkg = expectedPackageName?.trim()?.takeIf { it.isNotEmpty() }
+        val normExpectedCls = expectedActivityClassName?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(lock) {
+            val bucket = buckets[displayId]
+                ?: return CoordSnapshotLookupResult.FallbackRequired("missing_snapshot")
+            val latest = bucket.latest
+                ?: return CoordSnapshotLookupResult.FallbackRequired("missing_snapshot")
+            if (bucket.invalidatedSinceLastCapture || bucket.lastUiChangedAtMs > latest.capturedAtMs) {
+                return CoordSnapshotLookupResult.FallbackRequired("ui_changed_since_snapshot")
+            }
+            val ageMs = nowMs - latest.capturedAtMs
+            if (ageMs < 0L || ageMs > maxAgeMs) {
+                return CoordSnapshotLookupResult.FallbackRequired("snapshot_expired")
+            }
+            if (latest.payload.truncated) {
+                return CoordSnapshotLookupResult.FallbackRequired("snapshot_truncated")
+            }
+            val snapPkg = latest.payload.packageName?.trim()?.takeIf { it.isNotEmpty() }
+            if (normExpectedPkg != null && snapPkg != normExpectedPkg) {
+                return CoordSnapshotLookupResult.FallbackRequired("package_mismatch")
+            }
+            val lastEventPkg = bucket.lastUiChangePackage
+            if (lastEventPkg != null && snapPkg != null && lastEventPkg != snapPkg) {
+                return CoordSnapshotLookupResult.FallbackRequired("event_package_mismatch")
+            }
+            val snapCls = latest.payload.activityClassName?.trim()?.takeIf { it.isNotEmpty() }
+            if (normExpectedCls != null && snapCls != null && normExpectedCls != snapCls) {
+                return CoordSnapshotLookupResult.FallbackRequired("activity_mismatch")
+            }
+            return CoordSnapshotLookupResult.Fresh(latest)
+        }
     }
 
     fun recordAndBuildTreeResult(
@@ -492,6 +574,14 @@ class UiSnapshotRegistry(
         }
     }
 
+    fun clearVirtualDisplays(): Int {
+        synchronized(lock) {
+            val before = buckets.size
+            buckets.keys.removeIf { it > DEFAULT_DISPLAY_ID }
+            return before - buckets.size
+        }
+    }
+
     fun clearAll() {
         synchronized(lock) {
             buckets.clear()
@@ -501,6 +591,7 @@ class UiSnapshotRegistry(
     companion object {
         const val DEFAULT_DISPLAY_ID = 0
         const val DEFAULT_REF_TTL_MS = 120_000L
+        const val DEFAULT_COORD_TAP_SNAPSHOT_TTL_MS = 3_000L
         const val DEFAULT_MAX_HISTORY_PER_DISPLAY = 8
         const val DIFF_MODE_FULL = "full"
         const val DIFF_MODE_UNCHANGED = "unchanged"
