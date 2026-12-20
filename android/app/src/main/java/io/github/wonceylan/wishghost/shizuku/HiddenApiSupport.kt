@@ -932,11 +932,16 @@ object HiddenApiSupport {
         val pm = runCatching {
             context?.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         }.getOrNull()
+        val callingPackageName = runCatching { context?.packageName }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: FakeContext.currentPackageName()
         return wakeUpVirtualDisplayWithServices(
             ipm = ipm,
             pm = pm,
             displayId = displayId,
             uptimeMs = uptimeMs,
+            callingPackageName = callingPackageName,
         )
     }
 
@@ -945,6 +950,7 @@ object HiddenApiSupport {
         pm: Any?,
         displayId: Int,
         uptimeMs: Long,
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): PerDisplayWakeOutcome {
         if (displayId <= DEFAULT_DISPLAY_ID) {
             return PerDisplayWakeOutcome(
@@ -957,7 +963,13 @@ object HiddenApiSupport {
         val errors = mutableListOf<String>()
 
         if (ipm != null) {
-            invokeIPowerManagerWakeUpWithDisplayId(ipm, uptimeMs, displayId, errors)?.let { return it }
+            invokeIPowerManagerWakeUpWithDisplayId(
+                ipm = ipm,
+                uptimeMs = uptimeMs,
+                displayId = displayId,
+                callingPackageName = callingPackageName,
+                errors = errors,
+            )?.let { return it }
         } else {
             errors += "IPowerManager=null"
         }
@@ -987,6 +999,7 @@ object HiddenApiSupport {
         ipm: Any,
         uptimeMs: Long,
         displayId: Int,
+        callingPackageName: String,
         errors: MutableList<String>,
     ): PerDisplayWakeOutcome? {
         val cls = ipm.javaClass
@@ -1006,7 +1019,7 @@ object HiddenApiSupport {
                 invokeUnwrapped(
                     m5,
                     ipm,
-                    arrayOf(uptimeMs, WAKE_REASON_APPLICATION, WAKE_DETAILS_TAG, FakeContext.PACKAGE_NAME, displayId),
+                    arrayOf(uptimeMs, WAKE_REASON_APPLICATION, WAKE_DETAILS_TAG, callingPackageName, displayId),
                 )
             }.exceptionOrNull()
             if (err == null) {
@@ -1601,7 +1614,7 @@ object HiddenApiSupport {
                     invokeUnwrapped(
                         m5,
                         service,
-                        arrayOf(null, FakeContext.PACKAGE_NAME, validTaskId, MOVE_TASK_NO_USER_ACTION, bundle),
+                        arrayOf(null, FakeContext.currentPackageName(), validTaskId, MOVE_TASK_NO_USER_ACTION, bundle),
                     )
                 }.exceptionOrNull()
                 if (evaluateAttemptResult("$baseApi(5,task=$validTaskId,d0)", err, requireStrictImeInputShown = false)) {
@@ -2002,7 +2015,7 @@ object HiddenApiSupport {
                         invokeUnwrapped(
                             m5,
                             service,
-                            arrayOf(null, FakeContext.PACKAGE_NAME, taskId, MOVE_TASK_NO_USER_ACTION, vdBundle),
+                            arrayOf(null, FakeContext.currentPackageName(), taskId, MOVE_TASK_NO_USER_ACTION, vdBundle),
                         )
                     }.exceptionOrNull()
                     return "$svcName.moveTaskToFront(5,task=$taskId,d$virtualDisplayId)" to err
@@ -2425,7 +2438,7 @@ object HiddenApiSupport {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java,
             )
-            invokeUnwrapped(method, service, arrayOf(null, FakeContext.PACKAGE_NAME, taskId, flags, optionsBundle))
+            invokeUnwrapped(method, service, arrayOf(null, FakeContext.currentPackageName(), taskId, flags, optionsBundle))
             true
         }.getOrDefault(false)
     }
@@ -2628,32 +2641,34 @@ object HiddenApiSupport {
     }
 
     /**
-     * 通过 IActivityTaskManager / IActivityManager 的 startActivityAsUser 以 com.android.shell 身份启动应用，
+     * 通过 IActivityTaskManager / IActivityManager 的 startActivityAsUser 以 uid 感知身份启动应用，
      * 携带 ActivityOptions.setLaunchDisplayId 与 FLAG_ACTIVITY_NEW_TASK。
      */
     fun startActivityAsShell(
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int = resolveCurrentUserId(),
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): Int {
-        return startActivityAsShellWithApi(intent, optionsBundle, userId).first
+        return startActivityAsShellWithApi(intent, optionsBundle, userId, callingPackageName).first
     }
 
     fun startActivityAsShellWithApi(
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int = resolveCurrentUserId(),
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): Pair<Int, String> {
         ensureExempted()
         val atm = getActivityTaskManagerService()
         if (atm != null) {
-            invokeStartActivityAsUser(atm, intent, optionsBundle, userId)?.let {
+            invokeStartActivityAsUser(atm, intent, optionsBundle, userId, callingPackageName)?.let {
                 return it to "IActivityTaskManager.startActivityAsUser"
             }
         }
         val am = getActivityManagerService()
             ?: throw IllegalStateException("无法获取 IActivityTaskManager 或 IActivityManager 系统服务")
-        val res = invokeStartActivityAsUser(am, intent, optionsBundle, userId)
+        val res = invokeStartActivityAsUser(am, intent, optionsBundle, userId, callingPackageName)
             ?: throw IllegalStateException("无法匹配 startActivityAsUser 隐藏 API 签名")
         return res to "IActivityManager.startActivityAsUser"
     }
@@ -2663,6 +2678,7 @@ object HiddenApiSupport {
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int,
+        callingPackageName: String,
     ): Int? {
         val iAppThreadClass = Class.forName("android.app.IApplicationThread")
         val profilerInfoClass = Class.forName("android.app.ProfilerInfo")
@@ -2690,7 +2706,7 @@ object HiddenApiSupport {
         if (methodWithFeature != null) {
             return invokeUnwrapped(methodWithFeature, service, arrayOf(
                 null,
-                FakeContext.PACKAGE_NAME,
+                callingPackageName,
                 null,
                 intent,
                 intent.type,
@@ -2725,7 +2741,7 @@ object HiddenApiSupport {
         if (methodLegacy != null) {
             return invokeUnwrapped(methodLegacy, service, arrayOf(
                 null,
-                FakeContext.PACKAGE_NAME,
+                callingPackageName,
                 intent,
                 intent.type,
                 null,

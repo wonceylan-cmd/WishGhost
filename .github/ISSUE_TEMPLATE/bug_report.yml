@@ -1,0 +1,73 @@
+name: Bug Report
+description: 反馈 WishGhost 运行故障或异常（虚拟屏、Shizuku、无障碍、配对等）
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量填写完整信息并贴出报错原文，以便快速定位问题。
+        **请勿在 issue 中粘贴令牌、配对密钥、密码或私有域名。**
+
+  - type: input
+    id: wishghost_version
+    attributes:
+      label: WishGhost 版本
+      description: 可在 App 首页或 GitHub Release 页面查看
+      placeholder: 例如：v0.4.32
+    validations:
+      required: true
+
+  - type: input
+    id: device_model
+    attributes:
+      label: 设备型号
+      description: 品牌与具体机型（如 ROM 定制较重请注明 MIUI / HyperOS / ColorOS 等）
+      placeholder: 例如：Xiaomi 13 (MIUI 14)
+    validations:
+      required: true
+
+  - type: input
+    id: android_version
+    attributes:
+      label: Android 版本
+      placeholder: 例如：Android 13 (API 33)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: shizuku_mode
+    attributes:
+      label: Shizuku 启动方式
+      description: 请选择当前 Shizuku 服务的启动方式
+      options:
+        - root
+        - 无线调试
+        - adb 电脑启动
+        - 其他 / 未启动
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序描述操作步骤及预期/实际结果
+      placeholder: |
+        1. 使用 XX 方式启动 Shizuku 并授权 WishGhost
+        2. 执行 checkup / 调用 display.create ...
+        3. 出现报错
+    validations:
+      required: true
+
+  - type: textarea
+    id: error_log
+    attributes:
+      label: 报错原文
+      description: 请粘贴完整的报错信息或相关 logcat（注意先脱敏令牌/域名/个人信息）
+      render: shell
+      placeholder: |
+        SecurityException: packageName must match the calling uid
+        ...
+    validations:
+      required: true

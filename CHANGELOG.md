@@ -2,6 +2,20 @@
 
 All notable changes to WishGhost are documented in this file.
 
+## [0.4.32]
+
+### Fixed
+- **Issue #1: UID-aware `FakeContext` identity for Shizuku root mode (`versionCode = 45`)**: replaced the hardcoded `com.android.shell` identity with `FakeContext.resolvePackageNameForUid(uid, basePackageName)`:
+  - `uid=2000` (`SHELL_UID`): unchanged (`com.android.shell`);
+  - `uid=0` (`ROOT_UID`): `root` (matching AOSP `AppOpsService.resolvePackageName`);
+  - `uid=1000` (`SYSTEM_UID`): `baseContext` package name or `android`;
+  - other UIDs: `baseContext` package name or fallback `com.android.shell`.
+  - Aligned `getPackageName()`, `getOpPackageName()`, `getApplicationInfo()`, and `HiddenApiSupport` hidden API callers (`wakeUpWithDisplayId`, `moveTaskToFront`, `startActivityAsUser`) to use the same UID-aware package name.
+  - Note: root (`uid=0`) path still awaits verification on a rooted device (reporter's Xiaomi Android 13).
+
+### Added
+- **GitHub bug report template**: added `.github/ISSUE_TEMPLATE/bug_report.yml` capturing WishGhost version, device model, Android version, Shizuku startup method, reproduction steps, and raw error output.
+
 ## [0.4.31]
 
 ### Fixed

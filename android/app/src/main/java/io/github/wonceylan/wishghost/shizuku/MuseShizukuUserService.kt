@@ -921,12 +921,20 @@ internal class AndroidVirtualDisplayBackend(
         }
 
         return try {
-            val (startRes, api) = HiddenApiSupport.startActivityAsShellWithApi(intent, primaryOptions.toBundle())
+            val (startRes, api) = HiddenApiSupport.startActivityAsShellWithApi(
+                intent = intent,
+                optionsBundle = primaryOptions.toBundle(),
+                callingPackageName = fakeContext.packageName,
+            )
             if (launchBehind && behindApplied && startRes < 0) {
                 val fallbackOpts = ActivityOptions.makeBasic().apply {
                     setLaunchDisplayId(displayId)
                 }
-                val (fbRes, fbApi) = HiddenApiSupport.startActivityAsShellWithApi(intent, fallbackOpts.toBundle())
+                val (fbRes, fbApi) = HiddenApiSupport.startActivityAsShellWithApi(
+                    intent = intent,
+                    optionsBundle = fallbackOpts.toBundle(),
+                    callingPackageName = fakeContext.packageName,
+                )
                 HiddenApiSupport.LaunchAppOutcome(
                     startResult = fbRes,
                     launchApi = fbApi,
@@ -954,7 +962,11 @@ internal class AndroidVirtualDisplayBackend(
                 val fallbackOpts = ActivityOptions.makeBasic().apply {
                     setLaunchDisplayId(displayId)
                 }
-                val (fbRes, fbApi) = HiddenApiSupport.startActivityAsShellWithApi(intent, fallbackOpts.toBundle())
+                val (fbRes, fbApi) = HiddenApiSupport.startActivityAsShellWithApi(
+                    intent = intent,
+                    optionsBundle = fallbackOpts.toBundle(),
+                    callingPackageName = fakeContext.packageName,
+                )
                 HiddenApiSupport.LaunchAppOutcome(
                     startResult = fbRes,
                     launchApi = fbApi,
@@ -2829,7 +2841,7 @@ internal class MuseShizukuServiceCore(
  *
  * 已实现能力：
  * - ping：返回服务进程健康状态；
- * - createVirtualDisplay：基于 FakeContext(com.android.shell) 创建虚拟屏并持续挂载 RGBA_8888 ImageReader；
+ * - createVirtualDisplay：基于 uid 感知的 FakeContext（uid=2000 为 com.android.shell，uid=0 为 root）创建虚拟屏并持续挂载 RGBA_8888 ImageReader；
  * - destroyVirtualDisplay / destroy：释放 VirtualDisplay 与 ImageReader；
  * - launchAppOnDisplay：校验黑名单与 Display0 前台冲突后，通过 ActivityOptions.setLaunchDisplayId + NEW_TASK 启动应用；
  * - injectTap / injectSwipe / injectKey：反射 InputManagerGlobal.injectInputEvent + setDisplayId 定向注入虚拟屏；
