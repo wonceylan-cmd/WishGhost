@@ -39,9 +39,13 @@ Do the work yourself; only stop for the human checkpoints marked
 3. Download the latest APK from
    https://github.com/wonceylan-cmd/wishghost/releases
    and verify its SHA-256 against the digest shown on the release
-   page before installing. Current release: v0.4.19,
-   `wishghost-v0.4.19.apk`,
-   SHA-256 `08d2d1b86771c22a2d95b3a6d56614d71020c1a1c732f1369885000f14ef5c3d`.
+   page before installing. Current release: v0.5.4,
+   `wishghost-v0.5.4.apk`,
+   SHA-256 `8bdd12eb1fa0ab2e2cac8c0d5fc258d7c04694e639169fe701e187fd0bc4eca5`
+   (adds root-Shizuku shell-downgrade virtual display creation,
+   virtual-display `UiAutomation` tree fallback, `device.wake`
+   screen-off wake via Shizuku, and 5 local-only dangerous-permission
+   switches defaulting to OFF).
    If a newer release exists, use its digest instead.
 4. **[HUMAN]** Have the human install the APK on the phone
    (or `adb install` it if they already use ADB), open WishGhost
