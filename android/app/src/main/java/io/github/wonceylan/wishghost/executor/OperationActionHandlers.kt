@@ -24,9 +24,15 @@ import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
 import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
 import io.github.wonceylan.wishghost.service.UiTreeExtractor
+import io.github.wonceylan.wishghost.shizuku.DeviceWakeResult
+import io.github.wonceylan.wishghost.shizuku.ShizukuDeviceWakeOperations
+import io.github.wonceylan.wishghost.shizuku.ShizukuManager
+import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
@@ -59,6 +65,7 @@ class AndroidOperationActionExecutor(
     private val passwordHandoffCoordinator: PasswordHandoffCoordinator? = null,
     private val ocrEngine: OnDeviceOcrEngine? = null,
     private val mainScreenFrameProvider: (() -> OcrImageFrame?)? = null,
+    private val deviceWakeOps: ShizukuDeviceWakeOperations = ShizukuManager,
 ) : OperationActionExecutor {
 
     constructor(context: Context) : this(contextProvider = { context.applicationContext })
@@ -96,6 +103,9 @@ class AndroidOperationActionExecutor(
                 handleGlobalNavigation(service = service, action = action, isHome = true)
             }
             "app.launch" -> handleAppLaunch(params = params)
+            // 息屏唤醒仅负责点亮物理屏（例如 MIUI 息屏冻结场景），不经前台黑名单拦截；
+            // 唤醒后任意 UI 读取或操作仍继续受 SecurityBlacklist / withForegroundGuard 严格约束。
+            "device.wake" -> handleDeviceWake(params = params)
             else -> ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_UNSUPPORTED_ACTION,
@@ -175,7 +185,7 @@ class AndroidOperationActionExecutor(
             }
         }
 
-        if (!textQuery.isNullOrEmpty() && OperationSafetyGuard.containsSensitiveNodeKeyword(textQuery)) {
+        if (!textQuery.isNullOrEmpty() && OperationSafetyGuard.isSensitiveNodeKeywordBlocked(textQuery)) {
             return ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
@@ -344,7 +354,7 @@ class AndroidOperationActionExecutor(
             }
         }
 
-        val sensitiveByNode = OperationSafetyGuard.isSensitiveTargetNode(
+        val sensitiveByNode = OperationSafetyGuard.isSensitiveTargetNodeBlocked(
             isPassword = nodeIsPassword,
             viewIdResourceName = nodeViewId,
             hintText = nodeHint,
@@ -378,6 +388,10 @@ class AndroidOperationActionExecutor(
                     activityClassName = ExecutorRuntimeState.foregroundClassName,
                     pageTitle = null,
                     textCandidates = listOf(textQuery, nodeText, nodeDesc, nodeHint),
+                    nodeIsPassword = nodeIsPassword,
+                    nodeViewIdResourceName = nodeViewId,
+                    nodeHintText = nodeHint,
+                    nodeClassName = nodeClass,
                 )
             ) {
                 is ConfirmationGateDecision.Rejected -> {
@@ -711,6 +725,84 @@ class AndroidOperationActionExecutor(
                 message = "启动应用失败：${e.javaClass.simpleName}",
                 auditSummary = "app.launch 失败：${e.javaClass.simpleName} ($packageName)",
             )
+        }
+    }
+
+    private fun handleDeviceWake(params: JsonObject): ActionExecutionOutcome {
+        val action = "device.wake"
+        if (params.hasNonNull("reason") && params.stringParam("reason") == null) {
+            return invalidParams(action, "device.wake 参数 reason 必须为字符串")
+        }
+        val reason = params.stringParam("reason")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.take(DeviceWakeResult.MAX_REASON_LENGTH)
+            ?: DeviceWakeResult.DEFAULT_REASON
+
+        if (params.hasNonNull("method") && params.stringParam("method") == null) {
+            return invalidParams(action, "device.wake 参数 method 必须为字符串")
+        }
+        val method = params.stringParam("method")
+            ?.trim()
+            ?.lowercase()
+            ?.ifEmpty { DeviceWakeResult.METHOD_AUTO }
+            ?: DeviceWakeResult.METHOD_AUTO
+        if (method !in DeviceWakeResult.ALLOWED_METHODS) {
+            return invalidParams(action, "device.wake 参数 method 非法：仅支持 auto / power_manager / keycode_wakeup")
+        }
+
+        val force = if (params.hasNonNull("force")) {
+            val prim = params["force"] as? JsonPrimitive
+            if (prim == null || prim.isString || prim.booleanOrNull == null) {
+                return invalidParams(action, "device.wake 参数 force 必须为布尔值")
+            }
+            prim.booleanOrNull!!
+        } else {
+            false
+        }
+
+        return when (val res = deviceWakeOps.wakeUpDevice(reason = reason, method = method, force = force)) {
+            is ShizukuOperationResult.Failure -> ActionExecutionOutcome(
+                ok = false,
+                code = res.code,
+                message = res.message,
+                data = buildJsonObject {
+                    put("woken", false)
+                    put("shizuku_status", res.status.wireValue)
+                },
+                auditSummary = "device.wake 失败：${res.code} (shizuku=${res.status.wireValue})",
+            )
+            is ShizukuOperationResult.Success -> {
+                val wake = res.value
+                val data = buildJsonObject {
+                    put("woken", wake.woken)
+                    put("already_awake", wake.alreadyAwake)
+                    wake.interactiveBefore?.let { put("interactive_before", it) }
+                    wake.interactiveAfter?.let { put("interactive_after", it) }
+                    wake.method?.let { put("method", it) }
+                    put("attempted_methods", JsonArray(wake.attemptedMethods.map { JsonPrimitive(it) }))
+                    put("elapsed_ms", wake.elapsedMs)
+                    wake.diagnostic?.takeIf { it.isNotBlank() }?.let { put("diagnostic", it) }
+                }
+                if (wake.ok) {
+                    ActionExecutionOutcome(
+                        ok = true,
+                        code = ErrorCodes.OK,
+                        message = if (wake.alreadyAwake) "already_awake" else "success",
+                        data = data,
+                        auditSummary = "device.wake 成功：method=${wake.method ?: "unknown"}, already_awake=${wake.alreadyAwake}, before=${wake.interactiveBefore}, after=${wake.interactiveAfter}",
+                    )
+                } else {
+                    val code = wake.errorCode ?: ErrorCodes.ERR_ACTION_FAILED
+                    ActionExecutionOutcome(
+                        ok = false,
+                        code = code,
+                        message = wake.errorMessage ?: "息屏唤醒失败",
+                        data = data,
+                        auditSummary = "device.wake 失败：$code (diag=${wake.diagnostic ?: "unknown"})",
+                    )
+                }
+            }
         }
     }
 

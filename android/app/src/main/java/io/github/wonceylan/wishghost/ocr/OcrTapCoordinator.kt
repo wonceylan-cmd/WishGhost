@@ -37,6 +37,8 @@ object OcrCoordinator {
         val blocks: List<OcrTextBlock> = emptyList(),
         val redactedCount: Int = 0,
         val errorMessage: String? = null,
+        val errorCode: String? = null,
+        val suspectedSecureWindow: Boolean = false,
     ) {
         fun applyToTreeData(baseData: JsonObject, baseRedactedCount: Int): JsonObject {
             return buildJsonObject {
@@ -52,6 +54,11 @@ object OcrCoordinator {
                     engineName?.let { put("ocr_engine", it) }
                     put("ocr_block_count", blocks.size)
                     put("ocr_blocks", json.encodeToJsonElement(blocks))
+                    errorCode?.let { put("ocr_error_code", it) }
+                    if (suspectedSecureWindow) {
+                        put("suspected_secure_window", true)
+                        put("black_frame", true)
+                    }
                     errorMessage?.let { put("ocr_error", it) }
                 }
             }
@@ -59,10 +66,10 @@ object OcrCoordinator {
 
         fun auditSuffix(): String {
             if (!triggered) return ""
-            return if (errorMessage != null) {
-                ", ocr=failed(reason=${triggerReason ?: "unknown"})"
-            } else {
-                ", ocr=triggered(reason=${triggerReason ?: "unknown"}, blocks=${blocks.size}, redacted=$redactedCount)"
+            return when {
+                suspectedSecureWindow -> ", ocr=secure_window_suspected(reason=${triggerReason ?: "unknown"})"
+                errorMessage != null -> ", ocr=failed(reason=${triggerReason ?: "unknown"})"
+                else -> ", ocr=triggered(reason=${triggerReason ?: "unknown"}, blocks=${blocks.size}, redacted=$redactedCount)"
             }
         }
     }
@@ -85,6 +92,7 @@ object OcrCoordinator {
         ocrEngine: OnDeviceOcrEngine?,
         frameProvider: () -> OcrImageFrame?,
         sparseThreshold: Int = OcrFallbackPolicy.DEFAULT_SPARSE_NODE_THRESHOLD,
+        blackFrameDetector: (OcrImageFrame) -> BlackFrameAnalysis = BlackFrameDetector::analyzeFrame,
     ): TreeOcrAugmentResult {
         val decision = OcrFallbackPolicy.evaluateTrigger(
             nodes = nodes,
@@ -112,6 +120,18 @@ object OcrCoordinator {
             )
 
         return try {
+            val analysis = runCatching { blackFrameDetector(frame) }
+                .getOrElse { BlackFrameDetector.degraded(BlackFrameDetector.REASON_DECODE_UNAVAILABLE) }
+            if (analysis.isBlackFrame) {
+                return TreeOcrAugmentResult(
+                    triggered = true,
+                    triggerReason = decision.reason,
+                    engineName = ocrEngine.engineName,
+                    errorCode = ErrorCodes.ERR_SECURE_WINDOW_SUSPECTED,
+                    suspectedSecureWindow = true,
+                    errorMessage = "${BlackFrameDetector.MESSAGE_SUSPECTED_SECURE_WINDOW}，已跳过 OCR",
+                )
+            }
             when (val rec = ocrEngine.recognize(frame)) {
                 is OcrRecognitionResult.Failure -> TreeOcrAugmentResult(
                     triggered = true,
@@ -154,6 +174,7 @@ object OcrCoordinator {
         extraAuditSuffix: () -> String = { "" },
         sensitiveConfirmGate: SensitiveConfirmationGate? = null,
         includeDisplayIdInData: Boolean = (displayId > UiSnapshotRegistry.DEFAULT_DISPLAY_ID),
+        blackFrameDetector: (OcrImageFrame) -> BlackFrameAnalysis = BlackFrameDetector::analyzeFrame,
     ): ActionExecutionOutcome {
         val normalizedQuery = queryText.trim()
         if (normalizedQuery.isEmpty()) {
@@ -165,8 +186,8 @@ object OcrCoordinator {
             )
         }
 
-        // Tier 3 硬拒绝：查询词命中敏感操作关键词（付款/转账/密码/验证码/银行/钱包等）
-        if (OperationSafetyGuard.containsSensitiveNodeKeyword(normalizedQuery)) {
+        // Tier 3 硬拒绝：查询词命中敏感操作关键词（付款/转账/密码/验证码/银行/钱包/账号安全等，开关开时交由 Gate 判定与审计）
+        if (OperationSafetyGuard.isSensitiveNodeKeywordBlocked(normalizedQuery)) {
             return ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
@@ -206,6 +227,25 @@ object OcrCoordinator {
             )
 
         val processed = try {
+            val analysis = runCatching { blackFrameDetector(frame) }
+                .getOrElse { BlackFrameDetector.degraded(BlackFrameDetector.REASON_DECODE_UNAVAILABLE) }
+            if (analysis.isBlackFrame) {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = ErrorCodes.ERR_SECURE_WINDOW_SUSPECTED,
+                    message = "${BlackFrameDetector.MESSAGE_SUSPECTED_SECURE_WINDOW}，无法执行 $action",
+                    data = buildJsonObject {
+                        if (includeDisplayIdInData) put("display_id", displayId)
+                        put("source", OcrTextBlock.SOURCE_OCR)
+                        put("suspected_secure_window", true)
+                        put("black_frame", true)
+                        put("sample_count", analysis.sampleCount)
+                        put("mean_luminance", BlackFrameDetector.round2(analysis.meanLuminance))
+                        put("luminance_variance", BlackFrameDetector.round2(analysis.luminanceVariance))
+                    },
+                    auditSummary = "$action 拦截：${ErrorCodes.ERR_SECURE_WINDOW_SUSPECTED} (display_id=$displayId, source=ocr, samples=${analysis.sampleCount}, mean=${BlackFrameDetector.round2(analysis.meanLuminance)}, var=${BlackFrameDetector.round2(analysis.luminanceVariance)})",
+                )
+            }
             when (val rec = ocrEngine.recognize(frame)) {
                 is OcrRecognitionResult.Failure -> {
                     return ActionExecutionOutcome(
@@ -276,10 +316,10 @@ object OcrCoordinator {
                 val targetBlock = match.block
                 val rawTargetText = processed.rawTexts.getOrNull(match.blockIndex)
 
-                // Tier 3 硬拒绝：命中脱敏块或敏感支付/密码/验证码关键词
+                // Tier 3 硬拒绝：命中脱敏块或敏感支付/密码/验证码/账号安全关键词（开关开时交由 Gate 判定与审计）
                 val hardBlocked = targetBlock.redacted ||
-                    OperationSafetyGuard.isSensitiveTargetNode(text = targetBlock.text) ||
-                    OperationSafetyGuard.containsSensitiveNodeKeyword(rawTargetText)
+                    OperationSafetyGuard.isSensitiveTargetNodeBlocked(text = targetBlock.text) ||
+                    OperationSafetyGuard.isSensitiveNodeKeywordBlocked(rawTargetText)
                 if (hardBlocked) {
                     return ActionExecutionOutcome(
                         ok = false,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gzip
 import io
 import json
 import ssl
@@ -185,7 +186,7 @@ class BrainClientCryptoAndProtocolTests(unittest.TestCase):
         # Phone verifies signature, decrypts request, encrypts & signs response.
         inner_req, resp_env = self.phone.handle_request_envelope(req_env, now=fixed_now + 2)
         self.assertEqual(inner_req["action"], "ui.tree")
-        self.assertEqual(inner_req["params"], {"max_depth": 8})
+        self.assertEqual(inner_req["params"], {"max_depth": 8, "accept_encoding": "gzip"})
         self.assertFalse(inner_req["requires_approval"])
 
         # Brain verifies phone signature, checks task_id/seq/expiry, decrypts response.
@@ -1104,6 +1105,216 @@ class BrainClientHTTPAndCLITests(unittest.TestCase):
         self.assertEqual(parsed.ocr_block_count, 1)
         self.assertEqual(len(parsed.ocr_blocks), 1)
         self.assertEqual(parsed.ocr_blocks[0]["source"], "ocr")
+
+    def test_dhizuku_app_management_actions_policy(self) -> None:
+        from brain_client.policy import PHASE2_OPERATION_ACTIONS, evaluate_action
+
+        for act in ("app.freeze", "app.unfreeze", "app.hide", "app.unhide"):
+            self.assertIn(act, PHASE2_OPERATION_ACTIONS)
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_action(act, allow_operations=False)
+            dec = evaluate_action(act, allow_operations=True)
+            self.assertEqual(dec.action, act)
+            self.assertFalse(dec.requires_approval)
+
+    def test_tree_gzip_negotiation_decompression_logging_and_debug_plaintext_switch(self) -> None:
+        from brain_client.client import MAX_DECOMPRESSED_TREE_BYTES, parse_ui_tree_data
+
+        client = BrainClient(ClientConfig.load(self.cfg_path), warn_key_permissions=False)
+        fixed_now = 1797338000
+        # 1. BrainClient automatically declares accept_encoding="gzip" for ui.tree / display.tree,
+        #    and leaves non-tree actions (device.status) untouched.
+        req_tree, _ = client.create_task_envelope("ui.tree", {"max_nodes": 100}, now=fixed_now)
+        inner_req_tree, _ = self.phone.handle_request_envelope(req_tree, now=fixed_now + 1)
+        self.assertEqual(inner_req_tree["params"]["accept_encoding"], "gzip")
+        self.assertEqual(inner_req_tree["params"]["max_nodes"], 100)
+
+        req_vd, _ = client.create_task_envelope(
+            "display.tree", {"display_id": 2}, allow_virtual_display=True, now=fixed_now + 2
+        )
+        inner_req_vd, _ = self.phone.handle_request_envelope(req_vd, now=fixed_now + 3)
+        self.assertEqual(inner_req_vd["params"]["accept_encoding"], "gzip")
+
+        req_status, _ = client.create_task_envelope("device.status", {}, now=fixed_now + 4)
+        inner_req_status, _ = self.phone.handle_request_envelope(req_status, now=fixed_now + 5)
+        self.assertNotIn("accept_encoding", inner_req_status["params"])
+
+        # 2. Compressed gzip level-1 response is decrypted, decompressed, logged, and restored
+        pruned_tree = {
+            "diff_mode": "full",
+            "fingerprint": "fp_abcdef0123456789",
+            "package_name": "com.example.shop",
+            "node_count": 2,
+            "ref_count": 1,
+            "snapshot_ts_ms": 1797338000000,
+            "nodes": [
+                {
+                    "index": 0,
+                    "parent_index": -1,
+                    "class_name": "FrameLayout",
+                    "bounds": {"left": 0, "top": 0, "right": 1080, "bottom": 2400},
+                },
+                {
+                    "index": 1,
+                    "parent_index": 0,
+                    "class_name": "Button",
+                    "view_id": "com.example.shop:id/buy",
+                    "text": "立即购买",
+                    "bounds": {"left": 100, "top": 200, "right": 400, "bottom": 280},
+                    "clickable": True,
+                    "ref": "e_12345678",
+                },
+            ],
+        }
+        raw_json_bytes = json.dumps(pruned_tree, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw_json_bytes, compresslevel=1)
+        gz_b64 = base64.b64encode(gz_bytes).decode("ascii")
+
+        req_gz, _ = client.create_task_envelope("ui.tree", {}, now=fixed_now + 6)
+        _, resp_gz = self.phone.handle_request_envelope(
+            req_gz,
+            now=fixed_now + 7,
+            response_payload={
+                "ok": True,
+                "code": "OK",
+                "message": "success",
+                "policy": {"local_requires_approval": False, "redacted_count": 0},
+                "data": {
+                    "encoding": "gzip",
+                    "compression_level": 1,
+                    "pruned": True,
+                    "raw_bytes": len(raw_json_bytes),
+                    "compressed_bytes": len(gz_bytes),
+                    "payload_base64": gz_b64,
+                    "fingerprint": "fp_abcdef0123456789",
+                    "node_count": 2,
+                    "truncated": False,
+                },
+            },
+        )
+
+        with self.assertLogs("brain_client", level="INFO") as logs:
+            meta, inner_resp = client.verify_and_decrypt_response(
+                resp_gz,
+                expected_task_id=req_gz["task_id"],
+                expected_seq=req_gz["seq"],
+                now=fixed_now + 8,
+            )
+        self.assertTrue(any("Decompressed tree response: encoding=gzip" in line for line in logs.output))
+        self.assertEqual(inner_resp["data"], pruned_tree)
+        self.assertEqual(meta["compression"]["encoding"], "gzip")
+        self.assertEqual(meta["compression"]["compressed_bytes"], len(gz_bytes))
+        self.assertEqual(meta["compression"]["decompressed_bytes"], len(raw_json_bytes))
+
+        parsed = parse_ui_tree_data(inner_resp["data"])
+        self.assertEqual(parsed.node_count, 2)
+        self.assertEqual(parsed.refs_map()["e_12345678"]["text"], "立即购买")
+
+        # 3. Debug plaintext switch (config, env, and CLI --plaintext-tree) omits accept_encoding
+        plain_cfg = ClientConfig.load(
+            self.cfg_path,
+            env={"BRAIN_DEBUG_PLAINTEXT_TREE": "true"},
+        )
+        self.assertTrue(plain_cfg.debug_plaintext_tree)
+        plain_client = BrainClient(plain_cfg, warn_key_permissions=False)
+        req_plain, _ = plain_client.create_task_envelope("ui.tree", {}, now=fixed_now + 9)
+        inner_plain, _ = self.phone.handle_request_envelope(req_plain, now=fixed_now + 10)
+        self.assertNotIn("accept_encoding", inner_plain["params"])
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cli_main(
+                [
+                    "submit",
+                    "--config",
+                    str(self.cfg_path),
+                    "--action",
+                    "ui.tree",
+                    "--plaintext-tree",
+                    "--wait-ms",
+                    "5000",
+                ]
+            )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        cli_out = json.loads(stdout.getvalue())
+        self.assertNotIn("accept_encoding", cli_out["response"]["data"]["params"])
+
+        # 4. Reject corrupt gzip stream & oversized gzip bomb
+        req_bad, _ = client.create_task_envelope("ui.tree", {}, now=fixed_now + 11)
+        _, resp_bad = self.phone.handle_request_envelope(
+            req_bad,
+            now=fixed_now + 12,
+            response_payload={
+                "ok": True,
+                "code": "OK",
+                "message": "success",
+                "policy": {"local_requires_approval": False, "redacted_count": 0},
+                "data": {"encoding": "gzip", "payload_base64": base64.b64encode(b"not-gzip").decode("ascii")},
+            },
+        )
+        with self.assertRaises(ProtocolError):
+            client.verify_and_decrypt_response(
+                resp_bad,
+                expected_task_id=req_bad["task_id"],
+                expected_seq=req_bad["seq"],
+                now=fixed_now + 13,
+            )
+
+        bomb_gz = gzip.compress(b"A" * (MAX_DECOMPRESSED_TREE_BYTES + 128), compresslevel=1)
+        req_bomb, _ = client.create_task_envelope("ui.tree", {}, now=fixed_now + 14)
+        _, resp_bomb = self.phone.handle_request_envelope(
+            req_bomb,
+            now=fixed_now + 15,
+            response_payload={
+                "ok": True,
+                "code": "OK",
+                "message": "success",
+                "policy": {"local_requires_approval": False, "redacted_count": 0},
+                "data": {"encoding": "gzip", "payload_base64": base64.b64encode(bomb_gz).decode("ascii")},
+            },
+        )
+        with self.assertRaises(ProtocolError):
+            client.verify_and_decrypt_response(
+                resp_bomb,
+                expected_task_id=req_bomb["task_id"],
+                expected_seq=req_bomb["seq"],
+                now=fixed_now + 16,
+            )
+
+    def test_device_wake_policy_params_and_tree_fallback_source_parsing(self) -> None:
+        from brain_client.client import build_device_wake_params, parse_ui_tree_data
+        from brain_client.policy import PHASE2_OPERATION_ACTIONS, evaluate_action
+
+        self.assertIn("device.wake", PHASE2_OPERATION_ACTIONS)
+        with self.assertRaises(ActionNotAllowedError):
+            evaluate_action("device.wake", allow_operations=False)
+        dec = evaluate_action("device.wake", allow_operations=True)
+        self.assertEqual(dec.action, "device.wake")
+        self.assertFalse(dec.requires_approval)
+
+        self.assertEqual(build_device_wake_params(), {})
+        self.assertEqual(
+            build_device_wake_params(reason="miui_wake", method="KEYCODE_WAKEUP", force=True),
+            {"reason": "miui_wake", "method": "keycode_wakeup", "force": True},
+        )
+        with self.assertRaises(ProtocolError):
+            build_device_wake_params(method="power_toggle")
+        with self.assertRaises(ProtocolError):
+            build_device_wake_params(force="true")  # type: ignore[arg-type]
+
+        parsed_fb = parse_ui_tree_data(
+            {
+                "fingerprint": "fp_xhs_001",
+                "diff_mode": "full",
+                "package_name": "com.xingin.xhs",
+                "source": "uiautomation_fallback",
+                "node_count": 1,
+                "nodes": [],
+            }
+        )
+        self.assertEqual(parsed_fb.source, "uiautomation_fallback")
+        parsed_normal = parse_ui_tree_data({"fingerprint": "fp_xhs_002", "diff_mode": "full", "nodes": []})
+        self.assertIsNone(parsed_normal.source)
 
 
 if __name__ == "__main__":

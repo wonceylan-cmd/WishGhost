@@ -12,6 +12,8 @@ import io.github.wonceylan.wishghost.crypto.PublicKeyCodec
 import io.github.wonceylan.wishghost.crypto.ReplayProtectionStore
 import io.github.wonceylan.wishghost.crypto.ResponsePolicyInfo
 import io.github.wonceylan.wishghost.crypto.TaskResponsePayload
+import io.github.wonceylan.wishghost.dhizuku.DhizukuAppActionExecutor
+import io.github.wonceylan.wishghost.dhizuku.DhizukuAppActionHandlers
 import io.github.wonceylan.wishghost.guard.ActionPolicy
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.PolicyDecision
@@ -121,6 +123,7 @@ class TaskExecutionEngine(
     private val programUiTreeProvider: ((Int) -> UiTreeCaptureResult)? = null,
     private val programExecutor: ProgramActionExecutor? = null,
     private val passwordHandoffCoordinator: PasswordHandoffCoordinator? = null,
+    private val dhizukuAppExecutor: DhizukuAppActionExecutor = DhizukuAppActionHandlers(),
 ) : TaskDispatcherHook {
 
     private val effectiveProgramExecutor: ProgramActionExecutor = programExecutor ?: ProgramActionHandlers(
@@ -566,11 +569,13 @@ class TaskExecutionEngine(
                     )
                 }
                 is PolicyDecision.AllowSelfUpdate -> {
-                    // Step 4: 带超时的签名自更新执行（下载/SHA-256/证书/包名/versionCode校验 + PackageInstaller会话）
+                    // Step 4: 带超时的签名自更新执行（下载/SHA-256/证书/包名/versionCode校验 + Dhizuku静默或PackageInstaller弹窗）
+                    val selfUpdateTimeoutMs = maxOf(taskTimeoutMs, 60_000L)
                     val outcome = executeActionWithTimeout(
                         action = decision.action,
-                        timeoutMessage = "自更新任务执行超过 ${taskTimeoutMs / 1000L}s 上限",
+                        timeoutMessage = "自更新任务执行超过 ${selfUpdateTimeoutMs / 1000L}s 上限",
                         exceptionErrorCode = ErrorCodes.ERR_ACTION_FAILED,
+                        overrideTimeoutMs = selfUpdateTimeoutMs,
                     ) {
                         selfUpdateExecutor.executeSelfUpdate(decision.action, paramsObj)
                     }
@@ -646,6 +651,29 @@ class TaskExecutionEngine(
                 }
                 is PolicyDecision.AllowHandoff -> {
                     val outcome = handleHandoffResume(paramsObj)
+                    Triple(
+                        TaskResponsePayload(
+                            ok = outcome.ok,
+                            code = outcome.code,
+                            message = outcome.message,
+                            policy = ResponsePolicyInfo(
+                                localRequiresApproval = decision.localRequiresApproval || outcome.localRequiresApproval,
+                                redactedCount = outcome.redactedCount,
+                            ),
+                            data = outcome.data,
+                        ),
+                        decision.action,
+                        outcome.auditSummary,
+                    )
+                }
+                is PolicyDecision.AllowDhizukuAppControl -> {
+                    val outcome = executeActionWithTimeout(
+                        action = decision.action,
+                        timeoutMessage = "Dhizuku 应用管理任务执行超过 ${taskTimeoutMs / 1000L}s 上限",
+                        exceptionErrorCode = ErrorCodes.ERR_ACTION_FAILED,
+                    ) {
+                        dhizukuAppExecutor.executeDhizukuAppAction(decision.action, paramsObj)
+                    }
                     Triple(
                         TaskResponsePayload(
                             ok = outcome.ok,

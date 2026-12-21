@@ -28,6 +28,7 @@ import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
+import io.github.wonceylan.wishghost.ocr.BlackFrameDetector
 import io.github.wonceylan.wishghost.ocr.OcrCoordinateMapper
 import io.github.wonceylan.wishghost.ocr.OcrImageFrame
 import java.util.concurrent.CopyOnWriteArraySet
@@ -285,6 +286,7 @@ class MuseAccessibilityService : AccessibilityService() {
             return UiTreeCaptureResult.Blocked(
                 errorCode = ErrorCodes.ERR_ACTION_FAILED,
                 message = "虚拟屏 displayId=$displayId 当前无可用无障碍窗口",
+                noAccessibilityWindow = true,
             )
         }
 
@@ -331,6 +333,7 @@ class MuseAccessibilityService : AccessibilityService() {
                 return UiTreeCaptureResult.Blocked(
                     errorCode = ErrorCodes.ERR_ACTION_FAILED,
                     message = "虚拟屏 displayId=$displayId 窗口根节点不可用",
+                    noAccessibilityWindow = true,
                 )
             }
 
@@ -1120,6 +1123,9 @@ class MuseAccessibilityService : AccessibilityService() {
         override val isFocused: Boolean
             get() = info.isFocused
 
+        override val isScrollable: Boolean
+            get() = info.isScrollable
+
         override val isVisibleToUser: Boolean
             get() = info.isVisibleToUser
 
@@ -1208,6 +1214,19 @@ class MuseAccessibilityService : AccessibilityService() {
         val origHeight = rawBitmap.height.coerceAtLeast(1)
         val displayWidth = resources.displayMetrics.widthPixels.takeIf { it > 0 } ?: origWidth
         val displayHeight = resources.displayMetrics.heightPixels.takeIf { it > 0 } ?: origHeight
+        val blackFrameAnalysis = BlackFrameDetector.analyzeBitmap(rawBitmap)
+        if (blackFrameAnalysis.isBlackFrame) {
+            if (!rawBitmap.isRecycled) {
+                runCatching { rawBitmap.recycle() }
+            }
+            return OcrImageFrame(
+                frameWidth = origWidth,
+                frameHeight = origHeight,
+                displayWidth = displayWidth,
+                displayHeight = displayHeight,
+                blackFrameAnalysis = blackFrameAnalysis,
+            )
+        }
         val (targetW, targetH) = OcrCoordinateMapper.computeScaledDimensions(
             srcWidth = origWidth,
             srcHeight = origHeight,
@@ -1239,6 +1258,7 @@ class MuseAccessibilityService : AccessibilityService() {
                     runCatching { frameBitmap.recycle() }
                 }
             },
+            blackFrameAnalysis = blackFrameAnalysis,
         )
     }
 

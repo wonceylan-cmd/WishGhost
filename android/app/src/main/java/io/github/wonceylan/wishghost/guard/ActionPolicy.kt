@@ -46,6 +46,12 @@ sealed class PolicyDecision {
         override val localRequiresApproval: Boolean = false
     }
 
+    data class AllowDhizukuAppControl(
+        override val action: String,
+    ) : PolicyDecision() {
+        override val localRequiresApproval: Boolean = false
+    }
+
     data class Reject(
         override val action: String,
         val errorCode: String,
@@ -86,6 +92,7 @@ object ActionPolicy {
         "ui.back",
         "ui.home",
         "app.launch",
+        "device.wake",
     )
 
     val virtualDisplayWhitelist: Set<String> = setOf(
@@ -121,6 +128,13 @@ object ActionPolicy {
 
     val handoffWhitelist: Set<String> = setOf(
         "handoff.resume",
+    )
+
+    val dhizukuAppControlWhitelist: Set<String> = setOf(
+        "app.freeze",
+        "app.unfreeze",
+        "app.hide",
+        "app.unhide",
     )
 
     private val actionPattern = Regex("^[a-z0-9_]+(\\.[a-z0-9_]+)+$")
@@ -175,6 +189,10 @@ object ActionPolicy {
 
         if (normalized in handoffWhitelist) {
             return PolicyDecision.AllowHandoff(action = normalized)
+        }
+
+        if (normalized in dhizukuAppControlWhitelist) {
+            return PolicyDecision.AllowDhizukuAppControl(action = normalized)
         }
 
         if (normalized.startsWith("appops.") ||

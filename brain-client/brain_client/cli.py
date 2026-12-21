@@ -83,6 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_submit.add_argument("--params", default="{}", help="动作参数 JSON 对象字符串 (默认: '{}')")
     p_submit.add_argument("--wait-ms", type=int, default=None, help="同步挂起等待响应毫秒数 (0..30000)")
     p_submit.add_argument("--ttl", type=int, default=None, help=f"信封有效期秒数 (0..300, 默认: {DEFAULT_TTL_SECONDS})")
+    p_submit.add_argument(
+        "--plaintext-tree",
+        action="store_true",
+        help="调试开关：拉取未压缩未裁剪的明文界面树（不声明 accept_encoding=gzip）",
+    )
 
     # 4. poll
     p_poll = sub.add_parser(
@@ -222,6 +227,7 @@ def _cmd_submit(args: argparse.Namespace) -> int:
         params,
         wait_ms=args.wait_ms,
         ttl_seconds=args.ttl,
+        debug_plaintext_tree=True if args.plaintext_tree else None,
     )
     print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
     return 0

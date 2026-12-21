@@ -32,4 +32,7 @@ interface IMuseShizukuService {
     String recoverMainDisplayImeBinding(int virtualDisplayId, String baselineJson, boolean allowFocusBounce) = 23;
     String recoverMainDisplayImeBindingWithOptions(int virtualDisplayId, String baselineJson, boolean allowFocusBounce, boolean bounceOnImeInputHidden) = 24;
     String createVirtualDisplayWithImePolicy(String name, int width, int height, int densityDpi, boolean ownFocus, String imePolicyMode) = 25;
+    int[] getActiveDisplayIds() = 26;
+    String dumpDisplayTreeViaUiAutomation(int displayId, int maxNodes, int timeoutMs) = 27;
+    String wakeUpDevice(String reason, String method, boolean force) = 28;
 }

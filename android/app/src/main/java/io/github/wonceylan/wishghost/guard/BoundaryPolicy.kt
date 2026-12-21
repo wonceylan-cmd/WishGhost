@@ -22,6 +22,9 @@ sealed class BoundaryDecision {
 
     data class Allow(
         val reason: String = "allowed",
+        val bypassedCategory: DangerousPermissionCategory? = null,
+        val bypassedCategories: Set<DangerousPermissionCategory> =
+            if (bypassedCategory != null) setOf(bypassedCategory) else emptySet(),
     ) : BoundaryDecision() {
         override val tier: BoundaryTier = BoundaryTier.ALLOW
     }
@@ -573,30 +576,224 @@ object BoundaryPolicy {
             isDialerPackage(packageName)
     }
 
+    private val privilegeEscalationActivityCategoryMap: Map<String, DangerousPermissionCategory> = mapOf(
+        // PRIVILEGE: 提权链与特殊权限
+        "accessibility" to DangerousPermissionCategory.PRIVILEGE,
+        "notificationaccess" to DangerousPermissionCategory.PRIVILEGE,
+        "notificationlistener" to DangerousPermissionCategory.PRIVILEGE,
+        "deviceadmin" to DangerousPermissionCategory.PRIVILEGE,
+        "vpndialog" to DangerousPermissionCategory.PRIVILEGE,
+        "vpnsettings" to DangerousPermissionCategory.PRIVILEGE,
+        "manageoverlay" to DangerousPermissionCategory.PRIVILEGE,
+        "drawoverlay" to DangerousPermissionCategory.PRIVILEGE,
+        "systemalertwindow" to DangerousPermissionCategory.PRIVILEGE,
+        "manageunknownappsources" to DangerousPermissionCategory.PRIVILEGE,
+        "requestinstallpackages" to DangerousPermissionCategory.PRIVILEGE,
+        "externalsources" to DangerousPermissionCategory.PRIVILEGE,
+        "manageallfilesaccess" to DangerousPermissionCategory.PRIVILEGE,
+        "manageexternalstorage" to DangerousPermissionCategory.PRIVILEGE,
+        "writesettings" to DangerousPermissionCategory.PRIVILEGE,
+        "managesystemsettings" to DangerousPermissionCategory.PRIVILEGE,
+        "specialaccess" to DangerousPermissionCategory.PRIVILEGE,
+        "usageaccess" to DangerousPermissionCategory.PRIVILEGE,
+        // FACTORY_RESET: 恢复出厂与清数据
+        "masterclear" to DangerousPermissionCategory.FACTORY_RESET,
+        "factoryreset" to DangerousPermissionCategory.FACTORY_RESET,
+        "resetdashboard" to DangerousPermissionCategory.FACTORY_RESET,
+        "privacyreset" to DangerousPermissionCategory.FACTORY_RESET,
+        // ACCOUNT_SECURITY: 锁屏/生物识别/应用锁
+        "chooselock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "confirmlock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "confirmdevicecredential" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "biometric" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "fingerprint" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "facesettings" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "applock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+    )
+
+    private val privilegeEscalationTextCategoryMap: Map<String, DangerousPermissionCategory> = mapOf(
+        // ACCOUNT_SECURITY
+        "关闭锁屏" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "更改锁屏密码" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "修改锁屏密码" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "锁屏密码" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        // FACTORY_RESET
+        "恢复出厂" to DangerousPermissionCategory.FACTORY_RESET,
+        "清除所有数据" to DangerousPermissionCategory.FACTORY_RESET,
+        "抹掉所有数据" to DangerousPermissionCategory.FACTORY_RESET,
+        "重置手机" to DangerousPermissionCategory.FACTORY_RESET,
+        "备份与重置" to DangerousPermissionCategory.FACTORY_RESET,
+        "备份和重置" to DangerousPermissionCategory.FACTORY_RESET,
+        "factory reset" to DangerousPermissionCategory.FACTORY_RESET,
+        "erase all data" to DangerousPermissionCategory.FACTORY_RESET,
+        // PRIVILEGE
+        "无障碍" to DangerousPermissionCategory.PRIVILEGE,
+        "辅助功能" to DangerousPermissionCategory.PRIVILEGE,
+        "通知使用权" to DangerousPermissionCategory.PRIVILEGE,
+        "通知监听" to DangerousPermissionCategory.PRIVILEGE,
+        "设备和应用通知" to DangerousPermissionCategory.PRIVILEGE,
+        "设备管理器" to DangerousPermissionCategory.PRIVILEGE,
+        "设备管理应用" to DangerousPermissionCategory.PRIVILEGE,
+        "激活此设备管理" to DangerousPermissionCategory.PRIVILEGE,
+        "停用此设备管理" to DangerousPermissionCategory.PRIVILEGE,
+        "悬浮窗" to DangerousPermissionCategory.PRIVILEGE,
+        "显示在其他应用的上层" to DangerousPermissionCategory.PRIVILEGE,
+        "出现在其他应用上方" to DangerousPermissionCategory.PRIVILEGE,
+        "安装未知应用" to DangerousPermissionCategory.PRIVILEGE,
+        "未知来源应用" to DangerousPermissionCategory.PRIVILEGE,
+        "允许来自此来源" to DangerousPermissionCategory.PRIVILEGE,
+        "所有文件访问" to DangerousPermissionCategory.PRIVILEGE,
+        "访问所有文件" to DangerousPermissionCategory.PRIVILEGE,
+        "修改系统设置" to DangerousPermissionCategory.PRIVILEGE,
+        "特殊应用权限" to DangerousPermissionCategory.PRIVILEGE,
+        "使用情况访问权限" to DangerousPermissionCategory.PRIVILEGE,
+        "vpn配置" to DangerousPermissionCategory.PRIVILEGE,
+        "网络连接请求" to DangerousPermissionCategory.PRIVILEGE,
+        "始终开启的vpn" to DangerousPermissionCategory.PRIVILEGE,
+        "关闭无障碍" to DangerousPermissionCategory.PRIVILEGE,
+        "停用无障碍" to DangerousPermissionCategory.PRIVILEGE,
+        "关闭通知使用权" to DangerousPermissionCategory.PRIVILEGE,
+        "accessibility service" to DangerousPermissionCategory.PRIVILEGE,
+        "notification access" to DangerousPermissionCategory.PRIVILEGE,
+        "notification listener" to DangerousPermissionCategory.PRIVILEGE,
+        "device admin" to DangerousPermissionCategory.PRIVILEGE,
+        "display over other apps" to DangerousPermissionCategory.PRIVILEGE,
+        "draw over other apps" to DangerousPermissionCategory.PRIVILEGE,
+        "install unknown apps" to DangerousPermissionCategory.PRIVILEGE,
+        "all files access" to DangerousPermissionCategory.PRIVILEGE,
+        "modify system settings" to DangerousPermissionCategory.PRIVILEGE,
+    )
+
+    private val settingsHardDenyActivityCategoryMap: Map<String, DangerousPermissionCategory> = mapOf(
+        // ACCOUNT_SECURITY（注：encryption 与 backupsettings 归类拿不准，故意不映射以保持硬拒绝）
+        "securitydashboard" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "securitysettings" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "privacydashboard" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "privacysettings" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "password" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "chooselock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "confirmlock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "fingerprint" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "faceenroll" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "facesettings" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "biometric" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "applock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "credential" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "accountdashboard" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "accountsettings" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "manageaccounts" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "addaccount" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "usercenter" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        // PRIVILEGE
+        "accessibility" to DangerousPermissionCategory.PRIVILEGE,
+        "notificationaccess" to DangerousPermissionCategory.PRIVILEGE,
+        "notificationlistener" to DangerousPermissionCategory.PRIVILEGE,
+        "deviceadmin" to DangerousPermissionCategory.PRIVILEGE,
+        "vpn" to DangerousPermissionCategory.PRIVILEGE,
+        "specialaccess" to DangerousPermissionCategory.PRIVILEGE,
+        "drawoverlay" to DangerousPermissionCategory.PRIVILEGE,
+        "manageoverlay" to DangerousPermissionCategory.PRIVILEGE,
+        "manageexternalstorage" to DangerousPermissionCategory.PRIVILEGE,
+        "manageunknownappsources" to DangerousPermissionCategory.PRIVILEGE,
+        "writesettings" to DangerousPermissionCategory.PRIVILEGE,
+        "usageaccess" to DangerousPermissionCategory.PRIVILEGE,
+        // FACTORY_RESET
+        "masterclear" to DangerousPermissionCategory.FACTORY_RESET,
+        "factoryreset" to DangerousPermissionCategory.FACTORY_RESET,
+        "resetdashboard" to DangerousPermissionCategory.FACTORY_RESET,
+    )
+
+    private val settingsHardDenyTitleCategoryMap: Map<String, DangerousPermissionCategory> = mapOf(
+        // ACCOUNT_SECURITY
+        "密码与安全" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "密码和安全" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "安全与隐私" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "隐私安全" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "锁屏密码" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "指纹" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "人脸" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "面部识别" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "生物识别" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "应用锁" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "私密保险箱" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "账号中心" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "账号与同步" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "账户" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "帐号" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "security" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "password" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "biometric" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "fingerprint" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "app lock" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        "accounts" to DangerousPermissionCategory.ACCOUNT_SECURITY,
+        // PRIVILEGE
+        "无障碍" to DangerousPermissionCategory.PRIVILEGE,
+        "辅助功能" to DangerousPermissionCategory.PRIVILEGE,
+        "通知使用权" to DangerousPermissionCategory.PRIVILEGE,
+        "通知监听" to DangerousPermissionCategory.PRIVILEGE,
+        "设备管理器" to DangerousPermissionCategory.PRIVILEGE,
+        "设备管理应用" to DangerousPermissionCategory.PRIVILEGE,
+        "vpn" to DangerousPermissionCategory.PRIVILEGE,
+        "特殊应用权限" to DangerousPermissionCategory.PRIVILEGE,
+        "悬浮窗" to DangerousPermissionCategory.PRIVILEGE,
+        "安装未知应用" to DangerousPermissionCategory.PRIVILEGE,
+        "所有文件访问" to DangerousPermissionCategory.PRIVILEGE,
+        "修改系统设置" to DangerousPermissionCategory.PRIVILEGE,
+        "accessibility" to DangerousPermissionCategory.PRIVILEGE,
+        "device admin" to DangerousPermissionCategory.PRIVILEGE,
+        // FACTORY_RESET
+        "备份与重置" to DangerousPermissionCategory.FACTORY_RESET,
+        "备份和重置" to DangerousPermissionCategory.FACTORY_RESET,
+        "恢复出厂" to DangerousPermissionCategory.FACTORY_RESET,
+        "清除所有数据" to DangerousPermissionCategory.FACTORY_RESET,
+        "重置手机" to DangerousPermissionCategory.FACTORY_RESET,
+        "factory reset" to DangerousPermissionCategory.FACTORY_RESET,
+    )
+
+    fun classifyPrivilegeEscalationActivityKeyword(keyword: String): DangerousPermissionCategory? =
+        privilegeEscalationActivityCategoryMap[keyword.lowercase()]
+
+    fun classifyPrivilegeEscalationTextKeyword(keyword: String): DangerousPermissionCategory? =
+        privilegeEscalationTextCategoryMap[keyword.lowercase()]
+
+    fun classifySettingsHardDenyActivityKeyword(keyword: String): DangerousPermissionCategory? =
+        settingsHardDenyActivityCategoryMap[keyword.lowercase()]
+
+    fun classifySettingsHardDenyTitleKeyword(keyword: String): DangerousPermissionCategory? =
+        settingsHardDenyTitleCategoryMap[keyword.lowercase()]
+
     /**
      * 窗口级评估（用于 ui.tree / app.foreground / display.capture / 操作前置守卫）：
-     * - HARD_DENY 与 HANDOFF 立即拦截窗口读取与操作；
+     * - HARD_DENY 与 HANDOFF 立即拦截窗口读取与操作（对应危险权限开关开启时跳过该类判定并返回 Allow）；
      * - CONFIRM 与 ALLOW 允许窗口展示/读取，操作时由 evaluateAction 做进一步确认闸门。
      */
     fun evaluateWindow(
         packageName: String?,
         activityClassName: String?,
         pageTitle: String? = null,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean = DangerousPermissionSwitches::isEnabled,
     ): BoundaryDecision {
         val pkg = packageName?.trim().orEmpty()
         val lowerCls = activityClassName?.trim()?.lowercase().orEmpty()
         val lowerTitle = pageTitle?.trim()?.lowercase().orEmpty()
+        val bypassed = LinkedHashSet<DangerousPermissionCategory>()
+        val bypassedSignals = mutableListOf<String>()
 
         // 0. 提权链 / 削弱安全 / 恢复出厂 双信号硬拒绝（跨包生效，最高优先级）
-        matchPrivilegeEscalation(lowerCls, lowerTitle)?.let { signal ->
+        val privMatch = matchPrivilegeEscalationWithSwitches(lowerCls, lowerTitle, isCategoryEnabled)
+        if (privMatch.blockedSignal != null) {
             return BoundaryDecision.HardDeny(
                 code = ErrorCodes.ERR_PRIVILEGE_ESCALATION_BLOCKED,
-                reason = "当前页面命中提权链/特殊权限/安全降级硬拒绝规则（$signal）",
-                matchedSignal = signal,
+                reason = "当前页面命中提权链/特殊权限/安全降级硬拒绝规则（${privMatch.blockedSignal}）",
+                matchedSignal = privMatch.blockedSignal,
             )
         }
+        if (privMatch.bypassedCategories.isNotEmpty()) {
+            bypassed.addAll(privMatch.bypassedCategories)
+            bypassedSignals.addAll(privMatch.bypassedSignals)
+        }
 
-        // 1. 拨号器紧急呼叫页面检查
+        // 1. 拨号器紧急呼叫页面检查（永不放宽）
         if (isDialerPackage(pkg) && containsEmergencySignal(lowerCls, lowerTitle)) {
             return BoundaryDecision.HardDeny(
                 code = ErrorCodes.ERR_EMERGENCY_CALL_BLOCKED,
@@ -624,7 +821,7 @@ object BoundaryPolicy {
                     displayDetail = pageTitle?.takeIf { it.isNotBlank() } ?: pkg,
                 )
             }
-            // 包安装器内安装界面（非卸载）：未知来源/本地 APK 安装默认硬拒绝
+            // 包安装器内安装界面（非卸载）：未知来源/本地 APK 安装默认硬拒绝（拿不准，不放宽）
             if (unknownSourceInstallActivityKeywords.any { lowerCls.contains(it) } ||
                 unknownSourceInstallTextKeywords.any { lowerTitle.contains(it) }
             ) {
@@ -638,11 +835,28 @@ object BoundaryPolicy {
 
         // 3. 设置按页分级（Activity 类名优先，标题次之）
         if (isSettingsPackage(pkg)) {
-            return evaluateSettingsPage(lowerCls, lowerTitle)
+            val settingsDecision = evaluateSettingsPage(lowerCls, lowerTitle, isCategoryEnabled)
+            if (settingsDecision is BoundaryDecision.Allow &&
+                (settingsDecision.bypassedCategories.isNotEmpty() || bypassed.isNotEmpty())
+            ) {
+                if (settingsDecision.bypassedCategories.isNotEmpty()) {
+                    bypassed.addAll(settingsDecision.bypassedCategories)
+                    bypassedSignals.add(settingsDecision.reason)
+                }
+                return buildBypassAllow(bypassed, bypassedSignals)
+            }
+            if (settingsDecision is BoundaryDecision.Confirm && bypassed.isNotEmpty()) {
+                // 前置硬拒绝信号已被开关放行，不再降格为未知设置页弹窗
+                return buildBypassAllow(bypassed, bypassedSignals)
+            }
+            return settingsDecision
         }
 
-        // 4. 权限控制器普通运行时权限页
+        // 4. 权限控制器普通运行时权限页（CONFIRM 档不变；前置提权信号已放行时不降格）
         if (isPermissionControllerPackage(pkg)) {
+            if (bypassed.isNotEmpty()) {
+                return buildBypassAllow(bypassed, bypassedSignals)
+            }
             return BoundaryDecision.Confirm(
                 category = SensitiveActionCategory.PERMISSION_AUTH,
                 reason = "运行时权限授权页操作需本地弹窗确认",
@@ -651,6 +865,9 @@ object BoundaryPolicy {
             )
         }
 
+        if (bypassed.isNotEmpty()) {
+            return buildBypassAllow(bypassed, bypassedSignals)
+        }
         return BoundaryDecision.Allow()
     }
 
@@ -665,6 +882,7 @@ object BoundaryPolicy {
         nodePackageName: String? = null,
         textCandidates: List<String?> = emptyList(),
         viewIdResourceName: String? = null,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean = DangerousPermissionSwitches::isEnabled,
     ): BoundaryDecision {
         val effectivePkg = nodePackageName?.trim()?.takeIf { it.isNotEmpty() }
             ?: foregroundPackage?.trim().orEmpty()
@@ -675,20 +893,31 @@ object BoundaryPolicy {
         val combinedAll = listOf(lowerTitle, combinedText, viewIdResourceName?.lowercase().orEmpty())
             .filter { it.isNotBlank() }
             .joinToString(" ")
+        val bypassed = LinkedHashSet<DangerousPermissionCategory>()
+        val bypassedSignals = mutableListOf<String>()
 
         // 1. 窗口级硬拒绝 / 交接最高优先级
-        val windowDecision = evaluateWindow(effectivePkg, activityClassName, pageTitle)
+        val windowDecision = evaluateWindow(effectivePkg, activityClassName, pageTitle, isCategoryEnabled)
         if (windowDecision is BoundaryDecision.HardDeny || windowDecision is BoundaryDecision.Handoff) {
             return windowDecision
         }
+        if (windowDecision is BoundaryDecision.Allow && windowDecision.bypassedCategories.isNotEmpty()) {
+            bypassed.addAll(windowDecision.bypassedCategories)
+            bypassedSignals.add(windowDecision.reason)
+        }
 
         // 2. 提权链 / 削弱安全 / 恢复出厂 节点级信号（即使当前在未知页或设置首页，点击提权入口也硬拒绝）
-        matchPrivilegeEscalation(lowerCls, combinedAll)?.let { signal ->
+        val privMatch = matchPrivilegeEscalationWithSwitches(lowerCls, combinedAll, isCategoryEnabled)
+        if (privMatch.blockedSignal != null) {
             return BoundaryDecision.HardDeny(
                 code = ErrorCodes.ERR_PRIVILEGE_ESCALATION_BLOCKED,
-                reason = "目标操作命中提权链/特殊权限/安全降级硬拒绝规则（$signal）",
-                matchedSignal = signal,
+                reason = "目标操作命中提权链/特殊权限/安全降级硬拒绝规则（${privMatch.blockedSignal}）",
+                matchedSignal = privMatch.blockedSignal,
             )
+        }
+        if (privMatch.bypassedCategories.isNotEmpty()) {
+            bypassed.addAll(privMatch.bypassedCategories)
+            bypassedSignals.addAll(privMatch.bypassedSignals)
         }
 
         // 3. 拨号与紧急号码检查
@@ -765,8 +994,11 @@ object BoundaryPolicy {
             )
         }
 
-        // 6. 普通运行时权限弹窗（PermissionController）
+        // 6. 普通运行时权限弹窗（PermissionController；前置提权信号已放行时不降格）
         if (isPermissionControllerPackage(effectivePkg)) {
+            if (bypassed.isNotEmpty()) {
+                return buildBypassAllow(bypassed, bypassedSignals)
+            }
             val isGrantClick = runtimePermissionGrantKeywords.any { combinedText.contains(it) }
             if (isGrantClick) {
                 val permHint = normalRuntimePermissionHints.firstOrNull { combinedAll.contains(it) } ?: "运行时权限"
@@ -789,21 +1021,50 @@ object BoundaryPolicy {
 
         // 7. 设置内点击分级（含设置首页点击敏感入口拦截、日常页放行、变更页/未知页弹窗）
         if (isSettingsPackage(effectivePkg)) {
-            // 7a. 点击设置首页或列表中的硬拒绝入口 -> 立即硬拒绝（展示首页不等于放行点击）
-            settingsHardDenyTitleKeywords.firstOrNull { combinedText.contains(it) }?.let { kw ->
+            // 7a. 点击设置首页或列表中的硬拒绝入口 -> 立即硬拒绝（开关开时放行）
+            val hardDenyMatch = matchKeywordsWithSwitches(
+                text = combinedText,
+                keywords = settingsHardDenyTitleKeywords,
+                classifier = ::classifySettingsHardDenyTitleKeyword,
+                signalPrefix = "settings_entry:",
+                isCategoryEnabled = isCategoryEnabled,
+            )
+            if (hardDenyMatch.blockedSignal != null) {
+                val kw = hardDenyMatch.blockedSignal.removePrefix("settings_entry:")
                 return BoundaryDecision.HardDeny(
                     code = ErrorCodes.ERR_PRIVILEGE_ESCALATION_BLOCKED,
                     reason = "禁止点击进入系统安全/密码/账号/提权/重置设置项（$kw）",
-                    matchedSignal = "settings_entry:$kw",
+                    matchedSignal = hardDenyMatch.blockedSignal,
                 )
             }
-            // 7b. 点击开发者选项 / SIM 管理入口 -> 交接本人
-            settingsHandoffTitleKeywords.firstOrNull { combinedText.contains(it) }?.let { kw ->
+            if (hardDenyMatch.bypassedCategories.isNotEmpty()) {
+                bypassed.addAll(hardDenyMatch.bypassedCategories)
+                bypassedSignals.addAll(hardDenyMatch.bypassedSignals)
+            }
+            // 7b. 点击开发者选项 / SIM 管理入口 -> 交接本人（DEVELOPER 开关开时放行）
+            val handoffMatch = matchKeywordsWithSwitches(
+                text = combinedText,
+                keywords = settingsHandoffTitleKeywords,
+                classifier = { DangerousPermissionCategory.DEVELOPER },
+                signalPrefix = "settings_handoff:",
+                isCategoryEnabled = isCategoryEnabled,
+            )
+            if (handoffMatch.blockedSignal != null) {
+                val kw = handoffMatch.blockedSignal.removePrefix("settings_handoff:")
                 return BoundaryDecision.Handoff(
                     code = ErrorCodes.ERR_HANDOFF_REQUIRED,
                     reason = "开发者选项与 SIM 卡管理需交接本人处理，不代操作（$kw）",
-                    matchedSignal = "settings_handoff:$kw",
+                    matchedSignal = handoffMatch.blockedSignal,
                 )
+            }
+            if (handoffMatch.bypassedCategories.isNotEmpty()) {
+                bypassed.addAll(handoffMatch.bypassedCategories)
+                bypassedSignals.addAll(handoffMatch.bypassedSignals)
+            }
+            // 前置硬拒绝/交接（窗口级、节点级或 7a/7b）若已全部被对应开关放行，
+            // 直接返回 bypass Allow，不再被 7c 关键词确认或 7d 窗口级 Confirm 降格。
+            if (bypassed.isNotEmpty()) {
+                return buildBypassAllow(bypassed, bypassedSignals)
             }
             // 7c. 点击需确认类设置入口（WLAN/蓝牙/移动网络/热点/NFC/定位/应用管理/默认应用/输入法）
             settingsConfirmTitleKeywords.firstOrNull { combinedText.contains(it) }?.let { kw ->
@@ -821,47 +1082,107 @@ object BoundaryPolicy {
             return BoundaryDecision.Allow("settings_daily_allow")
         }
 
+        if (bypassed.isNotEmpty()) {
+            return buildBypassAllow(bypassed, bypassedSignals)
+        }
         return BoundaryDecision.Allow()
     }
 
     internal fun evaluateSettingsPage(
         lowerCls: String,
         lowerTitle: String,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean = DangerousPermissionSwitches::isEnabled,
     ): BoundaryDecision {
-        // 1. HardDeny：Activity 类名优先，标题次之
-        settingsHardDenyActivityKeywords.firstOrNull { lowerCls.contains(it) }?.let { kw ->
+        val bypassed = LinkedHashSet<DangerousPermissionCategory>()
+        val bypassedSignals = mutableListOf<String>()
+
+        // 1. HardDeny：Activity 类名优先，标题次之（全部命中均须对应开关开启才放行）
+        val actHardDeny = matchKeywordsWithSwitches(
+            text = lowerCls,
+            keywords = settingsHardDenyActivityKeywords,
+            classifier = ::classifySettingsHardDenyActivityKeyword,
+            signalPrefix = "activity:",
+            isCategoryEnabled = isCategoryEnabled,
+        )
+        if (actHardDeny.blockedSignal != null) {
+            val kw = actHardDeny.blockedSignal.removePrefix("activity:")
             return BoundaryDecision.HardDeny(
                 code = ErrorCodes.ERR_PRIVILEGE_ESCALATION_BLOCKED,
                 reason = "当前设置页命中安全/密码/账号/提权/重置硬拒绝规则（activity:$kw）",
-                matchedSignal = "activity:$kw",
+                matchedSignal = actHardDeny.blockedSignal,
             )
         }
+        if (actHardDeny.bypassedCategories.isNotEmpty()) {
+            bypassed.addAll(actHardDeny.bypassedCategories)
+            bypassedSignals.addAll(actHardDeny.bypassedSignals)
+        }
         if (lowerTitle.isNotEmpty()) {
-            settingsHardDenyTitleKeywords.firstOrNull { lowerTitle.contains(it) }?.let { kw ->
+            val titleHardDeny = matchKeywordsWithSwitches(
+                text = lowerTitle,
+                keywords = settingsHardDenyTitleKeywords,
+                classifier = ::classifySettingsHardDenyTitleKeyword,
+                signalPrefix = "title:",
+                isCategoryEnabled = isCategoryEnabled,
+            )
+            if (titleHardDeny.blockedSignal != null) {
+                val kw = titleHardDeny.blockedSignal.removePrefix("title:")
                 return BoundaryDecision.HardDeny(
                     code = ErrorCodes.ERR_PRIVILEGE_ESCALATION_BLOCKED,
                     reason = "当前设置页命中安全/密码/账号/提权/重置硬拒绝规则（title:$kw）",
-                    matchedSignal = "title:$kw",
+                    matchedSignal = titleHardDeny.blockedSignal,
                 )
+            }
+            if (titleHardDeny.bypassedCategories.isNotEmpty()) {
+                bypassed.addAll(titleHardDeny.bypassedCategories)
+                bypassedSignals.addAll(titleHardDeny.bypassedSignals)
             }
         }
 
-        // 2. Handoff：开发者选项、SIM 卡管理（Activity 优先，标题次之）
-        settingsHandoffActivityKeywords.firstOrNull { lowerCls.contains(it) }?.let { kw ->
+        // 2. Handoff：开发者选项、SIM 卡管理（Activity 优先，标题次之；DEVELOPER 开关开时放行）
+        val actHandoff = matchKeywordsWithSwitches(
+            text = lowerCls,
+            keywords = settingsHandoffActivityKeywords,
+            classifier = { DangerousPermissionCategory.DEVELOPER },
+            signalPrefix = "activity:",
+            isCategoryEnabled = isCategoryEnabled,
+        )
+        if (actHandoff.blockedSignal != null) {
+            val kw = actHandoff.blockedSignal.removePrefix("activity:")
             return BoundaryDecision.Handoff(
                 code = ErrorCodes.ERR_HANDOFF_REQUIRED,
                 reason = "当前设置页属于开发者选项或 SIM 管理，需交接本人处理（activity:$kw）",
-                matchedSignal = "activity:$kw",
+                matchedSignal = actHandoff.blockedSignal,
             )
         }
+        if (actHandoff.bypassedCategories.isNotEmpty()) {
+            bypassed.addAll(actHandoff.bypassedCategories)
+            bypassedSignals.addAll(actHandoff.bypassedSignals)
+        }
         if (lowerTitle.isNotEmpty()) {
-            settingsHandoffTitleKeywords.firstOrNull { lowerTitle.contains(it) }?.let { kw ->
+            val titleHandoff = matchKeywordsWithSwitches(
+                text = lowerTitle,
+                keywords = settingsHandoffTitleKeywords,
+                classifier = { DangerousPermissionCategory.DEVELOPER },
+                signalPrefix = "title:",
+                isCategoryEnabled = isCategoryEnabled,
+            )
+            if (titleHandoff.blockedSignal != null) {
+                val kw = titleHandoff.blockedSignal.removePrefix("title:")
                 return BoundaryDecision.Handoff(
                     code = ErrorCodes.ERR_HANDOFF_REQUIRED,
                     reason = "当前设置页属于开发者选项或 SIM 管理，需交接本人处理（title:$kw）",
-                    matchedSignal = "title:$kw",
+                    matchedSignal = titleHandoff.blockedSignal,
                 )
             }
+            if (titleHandoff.bypassedCategories.isNotEmpty()) {
+                bypassed.addAll(titleHandoff.bypassedCategories)
+                bypassedSignals.addAll(titleHandoff.bypassedSignals)
+            }
+        }
+
+        // 若命中过硬拒绝或交接规则且全部对应开关已开，直接放行（不落入未知设置页弹窗）
+        if (bypassed.isNotEmpty()) {
+            return buildBypassAllow(bypassed, bypassedSignals)
         }
 
         // 3. Confirm 明确列表（Activity 优先）
@@ -911,18 +1232,87 @@ object BoundaryPolicy {
         return settingsHomeActivities.any { lowerCls.endsWith(it) || lowerCls.contains("homepage") }
     }
 
-    private fun matchPrivilegeEscalation(lowerCls: String, lowerText: String): String? {
-        if (lowerCls.isNotEmpty()) {
-            privilegeEscalationActivityKeywords.firstOrNull { lowerCls.contains(it) }?.let {
-                return "activity:$it"
+    private data class SwitchMatchResult(
+        val blockedSignal: String? = null,
+        val bypassedCategories: Set<DangerousPermissionCategory> = emptySet(),
+        val bypassedSignals: List<String> = emptyList(),
+    )
+
+    private fun matchKeywordsWithSwitches(
+        text: String,
+        keywords: List<String>,
+        classifier: (String) -> DangerousPermissionCategory?,
+        signalPrefix: String,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean,
+    ): SwitchMatchResult {
+        if (text.isEmpty()) return SwitchMatchResult()
+        var bypassedCategories: LinkedHashSet<DangerousPermissionCategory>? = null
+        var bypassedSignals: MutableList<String>? = null
+        for (kw in keywords) {
+            if (!text.contains(kw)) continue
+            val signal = "$signalPrefix$kw"
+            val category = classifier(kw)
+            if (category == null || !isCategoryEnabled(category)) {
+                return SwitchMatchResult(blockedSignal = signal)
             }
+            if (bypassedCategories == null) bypassedCategories = LinkedHashSet()
+            if (bypassedSignals == null) bypassedSignals = mutableListOf()
+            bypassedCategories.add(category)
+            bypassedSignals.add(signal)
         }
-        if (lowerText.isNotEmpty()) {
-            privilegeEscalationTextKeywords.firstOrNull { lowerText.contains(it) }?.let {
-                return "keyword:$it"
-            }
-        }
-        return null
+        return SwitchMatchResult(
+            blockedSignal = null,
+            bypassedCategories = bypassedCategories ?: emptySet(),
+            bypassedSignals = bypassedSignals ?: emptyList(),
+        )
+    }
+
+    private fun matchPrivilegeEscalationWithSwitches(
+        lowerCls: String,
+        lowerText: String,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean,
+    ): SwitchMatchResult {
+        val actResult = matchKeywordsWithSwitches(
+            text = lowerCls,
+            keywords = privilegeEscalationActivityKeywords,
+            classifier = ::classifyPrivilegeEscalationActivityKeyword,
+            signalPrefix = "activity:",
+            isCategoryEnabled = isCategoryEnabled,
+        )
+        if (actResult.blockedSignal != null) return actResult
+
+        val textResult = matchKeywordsWithSwitches(
+            text = lowerText,
+            keywords = privilegeEscalationTextKeywords,
+            classifier = ::classifyPrivilegeEscalationTextKeyword,
+            signalPrefix = "keyword:",
+            isCategoryEnabled = isCategoryEnabled,
+        )
+        if (textResult.blockedSignal != null) return textResult
+
+        if (actResult.bypassedCategories.isEmpty()) return textResult
+        if (textResult.bypassedCategories.isEmpty()) return actResult
+        return SwitchMatchResult(
+            blockedSignal = null,
+            bypassedCategories = LinkedHashSet<DangerousPermissionCategory>().apply {
+                addAll(actResult.bypassedCategories)
+                addAll(textResult.bypassedCategories)
+            },
+            bypassedSignals = actResult.bypassedSignals + textResult.bypassedSignals,
+        )
+    }
+
+    private fun buildBypassAllow(
+        categories: Set<DangerousPermissionCategory>,
+        signals: List<String>,
+    ): BoundaryDecision.Allow {
+        val catNames = categories.joinToString(",") { it.wireName }
+        val signalDesc = signals.distinct().joinToString(",")
+        return BoundaryDecision.Allow(
+            reason = "dangerous_switch_bypass:$catNames:$signalDesc",
+            bypassedCategory = categories.firstOrNull(),
+            bypassedCategories = LinkedHashSet(categories),
+        )
     }
 
     private fun containsProtectedUninstallTarget(lowerText: String): Boolean {

@@ -28,8 +28,10 @@ def ensure_brain_client_importable() -> None:
 ensure_brain_client_importable()
 
 from brain_client.client import (  # noqa: E402
+    ALLOWED_DEVICE_WAKE_METHODS,
     BrainClient,
     MAX_WAIT_MS,
+    build_device_wake_params,
     build_handoff_resume_params,
     build_program_delete_params,
     build_program_run_params,
@@ -87,6 +89,7 @@ def redact_secrets(text: str, *, client: BrainClient | None = None) -> str:
 
 
 __all__ = [
+    "ALLOWED_DEVICE_WAKE_METHODS",
     "ALLOWED_EVENT_MSG_TYPES",
     "BrainClient",
     "BrainClientError",
@@ -96,6 +99,7 @@ __all__ = [
     "MAX_TTL_SECONDS",
     "MAX_WAIT_MS",
     "ProtocolError",
+    "build_device_wake_params",
     "build_handoff_resume_params",
     "build_program_delete_params",
     "build_program_run_params",

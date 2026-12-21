@@ -519,7 +519,17 @@ object HiddenApiSupport {
         else -> "UNKNOWN"
     }
 
-    // AOSP android.hardware.display.DisplayManager 中的公开与 @hide 标志位常量值
+    // AOSP frameworks/base/core/java/android/hardware/display/DisplayManager.java 中的公开与 @hide 标志位常量值
+    // 已核对本地 AOSP sources/android-36.1/android/hardware/display/DisplayManager.java（lines 255-523）:
+    // - PUBLIC = 1 << 0 (line 255)
+    // - OWN_CONTENT_ONLY = 1 << 3 (line 334)
+    // - SUPPORTS_TOUCH = 1 << 6 (line 402)
+    // - DESTROY_CONTENT_ON_REMOVAL = 1 << 8 (line 433)
+    // - TRUSTED = 1 << 10 (line 457, @SystemApi @hide)
+    // - OWN_DISPLAY_GROUP = 1 << 11 (line 466, @hide)
+    // - ALWAYS_UNLOCKED = 1 << 12 (line 477, @hide, @see OWN_DISPLAY_GROUP)
+    // - OWN_FOCUS = 1 << 14 (line 501, @TestApi @hide, 依赖 TRUSTED)
+    // - STEAL_TOP_FOCUS_DISABLED = 1 << 16 (line 523, @SystemApi @hide, @see OWN_FOCUS)
     internal const val FLAG_PUBLIC = 1
     internal const val FLAG_OWN_CONTENT_ONLY = 1 shl 3
     internal const val FLAG_SUPPORTS_TOUCH = 1 shl 6
@@ -528,6 +538,15 @@ object HiddenApiSupport {
     internal const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
     internal const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
     internal const val FLAG_OWN_FOCUS = 1 shl 14
+    internal const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
+
+    // TRUSTED 组标志：OWN_FOCUS 依赖 TRUSTED，ALWAYS_UNLOCKED 仅在非默认 DisplayGroup (OWN_DISPLAY_GROUP) 下有效。
+    private val TRUSTED_GROUP_FLAG_NAMES = setOf(
+        "VIRTUAL_DISPLAY_FLAG_TRUSTED",
+        "VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP",
+        "VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED",
+        "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS",
+    )
 
     private val FLAG_SPECS = listOf(
         "VIRTUAL_DISPLAY_FLAG_PUBLIC" to FLAG_PUBLIC,
@@ -555,23 +574,60 @@ object HiddenApiSupport {
     }
 
     /**
-     * 组合虚拟屏标志位：
-     * PUBLIC | OWN_CONTENT_ONLY | TRUSTED | OWN_DISPLAY_GROUP | [可选 OWN_FOCUS] |
-     * ALWAYS_UNLOCKED | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+     * 纯函数：按 SDK 版本分级计算虚拟屏标志位（无 HiddenApiBypass/Build.VERSION.SDK_INT 副作用，便于纯 JVM 单测）。
+     *
+     * 分级策略借鉴 Droidance SidecarPlatformCompat（Apache-2.0）：
+     * - Android 12/12L（API 31/32）：剔除 TRUSTED 组标志（TRUSTED / OWN_DISPLAY_GROUP / ALWAYS_UNLOCKED / OWN_FOCUS）；
+     * - Android 14+（API 34+）：在保留 OWN_FOCUS（需 TRUSTED）前提下追加 STEAL_TOP_FOCUS_DISABLED（1 << 16），防止抢占主屏 top focus；
+     * - 其余版本（如 API 33 及更早/默认 JVM stub 0）：保持现有标志组合行为不变。
+     *
+     * 与 DISPLAY_IME_POLICY_LOCAL 键盘隔离完全正交：此处仅计算 DisplayManager.createVirtualDisplay 的 flags，
+     * 建屏后的 IWindowManager.setDisplayImePolicy 逻辑保持原样。
      */
-    fun computeVirtualDisplayFlags(
+    internal fun computeVirtualDisplayFlagsForSdk(
+        sdkInt: Int,
         ownFocus: Boolean = true,
-        flagResolver: (fieldName: String, fallbackValue: Int) -> Int = ::resolveDisplayManagerFlag,
+        flagResolver: (fieldName: String, fallbackValue: Int) -> Int = { _, fallback -> fallback },
     ): Int {
-        ensureExempted()
+        val includeTrustedGroup = sdkInt !in Build.VERSION_CODES.S..Build.VERSION_CODES.S_V2
+        val includeStealTopFocusDisabled =
+            ownFocus && includeTrustedGroup && sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         var flags = 0
         for ((fieldName, fallback) in FLAG_SPECS) {
+            if (!includeTrustedGroup && fieldName in TRUSTED_GROUP_FLAG_NAMES) {
+                continue
+            }
             if (!ownFocus && fieldName == "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS") {
                 continue
             }
             flags = flags or flagResolver(fieldName, fallback)
         }
+        if (includeStealTopFocusDisabled) {
+            flags = flags or flagResolver(
+                "VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED",
+                FLAG_STEAL_TOP_FOCUS_DISABLED,
+            )
+        }
         return flags
+    }
+
+    /**
+     * 组合虚拟屏标志位（建屏入口调用，会先执行 ensureExempted 并按 sdkInt 分级）：
+     * - 基础标志：PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL
+     * - TRUSTED 组（API 31/32 剔除）：TRUSTED | OWN_DISPLAY_GROUP | ALWAYS_UNLOCKED | [可选 OWN_FOCUS]
+     * - API 34+ 且 ownFocus=true 时追加：STEAL_TOP_FOCUS_DISABLED
+     */
+    fun computeVirtualDisplayFlags(
+        ownFocus: Boolean = true,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+        flagResolver: (fieldName: String, fallbackValue: Int) -> Int = ::resolveDisplayManagerFlag,
+    ): Int {
+        ensureExempted()
+        return computeVirtualDisplayFlagsForSdk(
+            sdkInt = sdkInt,
+            ownFocus = ownFocus,
+            flagResolver = flagResolver,
+        )
     }
 
     internal fun resolveDisplayManagerFlag(fieldName: String, fallbackValue: Int): Int {
@@ -932,11 +988,16 @@ object HiddenApiSupport {
         val pm = runCatching {
             context?.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
         }.getOrNull()
+        val callingPackageName = runCatching { context?.packageName }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: FakeContext.currentPackageName()
         return wakeUpVirtualDisplayWithServices(
             ipm = ipm,
             pm = pm,
             displayId = displayId,
             uptimeMs = uptimeMs,
+            callingPackageName = callingPackageName,
         )
     }
 
@@ -945,6 +1006,7 @@ object HiddenApiSupport {
         pm: Any?,
         displayId: Int,
         uptimeMs: Long,
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): PerDisplayWakeOutcome {
         if (displayId <= DEFAULT_DISPLAY_ID) {
             return PerDisplayWakeOutcome(
@@ -957,7 +1019,13 @@ object HiddenApiSupport {
         val errors = mutableListOf<String>()
 
         if (ipm != null) {
-            invokeIPowerManagerWakeUpWithDisplayId(ipm, uptimeMs, displayId, errors)?.let { return it }
+            invokeIPowerManagerWakeUpWithDisplayId(
+                ipm = ipm,
+                uptimeMs = uptimeMs,
+                displayId = displayId,
+                callingPackageName = callingPackageName,
+                errors = errors,
+            )?.let { return it }
         } else {
             errors += "IPowerManager=null"
         }
@@ -987,6 +1055,7 @@ object HiddenApiSupport {
         ipm: Any,
         uptimeMs: Long,
         displayId: Int,
+        callingPackageName: String,
         errors: MutableList<String>,
     ): PerDisplayWakeOutcome? {
         val cls = ipm.javaClass
@@ -1006,7 +1075,7 @@ object HiddenApiSupport {
                 invokeUnwrapped(
                     m5,
                     ipm,
-                    arrayOf(uptimeMs, WAKE_REASON_APPLICATION, WAKE_DETAILS_TAG, FakeContext.PACKAGE_NAME, displayId),
+                    arrayOf(uptimeMs, WAKE_REASON_APPLICATION, WAKE_DETAILS_TAG, callingPackageName, displayId),
                 )
             }.exceptionOrNull()
             if (err == null) {
@@ -1116,6 +1185,252 @@ object HiddenApiSupport {
             errors += "IPowerManager.userActivity:${err.javaClass.simpleName}"
             null
         }
+    }
+
+    /**
+     * 显式点亮主屏（供 `device.wake` 动作解决 MIUI/HyperOS 息屏挂起状态）：
+     * - 与 `wakeUpVirtualDisplay` 完全隔离，仅在显式调用 `device.wake` 时触发；
+     * - 默认 `method="auto"` 优先调用 `IPowerManager.wakeUp(time, reason, details, opPackageName)`
+     *   （兼容 4 参 Android 10-15 与 3 参旧版），并在调用失败或短轮询后仍未进入交互态时兜底注入
+     *   `KeyEvent.KEYCODE_WAKEUP` (224，严格幂等、绝不注入 `KEYCODE_POWER`)。
+     */
+    fun wakeUpDevice(
+        context: Context?,
+        uptimeMs: Long,
+        reason: String = DeviceWakeResult.DEFAULT_REASON,
+        method: String = DeviceWakeResult.METHOD_AUTO,
+        force: Boolean = false,
+    ): DeviceWakeResult {
+        ensureExempted()
+        val ipm = getPowerManagerService()
+        val callingPackageName = runCatching { context?.packageName }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?: FakeContext.currentPackageName()
+        return wakeUpDeviceWithServices(
+            ipm = ipm,
+            interactiveProvider = { queryDeviceInteractive(context) },
+            wakeupKeyInjector = {
+                val now = android.os.SystemClock.uptimeMillis()
+                injectWakeupKeyEvent(downTimeMs = now, eventTimeMs = now)
+            },
+            uptimeMs = uptimeMs,
+            reason = reason,
+            method = method,
+            force = force,
+            callingPackageName = callingPackageName,
+        )
+    }
+
+    internal fun wakeUpDeviceWithServices(
+        ipm: Any?,
+        interactiveProvider: () -> Boolean?,
+        wakeupKeyInjector: () -> Boolean,
+        uptimeMs: Long,
+        reason: String = DeviceWakeResult.DEFAULT_REASON,
+        method: String = DeviceWakeResult.METHOD_AUTO,
+        force: Boolean = false,
+        callingPackageName: String = FakeContext.currentPackageName(),
+        sleepMs: (Long) -> Unit = { duration ->
+            try {
+                Thread.sleep(duration)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        },
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    ): DeviceWakeResult {
+        val startedMs = nowMsProvider()
+        fun elapsedMs(): Long = (nowMsProvider() - startedMs).coerceAtLeast(0L)
+
+        val normalizedMethod = method.trim().lowercase().ifEmpty { DeviceWakeResult.METHOD_AUTO }
+        if (normalizedMethod !in DeviceWakeResult.ALLOWED_METHODS) {
+            return DeviceWakeResult(
+                ok = false,
+                woken = false,
+                elapsedMs = elapsedMs(),
+                errorCode = ErrorCodes.ERR_INVALID_PARAMS,
+                errorMessage = "device.wake 参数 method 非法：仅支持 auto / power_manager / keycode_wakeup",
+                diagnostic = "invalid_method:$normalizedMethod",
+            )
+        }
+
+        val safeReason = reason.trim()
+            .ifEmpty { DeviceWakeResult.DEFAULT_REASON }
+            .take(DeviceWakeResult.MAX_REASON_LENGTH)
+        val interactiveBefore = runCatching { interactiveProvider() }.getOrNull()
+        if (interactiveBefore == true && !force) {
+            return DeviceWakeResult(
+                ok = true,
+                woken = true,
+                alreadyAwake = true,
+                interactiveBefore = true,
+                interactiveAfter = true,
+                method = DeviceWakeResult.METHOD_ALREADY_INTERACTIVE,
+                attemptedMethods = emptyList(),
+                elapsedMs = elapsedMs(),
+                diagnostic = "already_interactive",
+            )
+        }
+
+        val attempted = mutableListOf<String>()
+        val diagnostics = mutableListOf<String>()
+        var latestInteractive = interactiveBefore
+
+        fun pollInteractiveAfterWake(): Boolean? {
+            repeat(4) { attempt ->
+                val state = runCatching { interactiveProvider() }.getOrNull()
+                if (state != null) {
+                    latestInteractive = state
+                }
+                if (state == true || state == null) {
+                    return state
+                }
+                if (attempt < 3) {
+                    sleepMs(60L)
+                }
+            }
+            return latestInteractive
+        }
+
+        if (normalizedMethod == DeviceWakeResult.METHOD_AUTO ||
+            normalizedMethod == DeviceWakeResult.METHOD_POWER_MANAGER
+        ) {
+            if (ipm != null) {
+                val (usedApi, pmErr) = invokeIPowerManagerGlobalWakeUp(
+                    ipm = ipm,
+                    uptimeMs = uptimeMs,
+                    details = safeReason,
+                    callingPackageName = callingPackageName,
+                )
+                if (usedApi != null) {
+                    attempted += usedApi
+                    val after = pollInteractiveAfterWake()
+                    if (after == true || after == null) {
+                        return DeviceWakeResult(
+                            ok = true,
+                            woken = true,
+                            alreadyAwake = interactiveBefore == true,
+                            interactiveBefore = interactiveBefore,
+                            interactiveAfter = after,
+                            method = usedApi,
+                            attemptedMethods = attempted.toList(),
+                            elapsedMs = elapsedMs(),
+                            diagnostic = if (after == null) "ok_interactive_unreadable" else "ok",
+                        )
+                    }
+                    diagnostics += "$usedApi:still_non_interactive"
+                } else {
+                    attempted += "IPowerManager.wakeUp"
+                    diagnostics += pmErr ?: "IPowerManager.wakeUp:unavailable"
+                }
+            } else {
+                attempted += "IPowerManager.wakeUp"
+                diagnostics += "IPowerManager=null"
+            }
+        }
+
+        if (normalizedMethod == DeviceWakeResult.METHOD_AUTO ||
+            normalizedMethod == DeviceWakeResult.METHOD_KEYCODE_WAKEUP
+        ) {
+            attempted += "InputManager.KEYCODE_WAKEUP"
+            val injectedResult = runCatching { wakeupKeyInjector() }
+            val injected = injectedResult.getOrDefault(false)
+            if (injected) {
+                val after = pollInteractiveAfterWake()
+                if (after == true || after == null) {
+                    return DeviceWakeResult(
+                        ok = true,
+                        woken = true,
+                        alreadyAwake = interactiveBefore == true,
+                        interactiveBefore = interactiveBefore,
+                        interactiveAfter = after,
+                        method = "InputManager.KEYCODE_WAKEUP",
+                        attemptedMethods = attempted.toList(),
+                        elapsedMs = elapsedMs(),
+                        diagnostic = if (diagnostics.isEmpty()) {
+                            if (after == null) "ok_interactive_unreadable" else "ok"
+                        } else {
+                            diagnostics.joinToString("; ")
+                        },
+                    )
+                }
+                diagnostics += "InputManager.KEYCODE_WAKEUP:still_non_interactive"
+            } else {
+                val err = injectedResult.exceptionOrNull()
+                diagnostics += if (err != null) {
+                    "InputManager.KEYCODE_WAKEUP:${err.javaClass.simpleName}:${err.message ?: "error"}"
+                } else {
+                    "InputManager.KEYCODE_WAKEUP:inject_returned_false"
+                }
+            }
+        }
+
+        val diagText = diagnostics.joinToString("; ").ifBlank { "wake_failed" }
+        return DeviceWakeResult(
+            ok = false,
+            woken = false,
+            alreadyAwake = interactiveBefore == true,
+            interactiveBefore = interactiveBefore,
+            interactiveAfter = latestInteractive,
+            method = "failed",
+            attemptedMethods = attempted.toList(),
+            elapsedMs = elapsedMs(),
+            errorCode = ErrorCodes.ERR_ACTION_FAILED,
+            errorMessage = "息屏唤醒失败：$diagText",
+            diagnostic = diagText,
+        )
+    }
+
+    private fun invokeIPowerManagerGlobalWakeUp(
+        ipm: Any,
+        uptimeMs: Long,
+        details: String,
+        callingPackageName: String,
+    ): Pair<String?, String?> {
+        val cls = ipm.javaClass
+        val errors = mutableListOf<String>()
+
+        // AOSP Android 10..15 标准 4 参：wakeUp(long time, int reason, String details, String opPackageName)
+        val m4 = runCatching {
+            cls.getMethod(
+                "wakeUp",
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+            )
+        }.getOrNull()
+        if (m4 != null) {
+            val err = runCatching {
+                invokeUnwrapped(m4, ipm, arrayOf(uptimeMs, WAKE_REASON_APPLICATION, details, callingPackageName))
+            }.exceptionOrNull()
+            if (err == null) {
+                return "IPowerManager.wakeUp(4)" to null
+            }
+            errors += "IPowerManager.wakeUp(4):${err.javaClass.simpleName}"
+        }
+
+        // 旧版 3 参：wakeUp(long time, String details, String opPackageName)
+        val m3 = runCatching {
+            cls.getMethod(
+                "wakeUp",
+                Long::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+            )
+        }.getOrNull()
+        if (m3 != null) {
+            val err = runCatching {
+                invokeUnwrapped(m3, ipm, arrayOf(uptimeMs, details, callingPackageName))
+            }.exceptionOrNull()
+            if (err == null) {
+                return "IPowerManager.wakeUp(3)" to null
+            }
+            errors += "IPowerManager.wakeUp(3):${err.javaClass.simpleName}"
+        }
+
+        return null to errors.joinToString("; ").ifBlank { "IPowerManager.wakeUp:method_not_found" }
     }
 
     /**
@@ -1601,7 +1916,7 @@ object HiddenApiSupport {
                     invokeUnwrapped(
                         m5,
                         service,
-                        arrayOf(null, FakeContext.PACKAGE_NAME, validTaskId, MOVE_TASK_NO_USER_ACTION, bundle),
+                        arrayOf(null, FakeContext.currentPackageName(), validTaskId, MOVE_TASK_NO_USER_ACTION, bundle),
                     )
                 }.exceptionOrNull()
                 if (evaluateAttemptResult("$baseApi(5,task=$validTaskId,d0)", err, requireStrictImeInputShown = false)) {
@@ -2002,7 +2317,7 @@ object HiddenApiSupport {
                         invokeUnwrapped(
                             m5,
                             service,
-                            arrayOf(null, FakeContext.PACKAGE_NAME, taskId, MOVE_TASK_NO_USER_ACTION, vdBundle),
+                            arrayOf(null, FakeContext.currentPackageName(), taskId, MOVE_TASK_NO_USER_ACTION, vdBundle),
                         )
                     }.exceptionOrNull()
                     return "$svcName.moveTaskToFront(5,task=$taskId,d$virtualDisplayId)" to err
@@ -2425,7 +2740,7 @@ object HiddenApiSupport {
                 Int::class.javaPrimitiveType,
                 Bundle::class.java,
             )
-            invokeUnwrapped(method, service, arrayOf(null, FakeContext.PACKAGE_NAME, taskId, flags, optionsBundle))
+            invokeUnwrapped(method, service, arrayOf(null, FakeContext.currentPackageName(), taskId, flags, optionsBundle))
             true
         }.getOrDefault(false)
     }
@@ -2568,6 +2883,47 @@ object HiddenApiSupport {
         return injectInputEvent(event)
     }
 
+    /**
+     * 专供 `device.wake` 动作使用的幂等息屏唤醒按键注入：
+     * 硬编码仅允许注入 `KeyEvent.KEYCODE_WAKEUP` (224)，绝不接受任意 keyCode 或 `KEYCODE_POWER`，
+     * 且不放宽 `setInputEventDisplayId` 的虚拟屏隔离约束。
+     */
+    fun injectWakeupKeyEvent(
+        downTimeMs: Long,
+        eventTimeMs: Long = downTimeMs,
+    ): Boolean {
+        ensureExempted()
+        val downEvent = KeyEvent(
+            downTimeMs,
+            downTimeMs,
+            KeyEvent.ACTION_DOWN,
+            KeyEvent.KEYCODE_WAKEUP,
+            0,
+            0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD,
+            0,
+            KeyEvent.FLAG_FROM_SYSTEM,
+            InputDevice.SOURCE_KEYBOARD,
+        )
+        if (!injectInputEvent(downEvent)) {
+            return false
+        }
+        val upTimeMs = maxOf(eventTimeMs, downTimeMs + 10L)
+        val upEvent = KeyEvent(
+            downTimeMs,
+            upTimeMs,
+            KeyEvent.ACTION_UP,
+            KeyEvent.KEYCODE_WAKEUP,
+            0,
+            0,
+            KeyCharacterMap.VIRTUAL_KEYBOARD,
+            0,
+            KeyEvent.FLAG_FROM_SYSTEM,
+            InputDevice.SOURCE_KEYBOARD,
+        )
+        return injectInputEvent(upEvent)
+    }
+
     internal fun setInputEventDisplayId(event: InputEvent, displayId: Int) {
         if (displayId <= DEFAULT_DISPLAY_ID) {
             throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止向主屏或无效 displayId=$displayId 注入输入事件")
@@ -2628,32 +2984,34 @@ object HiddenApiSupport {
     }
 
     /**
-     * 通过 IActivityTaskManager / IActivityManager 的 startActivityAsUser 以 com.android.shell 身份启动应用，
+     * 通过 IActivityTaskManager / IActivityManager 的 startActivityAsUser 以 uid 感知身份启动应用，
      * 携带 ActivityOptions.setLaunchDisplayId 与 FLAG_ACTIVITY_NEW_TASK。
      */
     fun startActivityAsShell(
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int = resolveCurrentUserId(),
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): Int {
-        return startActivityAsShellWithApi(intent, optionsBundle, userId).first
+        return startActivityAsShellWithApi(intent, optionsBundle, userId, callingPackageName).first
     }
 
     fun startActivityAsShellWithApi(
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int = resolveCurrentUserId(),
+        callingPackageName: String = FakeContext.currentPackageName(),
     ): Pair<Int, String> {
         ensureExempted()
         val atm = getActivityTaskManagerService()
         if (atm != null) {
-            invokeStartActivityAsUser(atm, intent, optionsBundle, userId)?.let {
+            invokeStartActivityAsUser(atm, intent, optionsBundle, userId, callingPackageName)?.let {
                 return it to "IActivityTaskManager.startActivityAsUser"
             }
         }
         val am = getActivityManagerService()
             ?: throw IllegalStateException("无法获取 IActivityTaskManager 或 IActivityManager 系统服务")
-        val res = invokeStartActivityAsUser(am, intent, optionsBundle, userId)
+        val res = invokeStartActivityAsUser(am, intent, optionsBundle, userId, callingPackageName)
             ?: throw IllegalStateException("无法匹配 startActivityAsUser 隐藏 API 签名")
         return res to "IActivityManager.startActivityAsUser"
     }
@@ -2663,6 +3021,7 @@ object HiddenApiSupport {
         intent: Intent,
         optionsBundle: Bundle,
         userId: Int,
+        callingPackageName: String,
     ): Int? {
         val iAppThreadClass = Class.forName("android.app.IApplicationThread")
         val profilerInfoClass = Class.forName("android.app.ProfilerInfo")
@@ -2690,7 +3049,7 @@ object HiddenApiSupport {
         if (methodWithFeature != null) {
             return invokeUnwrapped(methodWithFeature, service, arrayOf(
                 null,
-                FakeContext.PACKAGE_NAME,
+                callingPackageName,
                 null,
                 intent,
                 intent.type,
@@ -2725,7 +3084,7 @@ object HiddenApiSupport {
         if (methodLegacy != null) {
             return invokeUnwrapped(methodLegacy, service, arrayOf(
                 null,
-                FakeContext.PACKAGE_NAME,
+                callingPackageName,
                 intent,
                 intent.type,
                 null,

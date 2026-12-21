@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import io.github.wonceylan.wishghost.dhizuku.DhizukuManager
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
 import io.github.wonceylan.wishghost.ocr.OcrCoordinator
@@ -287,6 +288,15 @@ class AndroidReadOnlyActionExecutor(
             )
         }
 
+        val acceptGzip = UiTreeResponseBuilder.parseAcceptEncoding(params).getOrElse { err ->
+            return ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "ui.tree 参数非法：${err.message}",
+                auditSummary = "ui.tree 参数非法：${err.message}",
+            )
+        }
+
         val reusedExpectTree = if (safeMax == UiTreeExtractor.DEFAULT_MAX_NODES) {
             ExpectTreeReuseContext.getFreshTree(
                 displayId = UiSnapshotRegistry.DEFAULT_DISPLAY_ID,
@@ -316,7 +326,6 @@ class AndroidReadOnlyActionExecutor(
                     diffRequested = diffParams.diffRequested,
                 )
                 val payload = queryResult.payload
-                val baseDataObj = UiTreeResponseBuilder.buildResponseData(result = queryResult)
                 val ocrAugment = OcrCoordinator.runTreeFallbackIfNeeded(
                     nodes = payload.nodes,
                     forceOcr = forceOcr,
@@ -325,18 +334,26 @@ class AndroidReadOnlyActionExecutor(
                         mainScreenFrameProvider?.invoke() ?: service.captureLocalScreenshotForOcr()
                     },
                 )
-                val dataObj = ocrAugment.applyToTreeData(
-                    baseData = baseDataObj,
-                    baseRedactedCount = payload.redactedCount,
+                val dataObj = UiTreeResponseBuilder.buildNegotiatedResponseData(
+                    result = queryResult,
+                    ocrAugment = ocrAugment,
+                    acceptGzip = acceptGzip,
                 )
                 val totalRedacted = payload.redactedCount + ocrAugment.redactedCount
+                val encodingSuffix = if (acceptGzip) {
+                    val rawB = (dataObj["raw_bytes"] as? JsonPrimitive)?.intOrNull ?: 0
+                    val gzB = (dataObj["compressed_bytes"] as? JsonPrimitive)?.intOrNull ?: 0
+                    ", encoding=gzip(raw=$rawB,gz=$gzB)"
+                } else {
+                    ""
+                }
                 ActionExecutionOutcome(
                     ok = true,
                     code = ErrorCodes.OK,
                     message = "success",
                     redactedCount = totalRedacted,
                     data = dataObj,
-                    auditSummary = "ui.tree 成功：pkg=${payload.packageName ?: "unknown"}, nodes=${payload.nodeCount}, refs=${payload.refCount}, mode=${queryResult.diffMode}, redacted=$totalRedacted${ocrAugment.auditSuffix()}",
+                    auditSummary = "ui.tree 成功：pkg=${payload.packageName ?: "unknown"}, nodes=${payload.nodeCount}, refs=${payload.refCount}, mode=${queryResult.diffMode}, redacted=$totalRedacted${ocrAugment.auditSuffix()}$encodingSuffix",
                 )
             }
         }
@@ -498,6 +515,8 @@ class AndroidReadOnlyActionExecutor(
         val notifListenerSnapshot = NotificationListenerStatusHelper.buildStatusSnapshot(appContext)
         val shizukuStatus = ShizukuManager.refreshStatus(appContext)
         val shizukuSnapshot = ShizukuManager.state.value
+        val dhizukuStatus = DhizukuManager.refreshStatus(appContext)
+        val dhizukuSnapshot = DhizukuManager.state.value
 
         val data = buildJsonObject {
             put("battery_percent", batteryPercent)
@@ -519,6 +538,9 @@ class AndroidReadOnlyActionExecutor(
             if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank() && shizukuStatus != ShizukuStatus.READY) {
                 put("shizuku_error", shizukuSnapshot.lastErrorMessage)
             }
+            put("dhizuku_status", dhizukuStatus.wireValue)
+            put("dhizuku_user_service_bound", dhizukuSnapshot.isUserServiceBound)
+            dhizukuSnapshot.selfUninstallBlocked?.let { put("dhizuku_uninstall_blocked", it) }
             put("paused", ExecutorRuntimeState.isPaused.value)
             put("connection_state", ExecutorRuntimeState.connectionState.value.name)
             put("sdk_int", Build.VERSION.SDK_INT)
@@ -529,7 +551,7 @@ class AndroidReadOnlyActionExecutor(
             code = ErrorCodes.OK,
             message = "success",
             data = data,
-            auditSummary = "device.status 成功：电量=${batteryPercent}%, 网络=$networkType, VPN=$vpnActive, Shizuku=${shizukuStatus.wireValue}, Notif=${notifListenerSnapshot.status.wireValue}",
+            auditSummary = "device.status 成功：电量=${batteryPercent}%, 网络=$networkType, VPN=$vpnActive, Shizuku=${shizukuStatus.wireValue}, Dhizuku=${dhizukuStatus.wireValue}, Notif=${notifListenerSnapshot.status.wireValue}",
         )
     }
 

@@ -122,6 +122,10 @@ class ToolRegistrationTests(unittest.TestCase):
             "ui_back",
             "ui_home",
             "app_launch",
+            "app_freeze",
+            "app_unfreeze",
+            "app_hide",
+            "app_unhide",
             "display_create",
             "display_destroy",
             "display_tree",
@@ -137,7 +141,7 @@ class ToolRegistrationTests(unittest.TestCase):
         registered = set(self.registry.names)
         self.assertTrue(requested.issubset(registered))
         self.assertEqual(len(self.registry.names), len(TOOL_DEFINITIONS))
-        self.assertEqual(len(self.registry.names), 33)
+        self.assertEqual(len(self.registry.names), 38)
 
         for name in self.registry.names:
             self.assertRegex(name, r"^[a-z0-9_]+$")
@@ -149,7 +153,7 @@ class ToolRegistrationTests(unittest.TestCase):
 
     def test_tool_schemas_and_security_descriptions(self) -> None:
         tools = self.registry.list_tools()
-        self.assertEqual(len(tools), 33)
+        self.assertEqual(len(tools), 38)
         for tool in tools:
             self.assertIn("name", tool)
             self.assertIn("description", tool)
@@ -230,6 +234,10 @@ class ActionMappingTests(unittest.TestCase):
         self.registry.call("ui_back", {}, self.client)
         self.registry.call("ui_home", {}, self.client)
         self.registry.call("app_launch", {"package_name": "com.example.demo"}, self.client)
+        self.registry.call("app_freeze", {"package_name": "com.example.demo"}, self.client)
+        self.registry.call("app_unfreeze", {"package_name": "com.example.demo"}, self.client)
+        self.registry.call("app_hide", {"package_name": "com.example.demo"}, self.client)
+        self.registry.call("app_unhide", {"package_name": "com.example.demo"}, self.client)
 
         expected = [
             ("ui.tap", {"x": 120.0, "y": 340.0}),
@@ -243,6 +251,10 @@ class ActionMappingTests(unittest.TestCase):
             ("ui.back", {}),
             ("ui.home", {}),
             ("app.launch", {"package_name": "com.example.demo"}),
+            ("app.freeze", {"package_name": "com.example.demo"}),
+            ("app.unfreeze", {"package_name": "com.example.demo"}),
+            ("app.hide", {"package_name": "com.example.demo"}),
+            ("app.unhide", {"package_name": "com.example.demo"}),
         ]
         self.assertEqual(len(self.client.submit_calls), len(expected))
         for call, (exp_action, exp_params) in zip(self.client.submit_calls, expected):
@@ -466,6 +478,10 @@ class ParameterValidationTests(unittest.TestCase):
         self._assert_invalid("ui_input", {})
         self._assert_invalid("app_launch", {"package_name": "   "})
         self._assert_invalid("app_launch", {"package_name": "com.bad name"})
+        for tool in ("app_freeze", "app_unfreeze", "app_hide", "app_unhide"):
+            self._assert_invalid(tool, {})
+            self._assert_invalid(tool, {"package_name": "   "})
+            self._assert_invalid(tool, {"package_name": "com.bad name"})
 
     def test_virtual_display_forbids_main_display_zero(self) -> None:
         for tool in (
@@ -643,7 +659,7 @@ class StdioJsonRpcProtocolTests(unittest.TestCase):
 
         # 3. tools/list
         self.assertEqual(lines[2]["id"], 3)
-        self.assertEqual(len(lines[2]["result"]["tools"]), 33)
+        self.assertEqual(len(lines[2]["result"]["tools"]), 38)
 
         # 4. tools/call device_status
         self.assertEqual(lines[3]["id"], 4)
@@ -660,6 +676,52 @@ class StdioJsonRpcProtocolTests(unittest.TestCase):
         # 7. parse error
         self.assertIsNone(lines[6]["id"])
         self.assertEqual(lines[6]["error"]["code"], JSONRPC_PARSE_ERROR)
+
+    def test_ui_tree_and_display_tree_debug_plaintext_switch(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        registry.call("ui_tree", {"debug_plaintext": True}, client)
+        registry.call("display_tree", {"display_id": 2, "debug_plaintext": True}, client)
+        registry.call("ui_tree", {"debug_plaintext": False}, client)
+
+        self.assertEqual(client.submit_calls[0]["action"], "ui.tree")
+        self.assertEqual(client.submit_calls[0]["params"], {"accept_encoding": "identity"})
+        self.assertEqual(client.submit_calls[1]["action"], "display.tree")
+        self.assertEqual(
+            client.submit_calls[1]["params"],
+            {"display_id": 2, "accept_encoding": "identity"},
+        )
+        self.assertEqual(client.submit_calls[2]["params"], {"accept_encoding": "gzip"})
+
+        with self.assertRaises(ProtocolError) as ctx:
+            registry.call("ui_tree", {"debug_plaintext": "yes"}, client)
+        self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
+
+    def test_device_wake_tool_mapping_and_validation(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        registry.call("device_wake", {}, client)
+        registry.call(
+            "device_wake",
+            {"reason": "miui_unlock_prep", "method": "keycode_wakeup", "force": True},
+            client,
+        )
+
+        self.assertEqual(client.submit_calls[0]["action"], "device.wake")
+        self.assertEqual(client.submit_calls[0]["params"], {})
+        self.assertTrue(client.submit_calls[0]["allow_operations"])
+        self.assertEqual(client.submit_calls[1]["action"], "device.wake")
+        self.assertEqual(
+            client.submit_calls[1]["params"],
+            {"reason": "miui_unlock_prep", "method": "keycode_wakeup", "force": True},
+        )
+        self.assertTrue(client.submit_calls[1]["allow_operations"])
+
+        with self.assertRaises(ProtocolError) as ctx:
+            registry.call("device_wake", {"method": "keycode_power"}, client)
+        self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
 
 
 if __name__ == "__main__":

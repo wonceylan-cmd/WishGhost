@@ -21,6 +21,10 @@ import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
 import io.github.wonceylan.wishghost.crypto.AndroidKeystorePhoneKeyProvider
 import io.github.wonceylan.wishghost.crypto.SharedPrefsEventSeqStore
 import io.github.wonceylan.wishghost.crypto.SharedPrefsReplayStore
+import io.github.wonceylan.wishghost.dhizuku.DhizukuAppActionHandlers
+import io.github.wonceylan.wishghost.dhizuku.DhizukuManager
+import io.github.wonceylan.wishghost.dhizuku.DhizukuOperationResult
+import io.github.wonceylan.wishghost.dhizuku.DhizukuStatus
 import io.github.wonceylan.wishghost.executor.AndroidOperationActionExecutor
 import io.github.wonceylan.wishghost.executor.AndroidReadOnlyActionExecutor
 import io.github.wonceylan.wishghost.executor.TaskExecutionEngine
@@ -28,13 +32,18 @@ import io.github.wonceylan.wishghost.executor.TokenRotationActionHandlers
 import io.github.wonceylan.wishghost.executor.VirtualDisplayActionHandlers
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
+import io.github.wonceylan.wishghost.guard.DangerousPermissionSwitches
+import io.github.wonceylan.wishghost.guard.SharedPrefsDangerousPermissionSwitchStore
 import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
 import io.github.wonceylan.wishghost.ocr.MlKitChineseOcrEngine
 import io.github.wonceylan.wishghost.program.FileGuardedProgramStore
+import io.github.wonceylan.wishghost.shizuku.DestroyAllStatus
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
 import java.io.File
 import io.github.wonceylan.wishghost.shizuku.ShizukuStatus
 import io.github.wonceylan.wishghost.shizuku.UserServiceBindState
+import io.github.wonceylan.wishghost.shizuku.VirtualDisplayDestroyAllReport
+import io.github.wonceylan.wishghost.shizuku.VirtualDisplayPauseDestroyCoordinator
 import io.github.wonceylan.wishghost.transport.RelayWebSocketClient
 import io.github.wonceylan.wishghost.ui.AndroidSensitiveConfirmationPrompter
 import io.github.wonceylan.wishghost.ui.MainActivity
@@ -48,6 +57,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 本地常驻前景服务：
@@ -69,6 +79,8 @@ class ExecutorForegroundService : Service() {
     private lateinit var uiChangeReporter: UiChangeEventReporter
     private lateinit var notificationWhitelistStore: SharedPrefsNotificationWhitelistStore
     private lateinit var lowRiskWhitelistStore: SharedPrefsLowRiskWhitelistStore
+    private lateinit var dangerousPermissionSwitchStore: SharedPrefsDangerousPermissionSwitchStore
+    private var dangerousSwitchAuditLoggerRef: ((String, String, Boolean, String) -> Unit)? = null
     private lateinit var sensitiveConfirmGate: SensitiveConfirmationGate
     private lateinit var notificationEventReporter: NotificationEventReporter
     private lateinit var powerManager: PowerManager
@@ -80,6 +92,8 @@ class ExecutorForegroundService : Service() {
     private var notificationObserverJob: Job? = null
     private var followModeCheckJob: Job? = null
     private var shizukuObserverJob: Job? = null
+    private var pauseDestroyJob: Job? = null
+    private var stopServiceJob: Job? = null
 
     private val shizukuUserServiceLostListener: (String) -> Unit = { reason ->
         cleanupOnShizukuUserServiceLost(reason)
@@ -118,6 +132,25 @@ class ExecutorForegroundService : Service() {
         )
 
         lowRiskWhitelistStore = SharedPrefsLowRiskWhitelistStore(this)
+        val dangerousSwitchAuditLogger: (String, String, Boolean, String) -> Unit =
+            { action, resultCode, localRequiresApproval, summary ->
+                runCatching {
+                    auditStore.append(
+                        taskId = "dangerous-switch",
+                        action = action,
+                        resultCode = resultCode,
+                        localRequiresApproval = localRequiresApproval,
+                        summary = summary,
+                    )
+                }
+            }
+        dangerousSwitchAuditLoggerRef = dangerousSwitchAuditLogger
+        dangerousPermissionSwitchStore = SharedPrefsDangerousPermissionSwitchStore(
+            context = this,
+            auditLogger = dangerousSwitchAuditLogger,
+            bindToGlobalCache = true,
+        )
+        DangerousPermissionSwitches.auditLogger = dangerousSwitchAuditLogger
         sensitiveConfirmGate = SensitiveConfirmationGate(
             isEnabledProvider = {
                 ExecutorRuntimeState.sensitiveConfirmEnabled.value && configStore.isSensitiveConfirmEnabled()
@@ -246,6 +279,10 @@ class ExecutorForegroundService : Service() {
             ),
             programStore = FileGuardedProgramStore(File(filesDir, "guarded_programs")),
             passwordHandoffCoordinator = passwordHandoffCoordinator,
+            dhizukuAppExecutor = DhizukuAppActionHandlers.createAndroid(
+                context = this,
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            ),
         )
         uiChangeReporter = UiChangeEventReporter(
             configProvider = { configStore.load() },
@@ -286,6 +323,8 @@ class ExecutorForegroundService : Service() {
         ensureNotificationChannel()
         ShizukuManager.addUserServiceLostListener(shizukuUserServiceLostListener)
         ShizukuManager.initialize(this)
+        DhizukuManager.initialize(this)
+        syncDhizukuUninstallProtectionAsync()
         ensureBackgroundWatchers()
     }
 
@@ -300,15 +339,34 @@ class ExecutorForegroundService : Service() {
                 uiChangeReporter.onPaused()
                 notificationEventReporter.onPaused()
                 relayClient.stop("user_paused")
-                keepAliveController.clearVirtualDisplays("user_paused")
                 sensitiveConfirmGate.clearAllSessions("user_paused")
-                auditStore.append(
-                    taskId = "local-control",
-                    action = "control.pause",
-                    resultCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
-                    localRequiresApproval = false,
-                    summary = "触发一键停用，已立即断开 WSS 连接",
-                )
+                if (pauseDestroyJob?.isActive != true) {
+                    pauseDestroyJob = serviceScope.launch(Dispatchers.IO) {
+                        val report = executeDestroyAllVirtualDisplays("user_paused")
+                        if (ExecutorRuntimeState.isPaused.value || configStore.isPaused()) {
+                            keepAliveController.clearVirtualDisplays("user_paused")
+                            virtualDisplayHandlers.clearVirtualDisplayState("user_paused")
+                        }
+                        runCatching {
+                            auditStore.append(
+                                taskId = "vd-lifecycle",
+                                action = VirtualDisplayPauseDestroyCoordinator.ACTION_DISPLAY_DESTROY_ALL,
+                                resultCode = report.auditCode,
+                                localRequiresApproval = false,
+                                summary = report.auditSummary,
+                            )
+                        }
+                        runCatching {
+                            auditStore.append(
+                                taskId = "local-control",
+                                action = "control.pause",
+                                resultCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                                localRequiresApproval = false,
+                                summary = "触发一键停用，已立即断开 WSS 连接；${report.auditSummary}",
+                            )
+                        }
+                    }
+                }
             }
             ACTION_RESUME -> {
                 isStoppingForFollowSleep = false
@@ -385,12 +443,40 @@ class ExecutorForegroundService : Service() {
                 notificationEventReporter.shutdown()
                 ExecutorRuntimeState.setForegroundServiceRunning(false)
                 relayClient.stop("service_stopped")
-                keepAliveController.forceReleaseAll("service_stopped")
                 sensitiveConfirmGate.clearAllSessions("service_stopped")
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                runCatching { manager.cancel(NOTIFICATION_ID) }
-                stopSelf()
+                if (stopServiceJob?.isActive != true) {
+                    val pendingPauseJob = pauseDestroyJob
+                    stopServiceJob = serviceScope.launch(Dispatchers.IO) {
+                        if (pendingPauseJob?.isActive == true) {
+                            pendingPauseJob.join()
+                        } else {
+                            val report = executeDestroyAllVirtualDisplays("service_stopped")
+                            runCatching {
+                                auditStore.append(
+                                    taskId = "vd-lifecycle",
+                                    action = VirtualDisplayPauseDestroyCoordinator.ACTION_DISPLAY_DESTROY_ALL,
+                                    resultCode = report.auditCode,
+                                    localRequiresApproval = false,
+                                    summary = report.auditSummary,
+                                )
+                            }
+                        }
+                        keepAliveController.forceReleaseAll("service_stopped")
+                        virtualDisplayHandlers.clearVirtualDisplayState("service_stopped")
+                        if (ShizukuManager.state.value.isUserServiceBound) {
+                            runCatching { ShizukuManager.unbindUserService(this@ExecutorForegroundService) }
+                        }
+                        withContext(Dispatchers.Main) {
+                            ServiceCompat.stopForeground(
+                                this@ExecutorForegroundService,
+                                ServiceCompat.STOP_FOREGROUND_REMOVE,
+                            )
+                            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            runCatching { manager.cancel(NOTIFICATION_ID) }
+                            stopSelf()
+                        }
+                    }
+                }
                 return START_NOT_STICKY
             }
             else -> {
@@ -449,14 +535,24 @@ class ExecutorForegroundService : Service() {
         uiChangeReporter.shutdown()
         notificationEventReporter.shutdown()
         keepAliveController.forceReleaseAll("service_destroy")
+        virtualDisplayHandlers.clearVirtualDisplayState("service_destroy")
         sensitiveConfirmGate.clearAllSessions("service_destroy")
         ShizukuManager.removeUserServiceLostListener(shizukuUserServiceLostListener)
         if (ShizukuManager.state.value.isUserServiceBound) {
             ShizukuManager.unbindUserService(this)
         }
+        if (DhizukuManager.state.value.isUserServiceBound) {
+            DhizukuManager.unbindUserService(this)
+        }
         relayClient.shutdown()
         ocrEngine.close()
         serviceScope.cancel()
+        if (::dangerousPermissionSwitchStore.isInitialized) {
+            dangerousPermissionSwitchStore.dispose()
+        }
+        if (DangerousPermissionSwitches.auditLogger === dangerousSwitchAuditLoggerRef) {
+            DangerousPermissionSwitches.auditLogger = null
+        }
         auditStore.close()
         super.onDestroy()
     }
@@ -476,6 +572,29 @@ class ExecutorForegroundService : Service() {
             return
         }
         relayClient.start(config)
+    }
+
+    private fun syncDhizukuUninstallProtectionAsync() {
+        serviceScope.launch {
+            runCatching {
+                val desired = configStore.isUninstallProtectionEnabled()
+                if (DhizukuManager.refreshStatus(this@ExecutorForegroundService) != DhizukuStatus.AUTHORIZED) {
+                    return@runCatching
+                }
+                when (val res = DhizukuManager.syncSelfUninstallProtection(this@ExecutorForegroundService, desired)) {
+                    is DhizukuOperationResult.Success -> {
+                        auditStore.append(
+                            taskId = "local-dhizuku",
+                            action = "dhizuku.uninstall_protect",
+                            resultCode = ErrorCodes.OK,
+                            localRequiresApproval = false,
+                            summary = "Dhizuku 自动同步防卸载保护状态：blocked=${res.value}",
+                        )
+                    }
+                    else -> Unit
+                }
+            }
+        }
     }
 
     private fun ensureBackgroundWatchers() {
@@ -508,6 +627,29 @@ class ExecutorForegroundService : Service() {
                     cleanupOnShizukuUserServiceLost("shizuku_user_service_lost")
                 }
             }
+        }
+    }
+
+    private fun executeDestroyAllVirtualDisplays(reason: String): VirtualDisplayDestroyAllReport {
+        val trackedSnapshot = (ExecutorRuntimeState.activeVirtualDisplayIds.value +
+            virtualDisplayHandlers.trackedDisplayIds()).toSet()
+        return try {
+            ShizukuManager.destroyAllActiveVirtualDisplays(
+                trackedDisplayIds = trackedSnapshot,
+                reason = reason,
+                onDisplayReleased = { displayId ->
+                    virtualDisplayHandlers.releaseLocalVirtualDisplayState(displayId)
+                },
+            )
+        } catch (t: Throwable) {
+            VirtualDisplayDestroyAllReport(
+                status = DestroyAllStatus.FAILED,
+                reason = reason,
+                skippedDisplayIds = trackedSnapshot.filter { it > 0 }.sorted(),
+                degraded = true,
+                auditCode = VirtualDisplayPauseDestroyCoordinator.AUDIT_RESULT_DEGRADED,
+                auditSummary = "停用销毁虚拟屏异常（$reason）：${t.message ?: t.javaClass.simpleName}",
+            )
         }
     }
 

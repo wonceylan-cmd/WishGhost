@@ -10,7 +10,10 @@ import android.os.IBinder
 import android.os.Looper
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -136,6 +139,8 @@ interface ShizukuVirtualDisplayOperations {
         createVirtualDisplayWithReport(name, width, height, densityDpi, ownFocus)
 
     fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit>
+    fun getActiveDisplayIds(): ShizukuOperationResult<List<Int>> =
+        ShizukuOperationResult.Success(emptyList())
     fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> =
         when (val res = destroyVirtualDisplay(displayId)) {
             is ShizukuOperationResult.Success -> ShizukuOperationResult.Success(
@@ -230,6 +235,17 @@ interface ShizukuVirtualDisplayOperations {
         quality: Int = 80,
     ): ShizukuOperationResult<ByteArray>
 
+    fun dumpDisplayTreeViaUiAutomation(
+        displayId: Int,
+        maxNodes: Int = io.github.wonceylan.wishghost.service.UiTreeExtractor.DEFAULT_MAX_NODES,
+        timeoutMs: Int = UiAutomationTreeFallbackCore.DEFAULT_TIMEOUT_MS,
+    ): ShizukuOperationResult<UiAutomationTreeFallbackResult> =
+        ShizukuOperationResult.Failure(
+            code = ErrorCodes.ERR_ACTION_FAILED,
+            message = "UiAutomation 虚拟屏读树兜底未配置",
+            status = ShizukuStatus.NOT_RUNNING,
+        )
+
     fun listDisplayTasks(displayId: Int): ShizukuOperationResult<VirtualDisplayTasksPayload>
 
     fun switchTaskOnDisplay(
@@ -272,6 +288,17 @@ interface ShizukuAppOpsOperations {
         packageName: String? = null,
         hours: Int = 24,
     ): ShizukuOperationResult<String>
+}
+
+/**
+ * 息屏主动唤醒主屏接口（供 `device.wake` 动作应对 MIUI/HyperOS 息屏挂起）。
+ */
+interface ShizukuDeviceWakeOperations {
+    fun wakeUpDevice(
+        reason: String = DeviceWakeResult.DEFAULT_REASON,
+        method: String = DeviceWakeResult.METHOD_AUTO,
+        force: Boolean = false,
+    ): ShizukuOperationResult<DeviceWakeResult>
 }
 
 /**
@@ -500,7 +527,15 @@ internal class ShizukuServiceBridge(
     private val onError: (code: String, message: String, status: ShizukuStatus) -> Unit,
     private val autoBindServiceProvider: ((actionName: String, timeoutMs: Long) -> ShizukuOperationResult<IMuseShizukuService>)? = null,
     private val bindTimeoutMs: Long = ShizukuManager.USER_SERVICE_BIND_TIMEOUT_MS,
-) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations {
+    private val processUidProvider: () -> Int? = { FakeContext.resolveProcessUid() },
+    private val shizukuUidProvider: () -> Int? = { runCatching { Shizuku.getUid() }.getOrNull() },
+    private val packagesForUid0Provider: () -> Pair<List<String>?, String?> = { null to null },
+    private val uiAutomationIpcGraceMs: Long = DEFAULT_UIAUTOMATION_IPC_GRACE_MS,
+) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations {
+
+    companion object {
+        internal const val DEFAULT_UIAUTOMATION_IPC_GRACE_MS = 1_500L
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -583,7 +618,7 @@ internal class ShizukuServiceBridge(
                 message = "createVirtualDisplay 参数非法：ime_policy 仅支持 local 或 hide",
                 status = status,
             )
-        return invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
+        val result = invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
             val rawJson = if (normalizedImePolicy == HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE) {
                 if (ownFocus) {
                     service.createVirtualDisplayWithReport(name, width, height, densityDpi)
@@ -624,6 +659,23 @@ internal class ShizukuServiceBridge(
                 )
             }
         }
+        return if (result is ShizukuOperationResult.Failure) {
+            val shizukuUid = runCatching { shizukuUidProvider() }.getOrNull()
+            val appUid = runCatching { processUidProvider() }.getOrNull()
+            val (pkgs, pkgsErr) = runCatching { packagesForUid0Provider() }.getOrDefault(null to "query_failed")
+            val fallbackPkg = shizukuUid?.let { FakeContext.currentPackageName(uid = it) }
+            val enriched = ShellIdentityDiagnostics.appendAppSideDiagnosticsIfMissing(
+                message = result.message,
+                appProcessUid = appUid,
+                shizukuUid = shizukuUid,
+                fallbackPackageName = fallbackPkg,
+                packagesForUid0 = pkgs,
+                packagesForUid0Error = pkgsErr,
+            )
+            result.copy(message = enriched)
+        } else {
+            result
+        }
     }
 
     override fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit> {
@@ -650,42 +702,78 @@ internal class ShizukuServiceBridge(
         migrateTasks: Boolean?,
     ): ShizukuOperationResult<VirtualDisplayDestroyResult> {
         return invokeServiceOperation(actionName = "destroyVirtualDisplay", displayId = displayId) { service ->
-            val rawJson = if (migrateTasks == null) {
-                service.destroyVirtualDisplayWithMigration(displayId)
-            } else {
-                val policy = if (migrateTasks) MuseShizukuServiceCore.MIGRATE_POLICY_ALL else MuseShizukuServiceCore.MIGRATE_POLICY_NONE
-                service.destroyVirtualDisplayWithPolicy(displayId, policy)
-            }
-            if (rawJson.isNullOrBlank()) {
-                ShizukuOperationResult.Failure(
-                    code = ErrorCodes.ERR_ACTION_FAILED,
-                    message = "UserService destroyVirtualDisplayWithMigration 返回空响应",
-                    status = ShizukuStatus.READY,
-                )
-            } else {
-                runCatching {
-                    json.decodeFromString<VirtualDisplayDestroyResult>(rawJson)
-                }.fold(
-                    onSuccess = { report ->
-                        if (report.destroyed) {
-                            ShizukuOperationResult.Success(report)
-                        } else {
-                            ShizukuOperationResult.Failure(
-                                code = ErrorCodes.ERR_INVALID_PARAMS,
-                                message = "虚拟屏 displayId=$displayId 不存在或已销毁",
-                                status = ShizukuStatus.READY,
-                            )
-                        }
-                    },
-                    onFailure = { err ->
+            parseDestroyVirtualDisplayWithReport(service, displayId, migrateTasks)
+        }
+    }
+
+    override fun getActiveDisplayIds(): ShizukuOperationResult<List<Int>> {
+        return invokeServiceOperation(actionName = "getActiveDisplayIds", displayId = null) { service ->
+            parseActiveDisplayIds(service)
+        }
+    }
+
+    fun getActiveDisplayIdsWithoutAutoBind(): ShizukuOperationResult<List<Int>> {
+        return invokeServiceOperationIfBound(actionName = "getActiveDisplayIds", displayId = null) { service ->
+            parseActiveDisplayIds(service)
+        }
+    }
+
+    fun destroyVirtualDisplayWithReportWithoutAutoBind(
+        displayId: Int,
+        migrateTasks: Boolean? = null,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> {
+        return invokeServiceOperationIfBound(actionName = "destroyVirtualDisplay", displayId = displayId) { service ->
+            parseDestroyVirtualDisplayWithReport(service, displayId, migrateTasks)
+        }
+    }
+
+    private fun parseActiveDisplayIds(service: IMuseShizukuService): ShizukuOperationResult<List<Int>> {
+        val ids = service.getActiveDisplayIds() ?: IntArray(0)
+        return ShizukuOperationResult.Success(
+            ids.filter { it > ShizukuStatusResolver.DEFAULT_DISPLAY_ID }.sorted(),
+        )
+    }
+
+    private fun parseDestroyVirtualDisplayWithReport(
+        service: IMuseShizukuService,
+        displayId: Int,
+        migrateTasks: Boolean?,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> {
+        val rawJson = if (migrateTasks == null) {
+            service.destroyVirtualDisplayWithMigration(displayId)
+        } else {
+            val policy = if (migrateTasks) MuseShizukuServiceCore.MIGRATE_POLICY_ALL else MuseShizukuServiceCore.MIGRATE_POLICY_NONE
+            service.destroyVirtualDisplayWithPolicy(displayId, policy)
+        }
+        return if (rawJson.isNullOrBlank()) {
+            ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "UserService destroyVirtualDisplayWithMigration 返回空响应",
+                status = ShizukuStatus.READY,
+            )
+        } else {
+            runCatching {
+                json.decodeFromString<VirtualDisplayDestroyResult>(rawJson)
+            }.fold(
+                onSuccess = { report ->
+                    if (report.destroyed) {
+                        ShizukuOperationResult.Success(report)
+                    } else {
                         ShizukuOperationResult.Failure(
-                            code = ErrorCodes.ERR_ACTION_FAILED,
-                            message = "解析虚拟屏销毁回迁结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            code = ErrorCodes.ERR_INVALID_PARAMS,
+                            message = "虚拟屏 displayId=$displayId 不存在或已销毁",
                             status = ShizukuStatus.READY,
                         )
-                    },
-                )
-            }
+                    }
+                },
+                onFailure = { err ->
+                    ShizukuOperationResult.Failure(
+                        code = ErrorCodes.ERR_ACTION_FAILED,
+                        message = "解析虚拟屏销毁回迁结果失败: ${err.message ?: err.javaClass.simpleName}",
+                        status = ShizukuStatus.READY,
+                    )
+                },
+            )
         }
     }
 
@@ -1021,6 +1109,114 @@ internal class ShizukuServiceBridge(
         }
     }
 
+    override fun dumpDisplayTreeViaUiAutomation(
+        displayId: Int,
+        maxNodes: Int,
+        timeoutMs: Int,
+    ): ShizukuOperationResult<UiAutomationTreeFallbackResult> {
+        val safeMax = maxNodes.coerceIn(1, io.github.wonceylan.wishghost.service.UiTreeExtractor.DEFAULT_MAX_NODES)
+        val safeTimeout = UiAutomationTreeFallbackCore.clampTimeoutMs(timeoutMs)
+        val ipcTimeoutMs = (safeTimeout.toLong() + uiAutomationIpcGraceMs.coerceAtLeast(0L)).coerceAtLeast(100L)
+        return invokeServiceOperation(actionName = "dumpDisplayTreeViaUiAutomation", displayId = displayId) { service ->
+            val startedNs = System.nanoTime()
+            val executor = Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "MuseUiAutomationIpc").apply { isDaemon = true }
+            }
+            val rawJson = try {
+                val future = executor.submit<String?> {
+                    service.dumpDisplayTreeViaUiAutomation(displayId, safeMax, safeTimeout)
+                }
+                try {
+                    future.get(ipcTimeoutMs, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    future.cancel(true)
+                    val elapsed = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - startedNs).coerceAtLeast(0L))
+                    return@invokeServiceOperation ShizukuOperationResult.Success(
+                        UiAutomationTreeFallbackResult(
+                            displayId = displayId,
+                            ok = false,
+                            errorCode = ErrorCodes.ERR_ACTION_FAILED,
+                            errorMessage = "UiAutomation 兜底 IPC 调用超时（${ipcTimeoutMs}ms）",
+                            timedOut = true,
+                            elapsedMs = elapsed,
+                            diagnostic = "ipc_timeout(${ipcTimeoutMs}ms)",
+                        ),
+                    )
+                } catch (e: ExecutionException) {
+                    throw (e.cause ?: e)
+                }
+            } finally {
+                executor.shutdownNow()
+            }
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService dumpDisplayTreeViaUiAutomation 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<UiAutomationTreeFallbackResult>(rawJson)
+                }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析 UiAutomation 读树兜底结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun wakeUpDevice(
+        reason: String,
+        method: String,
+        force: Boolean,
+    ): ShizukuOperationResult<DeviceWakeResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "device.wake", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        val normalizedMethod = method.trim().lowercase().ifEmpty { DeviceWakeResult.METHOD_AUTO }
+        if (normalizedMethod !in DeviceWakeResult.ALLOWED_METHODS) {
+            return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "device.wake 参数 method 非法：仅支持 auto / power_manager / keycode_wakeup",
+                status = status,
+            )
+        }
+        val safeReason = reason.trim()
+            .ifEmpty { DeviceWakeResult.DEFAULT_REASON }
+            .take(DeviceWakeResult.MAX_REASON_LENGTH)
+        return invokeServiceOperation(actionName = "device.wake", displayId = null) { service ->
+            val rawJson = service.wakeUpDevice(safeReason, normalizedMethod, force)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService wakeUpDevice 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching {
+                    json.decodeFromString<DeviceWakeResult>(rawJson)
+                }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析息屏唤醒结果失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
     override fun queryAppOps(
         packageName: String?,
         hours: Int,
@@ -1302,6 +1498,36 @@ internal class ShizukuServiceBridge(
                 }
             }
         }
+        return invokeBoundCall(bound, actionName, status, binderCall)
+    }
+
+    private inline fun <T> invokeServiceOperationIfBound(
+        actionName: String,
+        displayId: Int?,
+        crossinline binderCall: (IMuseShizukuService) -> ShizukuOperationResult<T>,
+    ): ShizukuOperationResult<T> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, actionName, displayId)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        val bound = serviceProvider() ?: run {
+            val msg = "Shizuku UserService 未绑定或已断开，跳过 $actionName（不自动重绑，不假装已销毁）"
+            return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_SHIZUKU_INACTIVE,
+                message = msg,
+                status = status,
+            )
+        }
+        return invokeBoundCall(bound, actionName, status, binderCall)
+    }
+
+    private inline fun <T> invokeBoundCall(
+        bound: IMuseShizukuService,
+        actionName: String,
+        status: ShizukuStatus,
+        crossinline binderCall: (IMuseShizukuService) -> ShizukuOperationResult<T>,
+    ): ShizukuOperationResult<T> {
         return runCatching {
             binderCall(bound)
         }.getOrElse { err ->
@@ -1329,12 +1555,12 @@ internal class ShizukuServiceBridge(
  * 3. 已完整接线 ping / createVirtualDisplay / destroyVirtualDisplay / launchAppOnDisplay /
  *    injectTap / injectSwipe / injectKey / captureFrame 到 IMuseShizukuService。
  */
-object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations {
+object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations {
 
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
     const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
-    private const val USER_SERVICE_VERSION = 9
+    private const val USER_SERVICE_VERSION = 13
     private const val USER_SERVICE_TAG = "muse_shizuku_service"
     private const val USER_SERVICE_PROCESS_SUFFIX = "shizuku"
 
@@ -1401,6 +1627,20 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             bindCoordinator.ensureBound(actionName, timeoutMs)
         },
         bindTimeoutMs = USER_SERVICE_BIND_TIMEOUT_MS,
+        processUidProvider = { FakeContext.resolveProcessUid() },
+        shizukuUidProvider = { runCatching { Shizuku.getUid() }.getOrNull() },
+        packagesForUid0Provider = {
+            val pm = runCatching { appContext?.packageManager }.getOrNull()
+            if (pm == null) {
+                null to "pm_null"
+            } else {
+                try {
+                    pm.getPackagesForUid(0)?.toList() to null
+                } catch (t: Throwable) {
+                    null to "${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                }
+            }
+        },
     )
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -1778,6 +2018,43 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     override fun destroyVirtualDisplay(displayId: Int): ShizukuOperationResult<Unit> =
         serviceBridge.destroyVirtualDisplay(displayId)
 
+    override fun getActiveDisplayIds(): ShizukuOperationResult<List<Int>> =
+        serviceBridge.getActiveDisplayIds()
+
+    fun isUserServiceBound(): Boolean = userService != null && _state.value.isReady
+
+    fun getActiveDisplayIdsWithoutAutoBind(): ShizukuOperationResult<List<Int>> =
+        serviceBridge.getActiveDisplayIdsWithoutAutoBind()
+
+    fun destroyVirtualDisplayWithReportWithoutAutoBind(
+        displayId: Int,
+        migrateTasks: Boolean? = null,
+    ): ShizukuOperationResult<VirtualDisplayDestroyResult> =
+        serviceBridge.destroyVirtualDisplayWithReportWithoutAutoBind(displayId, migrateTasks)
+
+    fun destroyAllActiveVirtualDisplays(
+        trackedDisplayIds: Set<Int>,
+        reason: String,
+        onDisplayReleased: (Int) -> Unit = {},
+    ): VirtualDisplayDestroyAllReport = VirtualDisplayPauseDestroyCoordinator.destroyAll(
+        trackedDisplayIds = trackedDisplayIds,
+        reason = reason,
+        isChannelReadyAndBound = { isUserServiceBound() },
+        unboundReasonProvider = {
+            val snap = _state.value
+            if (snap.status != ShizukuStatus.READY) {
+                ShizukuStatusResolver.buildInactiveMessage(snap.status, "destroyAllVirtualDisplays")
+            } else {
+                "Shizuku UserService ${snap.userServiceBindState.displayNameZh}"
+            }
+        },
+        queryRemoteActiveDisplayIds = { serviceBridge.getActiveDisplayIdsWithoutAutoBind() },
+        destroySingleDisplay = { displayId, migrateTasks ->
+            serviceBridge.destroyVirtualDisplayWithReportWithoutAutoBind(displayId, migrateTasks)
+        },
+        onDisplayReleased = onDisplayReleased,
+    )
+
     override fun destroyVirtualDisplayWithReport(displayId: Int): ShizukuOperationResult<VirtualDisplayDestroyResult> =
         serviceBridge.destroyVirtualDisplayWithReport(displayId)
 
@@ -1843,6 +2120,20 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         maxWidth: Int,
         quality: Int,
     ): ShizukuOperationResult<ByteArray> = serviceBridge.captureFrame(displayId, maxWidth, quality)
+
+    override fun dumpDisplayTreeViaUiAutomation(
+        displayId: Int,
+        maxNodes: Int,
+        timeoutMs: Int,
+    ): ShizukuOperationResult<UiAutomationTreeFallbackResult> =
+        serviceBridge.dumpDisplayTreeViaUiAutomation(displayId, maxNodes, timeoutMs)
+
+    override fun wakeUpDevice(
+        reason: String,
+        method: String,
+        force: Boolean,
+    ): ShizukuOperationResult<DeviceWakeResult> =
+        serviceBridge.wakeUpDevice(reason, method, force)
 
     override fun queryAppOps(
         packageName: String?,

@@ -101,7 +101,7 @@ don't reinstall everything.
 ![First tasks](assets/usage-first-tasks.png)
 
 You talk to your AI agent in plain words; the agent calls the
-32 MCP tools. Good first tasks, safest first:
+38 MCP tools. Good first tasks, safest first:
 
 1. "Check my phone status and battery." (read-only)
 2. "Which apps used location / clipboard in the background in the
@@ -128,11 +128,18 @@ You talk to your AI agent in plain words; the agent calls the
 - **Low-risk whitelist**: apps you trust can skip popups for
   low-risk actions. Blacklisted apps can never be whitelisted.
   / 低风险白名单：信任的应用可免弹窗；黑名单应用永远进不了白名单。
-- **Hard refusals are not settings**: payment, banking, wallet,
-  OTP reading, privilege escalation are refused in the phone.
-  No prompt, setting, or agent can turn them off.
-  / 硬拒绝不是开关：付款、银行、钱包、读验证码、提权，
-  手机本地直接拒绝，谁都关不掉。
+- **Hard refusals & 5 manual switches**: payment, banking, wallet,
+  OTP reading, privilege escalation, and factory reset are refused in
+  the phone by default. Starting in v0.5.4, WishGhost's on-device
+  Permissions tab exposes 5 manual switches (all OFF by default) if you
+  explicitly choose to allow a category; they can only be toggled on the
+  phone (never by prompts or remote commands), every bypass is audited,
+  and WishGhost's own package, emergency calls, protected app uninstall,
+  and unknown-source direct APK installs remain permanently locked.
+  / 硬拒绝与五项手动开关：付款、银行、钱包、读验证码、提权与恢复出厂
+  默认本地硬拒绝。v0.5.4 起可在手机端「权限」页按需手动开启对应开关
+  （默认全关，仅限手机端手工操作，大脑与 MCP 均无法拨动，放行均留审计）；
+  执行器自身、紧急号码、受保护应用卸载和未知来源直装永久不可放宽。
 - **Password / OTP fields**: the task pauses and hands the main
   screen to you. Type it yourself; never type passwords or codes
   into chat with any AI. / 密码验证码框会暂停交接给你本人填，

@@ -56,6 +56,11 @@ PHASE2_OPERATION_ACTIONS: frozenset[str] = frozenset(
         "ui.back",
         "ui.home",
         "app.launch",
+        "device.wake",
+        "app.freeze",
+        "app.unfreeze",
+        "app.hide",
+        "app.unhide",
     }
 )
 
@@ -95,6 +100,7 @@ KNOWN_PHASE2_OPERATION_ACTIONS: frozenset[str] = frozenset(
         "app.install",
         "app.uninstall",
         "app.launch",
+        "device.wake",
         "app.stop",
         "settings.modify",
         "shell.exec",

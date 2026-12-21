@@ -82,6 +82,23 @@ class SelfUpdateActionHandlersTest {
         }
     }
 
+    private class FakeSilentPackageInstaller(
+        var nextResult: SilentInstallResult = SilentInstallResult.UnavailableOrFailed(
+            reason = "dhizuku_not_installed",
+            attempted = false,
+        ),
+    ) : SilentPackageInstaller {
+        var called: Boolean = false
+        override fun trySilentInstall(
+            apkFile: File,
+            expectedPackageName: String,
+            requestedVersionName: String,
+        ): SilentInstallResult {
+            called = true
+            return nextResult
+        }
+    }
+
     private fun validSha256(): String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
     @Test
@@ -458,5 +475,118 @@ class SelfUpdateActionHandlersTest {
         )
         assertTrue(badHost is ValidationOutcome.Invalid)
         assertEquals(ErrorCodes.ERR_INVALID_PARAMS, (badHost as ValidationOutcome.Invalid).code)
+    }
+
+    @Test
+    fun `prefers silent install when Dhizuku succeeds and skips prompt submitter`() {
+        val tempDir = Files.createTempDirectory("self-update-silent-ok-test").toFile()
+        try {
+            val cachedFile = File(tempDir, "silent-update.apk")
+            val downloader = FakeApkDownloader(tempDir) { _, sha ->
+                cachedFile.writeBytes("valid-signed-apk".toByteArray())
+                ApkDownloadResult.Success(cachedFile, cachedFile.length(), sha)
+            }
+            val inspector = FakeApkPackageInspector()
+            val submitter = FakePackageInstallerSubmitter()
+            val silent = FakeSilentPackageInstaller(
+                SilentInstallResult.Installed(sessionId = 321, channel = "dhizuku"),
+            )
+            val handler = SelfUpdateActionHandlers(
+                downloader = downloader,
+                packageInspector = inspector,
+                installerSubmitter = submitter,
+                silentInstaller = silent,
+                isPausedProvider = { false },
+                allowedHostProvider = { "relay.example.com" },
+            )
+
+            val outcome = handler.executeSelfUpdate(
+                "update.install",
+                buildJsonObject {
+                    put("url", "https://relay.example.com/updates/app.apk")
+                    put("sha256", validSha256())
+                    put("version_name", "0.4.32")
+                },
+            )
+            assertTrue(outcome.ok)
+            assertEquals(ErrorCodes.OK, outcome.code)
+            assertTrue(silent.called)
+            assertFalse("Prompt submitter must not be called when silent install succeeds", submitter.submitCalled)
+            assertFalse("Cached APK must be deleted", cachedFile.exists())
+            assertEquals("silent_installed", (outcome.data["status"] as? JsonPrimitive)?.content)
+            assertEquals(false, (outcome.data["requires_user_confirmation"] as? JsonPrimitive)?.booleanOrNull)
+            assertEquals("dhizuku", (outcome.data["install_channel"] as? JsonPrimitive)?.content)
+            assertEquals(321, (outcome.data["session_id"] as? JsonPrimitive)?.intOrNull)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `falls back to system confirmation prompt when silent install is unavailable or fails`() {
+        val tempDir = Files.createTempDirectory("self-update-silent-fallback-test").toFile()
+        try {
+            val cachedFile = File(tempDir, "fallback-update.apk")
+            val downloader = FakeApkDownloader(tempDir) { _, sha ->
+                cachedFile.writeBytes("valid-signed-apk".toByteArray())
+                ApkDownloadResult.Success(cachedFile, cachedFile.length(), sha)
+            }
+            val inspector = FakeApkPackageInspector()
+            val submitter = FakePackageInstallerSubmitter(
+                InstallSessionResult.Submitted(sessionId = 555, canRequestPackageInstalls = true),
+            )
+            val silent = FakeSilentPackageInstaller(
+                SilentInstallResult.UnavailableOrFailed(
+                    reason = "系统仍要求用户交互确认，回退系统安装弹窗",
+                    attempted = true,
+                ),
+            )
+            val handler = SelfUpdateActionHandlers(
+                downloader = downloader,
+                packageInspector = inspector,
+                installerSubmitter = submitter,
+                silentInstaller = silent,
+                isPausedProvider = { false },
+                allowedHostProvider = { "relay.example.com" },
+            )
+
+            val outcome = handler.executeSelfUpdate(
+                "update.install",
+                buildJsonObject {
+                    put("url", "https://relay.example.com/updates/app.apk")
+                    put("sha256", validSha256())
+                    put("version_name", "0.4.32")
+                },
+            )
+            assertTrue(outcome.ok)
+            assertEquals(ErrorCodes.OK, outcome.code)
+            assertTrue(silent.called)
+            assertTrue("Fallback prompt submitter must be called", submitter.submitCalled)
+            assertFalse(cachedFile.exists())
+            assertEquals("pending_user_action", (outcome.data["status"] as? JsonPrimitive)?.content)
+            assertEquals(true, (outcome.data["requires_user_confirmation"] as? JsonPrimitive)?.booleanOrNull)
+            assertEquals("system_prompt_fallback", (outcome.data["install_channel"] as? JsonPrimitive)?.content)
+            assertTrue(
+                (outcome.data["silent_fallback_reason"] as? JsonPrimitive)?.content.orEmpty().contains("用户交互"),
+            )
+            assertTrue(outcome.auditSummary.contains("fallback_from_silent="))
+
+            // Also verify silent fail + fallback fail reports combined failure and deletes cache
+            submitter.nextResult = InstallSessionResult.Failure("用户取消或无权限")
+            val bothFail = handler.executeSelfUpdate(
+                "update.install",
+                buildJsonObject {
+                    put("url", "https://relay.example.com/updates/app.apk")
+                    put("sha256", validSha256())
+                    put("version_name", "0.4.32")
+                },
+            )
+            assertFalse(bothFail.ok)
+            assertEquals(ErrorCodes.ERR_ACTION_FAILED, bothFail.code)
+            assertTrue(bothFail.message.contains("回退系统安装弹窗失败"))
+            assertFalse(cachedFile.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
