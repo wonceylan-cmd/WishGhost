@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan (offline grep)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check forbidden files and secret patterns
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Checking for forbidden tracked files..."
+          forbidden_files="$(git ls-files | grep -E '(^|/)(\.env(\..+)?|pairing(\.local|-.*)?\.json|config\.json)$|\.(pem|key|p12|jks|keystore)$' | grep -vE '\.example($|\.)' || true)"
+          if [ -n "$forbidden_files" ]; then
+            echo "::error::Forbidden secret/config files are tracked in git:"
+            echo "$forbidden_files"
+            exit 1
+          fi
+
+          echo "Scanning tracked files for high-signal secret patterns..."
+          pattern='BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|sk-(proj-|ant-)?[A-Za-z0-9_-]{32,}|xox[baprs]-[0-9A-Za-z-]{10,}'
+          matches="$(git grep -nIE "$pattern" -- ':!.github/workflows/ci.yml' || true)"
+          if [ -n "$matches" ]; then
+            echo "::error::Potential secret pattern detected:"
+            echo "$matches"
+            exit 1
+          fi
+
+          echo "Secret scan passed."
+
+  android:
+    name: Android unit tests & debug build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Ensure Android SDK 36 is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_MANAGER="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null || true
+            "$SDK_MANAGER" "platforms;android-36" "build-tools;36.0.0"
+          else
+            echo "sdkmanager not found at $SDK_MANAGER; relying on preinstalled SDK / Gradle auto-download."
+          fi
+
+      - name: Make gradlew executable
+        shell: bash
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        shell: bash
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Assemble debug APK
+        shell: bash
+        run: ./gradlew assembleDebug --no-daemon
