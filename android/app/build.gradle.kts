@@ -19,8 +19,8 @@ android {
         applicationId = "io.github.wonceylan.wishghost"
         minSdk = 29
         targetSdk = 35
-        versionCode = 45
-        versionName = "0.4.32"
+        versionCode = 48
+        versionName = "0.4.32-beta.2"
 
         // ABI 瘦身：默认仅打包 arm64-v8a，剔除 armeabi-v7a/x86/x86_64 的 ML Kit .so（约减少 30 MB）。
         // 恢复全 ABI（universal）构建方式：传入 -PuniversalApk=true，例如：

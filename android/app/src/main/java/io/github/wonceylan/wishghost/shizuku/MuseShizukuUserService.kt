@@ -616,10 +616,10 @@ internal class AndroidVirtualDisplayHandle(
 }
 
 internal class AndroidVirtualDisplayBackend(
-    baseContext: Context?,
+    private val rawBaseContext: Context?,
 ) : VirtualDisplayBackend {
 
-    private val fakeContext = FakeContext(baseContext)
+    private val fakeContext = FakeContext(rawBaseContext)
     private val appOpsReader = AndroidAppOpsReader(fakeContext)
     private val batteryStatsReader = AndroidBatteryStatsReader(fakeContext)
     private val handlerLock = Any()
@@ -658,6 +658,98 @@ internal class AndroidVirtualDisplayBackend(
         imePolicy: Int,
     ): VirtualDisplayHandle {
         HiddenApiSupport.ensureExempted()
+        val myUid = FakeContext.resolveProcessUid { Process.myUid() }
+        var downgradeError: String? = null
+
+        // Issue #1: root(uid=0) 模式下借鉴 Droidance (Apache-2.0) 在独立 app_process 中主动降级为
+        // uid/gid=2000 (com.android.shell) 仅负责建屏/读帧/释放；主特权进程保持 root 不变。
+        // 已是 uid=2000 时跳过此分支，完全走原有直连路径。
+        if (ShellDisplayHelperProtocol.shouldUseShellDowngradeHelper(myUid)) {
+            val apkPath = ShellDisplayHelperLauncher.resolveOwnApkPath(rawBaseContext)
+            if (apkPath.isNullOrBlank()) {
+                downgradeError = "apk_path_unavailable"
+                runCatching {
+                    android.util.Log.w("MuseShizukuVD", "ShellDisplayHelper skipped: $downgradeError")
+                }
+            } else {
+                when (
+                    val launchResult = ShellDisplayHelperLauncher.launch(
+                        apkPath = apkPath,
+                        name = name,
+                        width = width,
+                        height = height,
+                        densityDpi = densityDpi,
+                        flags = flags,
+                        imePolicy = imePolicy,
+                    )
+                ) {
+                    is ShellDisplayHelperLauncher.LaunchResult.Success -> return launchResult.handle
+                    is ShellDisplayHelperLauncher.LaunchResult.Failure -> {
+                        downgradeError = launchResult.reason
+                        runCatching {
+                            android.util.Log.w(
+                                "MuseShizukuVD",
+                                "ShellDisplayHelper downgrade failed, falling back to direct createVirtualDisplay: $downgradeError",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        return createVirtualDisplayDirect(
+            name = name,
+            width = width,
+            height = height,
+            densityDpi = densityDpi,
+            flags = flags,
+            imePolicy = imePolicy,
+            myUid = myUid,
+            downgradeError = downgradeError,
+        )
+    }
+
+    private fun buildCreateDiagnostics(
+        myUid: Int,
+        downgradeError: String?,
+    ): String {
+        val shizukuUid = runCatching { rikka.shizuku.Shizuku.getUid() }.getOrNull()
+        val pm = runCatching {
+            rawBaseContext?.packageManager
+                ?: HiddenApiSupport.resolveSystemContext()?.packageManager
+        }.getOrNull()
+        var pkgErr: String? = null
+        val pkgsForUid0 = if (pm == null) {
+            pkgErr = "pm_null"
+            null
+        } else {
+            try {
+                pm.getPackagesForUid(0)?.toList()
+            } catch (t: Throwable) {
+                pkgErr = "${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                null
+            }
+        }
+        return ShellIdentityDiagnostics.formatDiagnosticSuffix(
+            processUid = myUid,
+            shizukuUid = shizukuUid,
+            packageName = fakeContext.packageName,
+            packagesForUid0 = pkgsForUid0,
+            packagesForUid0Error = pkgErr,
+            downgradeError = downgradeError,
+        )
+    }
+
+    private fun createVirtualDisplayDirect(
+        name: String,
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        flags: Int,
+        imePolicy: Int,
+        myUid: Int,
+        downgradeError: String?,
+    ): VirtualDisplayHandle {
         val handler = getOrCreateReaderHandler()
         val imageReader = ImageReader.newInstance(
             width,
@@ -669,7 +761,8 @@ internal class AndroidVirtualDisplayBackend(
         val displayManager = fakeContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         if (displayManager == null) {
             runCatching { imageReader.close() }
-            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 无法通过 FakeContext 获取 DisplayManager")
+            val diag = buildCreateDiagnostics(myUid, downgradeError)
+            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 无法通过 FakeContext 获取 DisplayManager $diag")
         }
 
         val virtualDisplay = try {
@@ -683,12 +776,20 @@ internal class AndroidVirtualDisplayBackend(
             )
         } catch (t: Throwable) {
             runCatching { imageReader.close() }
-            throw t
+            val diag = buildCreateDiagnostics(myUid, downgradeError)
+            if (t is SecurityException) {
+                throw SecurityException("${t.message ?: "SecurityException"} $diag", t)
+            }
+            throw IllegalStateException(
+                "${ErrorCodes.ERR_ACTION_FAILED}: ${t.javaClass.simpleName}: ${t.message ?: "unknown"} $diag",
+                t,
+            )
         }
 
         if (virtualDisplay == null) {
             runCatching { imageReader.close() }
-            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: DisplayManager.createVirtualDisplay 返回 null")
+            val diag = buildCreateDiagnostics(myUid, downgradeError)
+            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: DisplayManager.createVirtualDisplay 返回 null $diag")
         }
 
         val displayId = virtualDisplay.display?.displayId ?: -1
@@ -696,7 +797,8 @@ internal class AndroidVirtualDisplayBackend(
             runCatching { virtualDisplay.surface = null }
             runCatching { virtualDisplay.release() }
             runCatching { imageReader.close() }
-            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 创建虚拟屏返回无效 displayId=$displayId")
+            val diag = buildCreateDiagnostics(myUid, downgradeError)
+            throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: 创建虚拟屏返回无效 displayId=$displayId $diag")
         }
 
         // 按可配置策略设置虚拟屏 IME policy（v0.4.24 起默认 DISPLAY_IME_POLICY_LOCAL(0) 隔离主屏 IME 上下文，可回退 HIDE(2)）；

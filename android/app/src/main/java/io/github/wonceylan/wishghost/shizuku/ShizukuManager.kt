@@ -500,6 +500,9 @@ internal class ShizukuServiceBridge(
     private val onError: (code: String, message: String, status: ShizukuStatus) -> Unit,
     private val autoBindServiceProvider: ((actionName: String, timeoutMs: Long) -> ShizukuOperationResult<IMuseShizukuService>)? = null,
     private val bindTimeoutMs: Long = ShizukuManager.USER_SERVICE_BIND_TIMEOUT_MS,
+    private val processUidProvider: () -> Int? = { FakeContext.resolveProcessUid() },
+    private val shizukuUidProvider: () -> Int? = { runCatching { Shizuku.getUid() }.getOrNull() },
+    private val packagesForUid0Provider: () -> Pair<List<String>?, String?> = { null to null },
 ) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations {
 
     private val json = Json {
@@ -583,7 +586,7 @@ internal class ShizukuServiceBridge(
                 message = "createVirtualDisplay 参数非法：ime_policy 仅支持 local 或 hide",
                 status = status,
             )
-        return invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
+        val result = invokeServiceOperation(actionName = "createVirtualDisplay", displayId = null) { service ->
             val rawJson = if (normalizedImePolicy == HiddenApiSupport.DEFAULT_VIRTUAL_DISPLAY_IME_POLICY_MODE) {
                 if (ownFocus) {
                     service.createVirtualDisplayWithReport(name, width, height, densityDpi)
@@ -623,6 +626,23 @@ internal class ShizukuServiceBridge(
                     },
                 )
             }
+        }
+        return if (result is ShizukuOperationResult.Failure) {
+            val shizukuUid = runCatching { shizukuUidProvider() }.getOrNull()
+            val appUid = runCatching { processUidProvider() }.getOrNull()
+            val (pkgs, pkgsErr) = runCatching { packagesForUid0Provider() }.getOrDefault(null to "query_failed")
+            val fallbackPkg = shizukuUid?.let { FakeContext.currentPackageName(uid = it) }
+            val enriched = ShellIdentityDiagnostics.appendAppSideDiagnosticsIfMissing(
+                message = result.message,
+                appProcessUid = appUid,
+                shizukuUid = shizukuUid,
+                fallbackPackageName = fallbackPkg,
+                packagesForUid0 = pkgs,
+                packagesForUid0Error = pkgsErr,
+            )
+            result.copy(message = enriched)
+        } else {
+            result
         }
     }
 
@@ -1334,7 +1354,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
     const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
-    private const val USER_SERVICE_VERSION = 9
+    private const val USER_SERVICE_VERSION = 10
     private const val USER_SERVICE_TAG = "muse_shizuku_service"
     private const val USER_SERVICE_PROCESS_SUFFIX = "shizuku"
 
@@ -1401,6 +1421,20 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             bindCoordinator.ensureBound(actionName, timeoutMs)
         },
         bindTimeoutMs = USER_SERVICE_BIND_TIMEOUT_MS,
+        processUidProvider = { FakeContext.resolveProcessUid() },
+        shizukuUidProvider = { runCatching { Shizuku.getUid() }.getOrNull() },
+        packagesForUid0Provider = {
+            val pm = runCatching { appContext?.packageManager }.getOrNull()
+            if (pm == null) {
+                null to "pm_null"
+            } else {
+                try {
+                    pm.getPackagesForUid(0)?.toList() to null
+                } catch (t: Throwable) {
+                    null to "${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                }
+            }
+        },
     )
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
