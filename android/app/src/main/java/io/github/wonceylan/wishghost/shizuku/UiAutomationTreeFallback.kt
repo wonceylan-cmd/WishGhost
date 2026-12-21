@@ -1,6 +1,7 @@
 package io.github.wonceylan.wishghost.shizuku
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.annotation.SuppressLint
 import android.app.UiAutomation
 import android.content.Context
 import android.graphics.Rect
@@ -654,6 +655,7 @@ internal object UiAutomationTreeFallback {
         return null
     }
 
+    @SuppressLint("BlockedPrivateApi")
     private fun connectUiAutomation(uiAutomation: UiAutomation, timeoutMs: Long): String {
         val flags = UiAutomationTreeFallbackCore.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
         val uaClass = uiAutomation.javaClass
