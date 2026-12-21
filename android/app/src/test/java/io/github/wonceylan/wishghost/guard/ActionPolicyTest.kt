@@ -28,6 +28,7 @@ class ActionPolicyTest {
             "ui.back",
             "ui.home",
             "app.launch",
+            "device.wake",
         )
         allowedOperations.forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
@@ -96,6 +97,19 @@ class ActionPolicyTest {
     }
 
     @Test
+    fun `allows dhizuku app management actions regardless of remote flag`() {
+        listOf("app.freeze", "app.unfreeze", "app.hide", "app.unhide").forEach { action ->
+            val decision = ActionPolicy.evaluate(
+                action = action,
+                remoteRequiresApproval = true,
+                isPaused = false,
+            )
+            assertTrue("Expected AllowDhizukuAppControl for $action", decision is PolicyDecision.AllowDhizukuAppControl)
+            assertFalse("Expected localRequiresApproval=false for $action", decision.localRequiresApproval)
+        }
+    }
+
+    @Test
     fun `rejects unknown or unapproved actions with ERR_UNSUPPORTED_ACTION regardless of remote flag`() {
         val unsupported = listOf(
             "message.send",
@@ -127,7 +141,7 @@ class ActionPolicyTest {
 
     @Test
     fun `pause switch preempts read-only and operation actions`() {
-        listOf("device.status", "appops.query", "ui.tap", "app.launch", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete").forEach { action ->
+        listOf("device.status", "appops.query", "ui.tap", "app.launch", "app.freeze", "app.unfreeze", "app.hide", "app.unhide", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete").forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, isPaused = true)
             assertTrue("Expected Reject when paused for $action", decision is PolicyDecision.Reject)
             assertEquals(ErrorCodes.ERR_EXECUTOR_PAUSED, (decision as PolicyDecision.Reject).errorCode)

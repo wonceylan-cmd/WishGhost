@@ -8,8 +8,8 @@
 [![Stars](https://img.shields.io/github/stars/wonceylan-cmd/wishghost)](https://github.com/wonceylan-cmd/wishghost/stargazers)
 [![Release](https://img.shields.io/github/v/release/wonceylan-cmd/wishghost)](https://github.com/wonceylan-cmd/wishghost/releases)
 ![Android](https://img.shields.io/badge/Android-10%2B-green)
-![MCP](https://img.shields.io/badge/MCP-32%20tools-blue)
-![Kotlin](https://img.shields.io/badge/Kotlin-184%20tests-purple)
+![MCP](https://img.shields.io/badge/MCP-38%20tools-blue)
+![Kotlin](https://img.shields.io/badge/Kotlin-333%20tests-purple)
 
 > 你许愿，幽灵在后台替你干活，主屏纹丝不动。
 
@@ -36,16 +36,15 @@ WishGhost 让任意 AI 智能体在后台操控安卓手机：虚拟第二屏（
 
 ## 为什么选许愿鬼
 
-- **虚拟第二屏**：智能体在后台干活，关屏任务迁回主屏不杀现场，
-  息屏定向唤醒主屏保持黑。
-- **盲中继加端到端加密**：手机主动外拨 WSS 长连接，中继只见密文。
-  不用电脑开机，不用 ADB，不占 VPN。
-- **安全在手机端，不在提示词**：四档本地策略，见下表。
+- **虚拟第二屏**：智能体在后台干活，支持按 SDK 分级建屏标志、root 模式 Shizuku 降权建屏（`su 2000` + UID 感知 `FakeContext`）与虚拟屏无障碍缺失时的 Shizuku `UiAutomation` 兜底读树（如小红书），关屏按标记销毁临时任务或迁回主屏，提供 `device.wake` 息屏唤醒（MIUI/HyperOS 场景尚未经 MIUI 真机实测）。
+- **盲中继加端到端加密**：手机主动外拨 WSS 长连接，中继只见密文。不用电脑开机，不用 ADB，不占 VPN。界面树默认开启 gzip 压缩与节点裁剪以减小传输体积。
+- **安全在手机端，不在提示词**：四档本地策略，外加手机本地「权限」页 5 项高危权限手动开关（默认全关，仅限手机端手动拨动，永不开放远端/MCP 控制）。
 - **信号代替轮询**：界面变化和通知事件主动上报大脑。
-- **元素编号加屏幕指纹**：按稳定编号点按，界面变了拒绝盲点。
+- **元素编号加屏幕指纹**：按稳定编号点按，界面变了拒绝盲点；新增黑屏帧与疑似 `FLAG_SECURE` 受保护窗口检测。
 - **技能回放**：JSON 程序带前置条件，条件不符误点前停步。
-- **MCP 服务器**：32 个工具，Claude Code / Codex / 任意 MCP 智能体可用。
-- **隐私审计**：AppOps 查询谁在后台摸了位置、通讯录、剪贴板。
+- **MCP 服务器**：38 个工具，Claude Code / Codex / 任意 MCP 智能体可用。
+- **可选 Dhizuku 增强通道**：授权后支持自更新静默安装与带安全护栏的应用冻结/隐藏（`app.freeze`/`unfreeze`/`hide`/`unhide`）；未安装或未授权时完全静默降级。
+- **隐私与耗电审计**：AppOps 查询谁在后台摸了位置、通讯录、剪贴板，支持 `battery.stats` 电量统计。
 - **耗电**：密集实测一整天占 0.58%（真机实测）。
 
 ## 安全模型：四档，本地强制
@@ -61,6 +60,12 @@ WishGhost 让任意 AI 智能体在后台操控安卓手机：虚拟第二屏（
 黑名单应用永不进低风险白名单。系统设置按页分级：电池、存储、显示
 放行，未知页弹窗，安全与提权页硬拒绝。
 
+如需主动放宽特定高危分类，可在手机端 WishGhost「权限」页手动开启
+**5 项高危权限手动开关**（开发者选项与 SIM、提权链与特殊权限、账号与安全、
+恢复出厂与清数据、付款/银行/钱包/凭据）。五开关默认全部关闭，仅限本机
+手动切换（绝不开放远端/MCP 拨动），每次放行均记入本地审计日志；执行器
+自身包名、紧急号码、受保护应用卸载及未知来源 APK 直装永不放宽。
+
 ## 同行对比
 
 | | WishGhost | Pinky | DSH Go | droidhand |
@@ -71,7 +76,7 @@ WishGhost 让任意 AI 智能体在后台操控安卓手机：虚拟第二屏（
 | 盲中继加端到端加密 | ✅ | — | — | — |
 | AppOps 隐私审计 | ✅ | — | — | — |
 | 安全闸门 | 本地四档，硬拒绝 | 审批网关 | 确认分档 | — |
-| MCP 工具 | 32 | ✅ | — | ✅ |
+| MCP 工具 | 38 | ✅ | — | ✅ |
 | 息屏操作 | ✅ 定向唤醒 | — | ❌ | — |
 
 对比基于各项目公开 README，写于本文时；有误欢迎提 issue 指正。
@@ -116,7 +121,7 @@ flowchart LR
 
 5. **把智能体接上**：在 Claude Code / Codex 注册 MCP 服务器
    （[mcp-server/README.md](mcp-server/README.md)），或直接调 brain-client。
-   预期：列出 32 个工具。
+   预期：列出 38 个工具。
 
 > 密钥和令牌由你生成，绝不进仓库。威胁模型见
 > [docs/pairing.md](docs/pairing.md)。

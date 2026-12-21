@@ -81,6 +81,7 @@ class ClientConfig:
     seq_state_path: str | None = None
     default_ttl_seconds: int = DEFAULT_TTL_SECONDS
     default_wait_ms: int = 15000
+    debug_plaintext_tree: bool = False
 
     def __repr__(self) -> str:
         token_state = "***REDACTED***" if self.brain_token else "<unset>"
@@ -191,6 +192,19 @@ class ClientConfig:
         else:
             wait_ms = 15000
 
+        if "BRAIN_DEBUG_PLAINTEXT_TREE" in environ:
+            debug_plaintext_tree = _parse_bool(
+                environ["BRAIN_DEBUG_PLAINTEXT_TREE"],
+                field_name="BRAIN_DEBUG_PLAINTEXT_TREE",
+            )
+        elif "debug_plaintext_tree" in data:
+            debug_plaintext_tree = _parse_bool(
+                data["debug_plaintext_tree"],
+                field_name="debug_plaintext_tree",
+            )
+        else:
+            debug_plaintext_tree = False
+
         return cls(
             relay_url=pick_str("relay_url", "BRAIN_RELAY_URL", ""),
             brain_token=pick_str("brain_token", "BRAIN_TOKEN", ""),
@@ -207,6 +221,7 @@ class ClientConfig:
             seq_state_path=pick_opt_str("seq_state_path", "BRAIN_SEQ_STATE_PATH", is_path=True),
             default_ttl_seconds=ttl,
             default_wait_ms=wait_ms,
+            debug_plaintext_tree=debug_plaintext_tree,
         )
 
     def validate_relay_url(self) -> str:

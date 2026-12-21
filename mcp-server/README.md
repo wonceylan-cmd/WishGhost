@@ -100,21 +100,22 @@ cwd = "/path/to/phone-executor/mcp-server"
 
 ---
 
-## Tool Catalog (32 Tools)
+## Tool Catalog (38 Tools)
 
 All task tools accept optional `wait_ms` (`0..30000`) and `ttl_seconds` (`0..300`) transport parameters.
 
-### Read-Only & Diagnostics (5)
+### Read-Only & Diagnostics (6)
 
 | MCP Tool | Wire Action | Description |
 | :--- | :--- | :--- |
-| `device_status` | `device.status` | Battery, charging, network, VPN, screen, accessibility, notification listener, Shizuku, and pause state |
+| `device_status` | `device.status` | Battery, charging, network, VPN, screen, accessibility, notification listener, Shizuku, Dhizuku, and pause state |
 | `app_foreground` | `app.foreground` | Current foreground package & activity (returns fused/blocked markers on restricted windows) |
 | `apps_list` | `apps.list` | Launcher-visible installed apps with local blacklist flags (`include_system`) |
-| `ui_tree` | `ui.tree` | Redacted main-display UI tree with optional incremental diff (`since_fingerprint`, `diff`) and `force_ocr` |
+| `ui_tree` | `ui.tree` | Redacted main-display UI tree (gzip-compressed & pruned by default; optional `since_fingerprint`, `diff`, `force_ocr`, `debug_plaintext`) |
 | `appops_query` | `appops.query` | Sensitive permission AppOps history via Shizuku (`package_name`, `hours` `1..720`) |
+| `battery_stats` | `battery.stats` | Battery usage & power diagnostics via Shizuku |
 
-### Main-Screen UI & App Operations (8)
+### Main-Screen UI & App Operations (13)
 
 | MCP Tool | Wire Action | Description |
 | :--- | :--- | :--- |
@@ -126,6 +127,11 @@ All task tools accept optional `wait_ms` (`0..30000`) and `ttl_seconds` (`0..300
 | `ui_back` | `ui.back` | Global Back navigation |
 | `ui_home` | `ui.home` | Global Home navigation |
 | `app_launch` | `app.launch` | Launch an app by `package_name` |
+| `device_wake` | `device.wake` | Wake physical screen via Shizuku (`IPowerManager.wakeUp` / `KEYCODE_WAKEUP` fallback) |
+| `app_freeze` | `app.freeze` | Suspend/freeze an app via optional Dhizuku Device Owner (guarded against self/system/sensitive apps) |
+| `app_unfreeze` | `app.unfreeze` | Unsuspend/unfreeze an app via optional Dhizuku Device Owner |
+| `app_hide` | `app.hide` | Hide an app via optional Dhizuku Device Owner (guarded against self/system/sensitive apps) |
+| `app_unhide` | `app.unhide` | Unhide a previously hidden app via optional Dhizuku Device Owner |
 
 ### Virtual Display Operations (13)
 
@@ -138,7 +144,7 @@ All virtual-display tools require `display_id > 0` (targeting main display `0` i
 | `display_launch` | `display.launch` | Launch an app on a virtual display (`package_name`, optional `activity_name`, optional `keep_task_on_destroy` default `false`, optional `focus_mode` default `launch_behind_restore`: `default`/`launch_behind`/`restore_main_focus`/`launch_behind_restore`) |
 | `display_tasks` | `display.tasks` | List tasks running on a virtual display |
 | `display_switch` | `display.switch` | Switch foreground task on a virtual display by `task_id` or `package_name` |
-| `display_tree` | `display.tree` | Redacted UI tree of a virtual display with optional diff & `force_ocr` |
+| `display_tree` | `display.tree` | Redacted UI tree of a virtual display with automatic Shizuku UiAutomation fallback (`source='uiautomation_fallback'`), optional diff & `force_ocr` |
 | `display_tap` | `display.tap` | Tap on a virtual display by `(x, y)`, `ref`, `text` (`a11y`/`ocr`), or `view_id` |
 | `display_tap_text_ocr` | `display.tap_text_ocr` | Locate and tap visible text on a virtual display via on-device OCR |
 | `display_long_press` | `display.long_press` | Long-press `(x, y)` on a virtual display |

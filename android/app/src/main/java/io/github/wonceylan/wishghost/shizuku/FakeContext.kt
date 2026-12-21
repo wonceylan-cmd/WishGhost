@@ -9,25 +9,37 @@ import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Looper
+import android.os.Process
 import androidx.annotation.RequiresApi
 
 /**
- * 参考 scrcpy FakeContext 实现的 shell 伪装上下文。
+ * 参考 scrcpy FakeContext 实现的 uid 感知上下文。
  *
- * Shizuku UserService 运行在 shell (uid=2000) 进程中，创建虚拟屏与调用系统服务时
- * DisplayManager / AppOps 会校验 callingPackage / opPackageName 与 uid 是否匹配。
- * 通过强制暴露包名为 `com.android.shell`，避免被系统以包名与 uid 不符为由拒绝。
+ * Shizuku UserService 可能运行在 shell (uid=2000) 或 root (uid=0) 进程中：
+ * - uid=2000 (Process.SHELL_UID)：固定使用 `com.android.shell`，与既有 adb/无线调试行为完全一致；
+ * - uid=0 (Process.ROOT_UID)：使用 `root`（对应 AOSP `AppOpsService.resolvePackageName` 对 root 的规范映射），
+ *   避免误冒用属于 uid=2000 的 `com.android.shell` 或属于 uid=1000 的 `android`；
+ * - uid=1000 (Process.SYSTEM_UID)：优先使用 baseContext 包名，缺失时回退到 `android`；
+ * - 其他 uid（如普通应用进程）：优先使用 baseContext 的真实包名以匹配调用 uid，缺失时回退到 `com.android.shell`。
  */
 class FakeContext(
     base: Context? = null,
+    uid: Int = resolveProcessUid(),
 ) : ContextWrapper(base) {
+
+    val processUid: Int = uid
+
+    val resolvedPackageName: String = resolvePackageNameForUid(
+        uid = processUid,
+        basePackageName = runCatching { base?.packageName }.getOrNull(),
+    )
 
     @Volatile
     private var cachedDisplayManager: DisplayManager? = null
 
-    override fun getPackageName(): String = PACKAGE_NAME
+    override fun getPackageName(): String = resolvedPackageName
 
-    override fun getOpPackageName(): String = PACKAGE_NAME
+    override fun getOpPackageName(): String = resolvedPackageName
 
     override fun getAttributionTag(): String? = null
 
@@ -45,19 +57,14 @@ class FakeContext(
         if (pm != null) {
             runCatching {
                 @Suppress("DEPRECATION")
-                return pm.getApplicationInfo(PACKAGE_NAME, 0)
+                return pm.getApplicationInfo(resolvedPackageName, 0)
             }
         }
-        val baseInfo = baseContext?.applicationInfo
-        return if (baseInfo != null) {
-            ApplicationInfo(baseInfo).apply {
-                packageName = PACKAGE_NAME
-            }
-        } else {
-            ApplicationInfo().apply {
-                packageName = PACKAGE_NAME
-            }
-        }
+        return createFallbackApplicationInfo(
+            baseInfo = baseContext?.applicationInfo,
+            packageName = resolvedPackageName,
+            uid = processUid,
+        )
     }
 
     override fun getPackageManager(): PackageManager {
@@ -107,6 +114,59 @@ class FakeContext(
     }
 
     companion object {
-        const val PACKAGE_NAME = "com.android.shell"
+        const val ROOT_UID = 0
+        const val SYSTEM_UID = 1000
+        const val SHELL_UID = 2000
+
+        const val SHELL_PACKAGE_NAME = "com.android.shell"
+        const val ROOT_PACKAGE_NAME = "root"
+        const val SYSTEM_PACKAGE_NAME = "android"
+
+        /**
+         * 保留给既有 shell 路径与测试引用，等价于 [SHELL_PACKAGE_NAME]。
+         * 运行时请求系统服务请使用 [FakeContext.getPackageName] 或 [currentPackageName]。
+         */
+        const val PACKAGE_NAME = SHELL_PACKAGE_NAME
+
+        internal fun resolveProcessUid(uidProvider: () -> Int = { Process.myUid() }): Int {
+            // JVM 单元测试环境下 android.os.Process.myUid() 为 stub 会抛异常，安全回退到 SHELL_UID。
+            return runCatching { uidProvider() }.getOrDefault(SHELL_UID)
+        }
+
+        fun resolvePackageNameForUid(
+            uid: Int,
+            basePackageName: String? = null,
+        ): String {
+            val normalizedBase = basePackageName?.trim()?.takeIf { it.isNotEmpty() }
+            return when (uid) {
+                SHELL_UID -> SHELL_PACKAGE_NAME
+                ROOT_UID -> ROOT_PACKAGE_NAME
+                SYSTEM_UID -> normalizedBase ?: SYSTEM_PACKAGE_NAME
+                else -> normalizedBase ?: SHELL_PACKAGE_NAME
+            }
+        }
+
+        fun currentPackageName(
+            uid: Int = resolveProcessUid(),
+            basePackageName: String? = null,
+        ): String = resolvePackageNameForUid(uid = uid, basePackageName = basePackageName)
+
+        internal fun createFallbackApplicationInfo(
+            baseInfo: ApplicationInfo?,
+            packageName: String,
+            uid: Int,
+        ): ApplicationInfo {
+            return if (baseInfo != null) {
+                ApplicationInfo(baseInfo).apply {
+                    this.packageName = packageName
+                    this.uid = uid
+                }
+            } else {
+                ApplicationInfo().apply {
+                    this.packageName = packageName
+                    this.uid = uid
+                }
+            }
+        }
     }
 }

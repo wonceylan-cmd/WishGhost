@@ -1,19 +1,26 @@
 package io.github.wonceylan.wishghost.executor
 
+import io.github.wonceylan.wishghost.crypto.Base64Strict
+import io.github.wonceylan.wishghost.crypto.CryptoConstants
 import io.github.wonceylan.wishghost.guard.ConfirmationGateDecision
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.HandoffTriggerDecision
 import io.github.wonceylan.wishghost.guard.OperationSafetyGuard
 import io.github.wonceylan.wishghost.guard.PasswordHandoffPolicy
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
+import io.github.wonceylan.wishghost.ocr.OcrCoordinator
 import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
+import io.github.wonceylan.wishghost.service.GzipTreeCodec
 import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
 import io.github.wonceylan.wishghost.service.RefLookupResult
 import io.github.wonceylan.wishghost.service.UiSnapshotProcessor
 import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
+import io.github.wonceylan.wishghost.service.UiTreePruner
 import io.github.wonceylan.wishghost.service.UiTreeQueryResult
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -23,6 +30,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import java.util.Locale
 
 /**
  * 纯 JVM 可测试的 ui.tree / display.tree 增量 diff 参数解析与响应组装器。
@@ -34,10 +42,60 @@ internal object UiTreeResponseBuilder {
         explicitNulls = false
     }
 
+    private val compactJson = Json {
+        encodeDefaults = false
+        explicitNulls = false
+    }
+
+    /**
+     * 外层信封上限 256 KiB (262,144B)；预留外层信封头 + GCM Tag + TaskResponsePayload 包装后，
+     * data 字段 UTF-8 JSON 安全上限设为 190,000 字节（Base64 膨胀后约 254 KiB < 256 KiB）。
+     */
+    internal const val MAX_ENVELOPE_DATA_JSON_BYTES = 190_000
+
     data class DiffRequestParams(
         val sinceFingerprint: String?,
         val diffRequested: Boolean,
     )
+
+    fun parseAcceptEncoding(params: JsonObject): Result<Boolean> {
+        if (!params.containsKey("accept_encoding") || params["accept_encoding"] is JsonNull) {
+            return Result.success(false)
+        }
+        val elem = params["accept_encoding"]
+        val tokens: List<String> = when (elem) {
+            is JsonPrimitive -> {
+                if (!elem.isString) {
+                    return Result.failure(IllegalArgumentException("accept_encoding 必须为字符串或字符串数组"))
+                }
+                elem.content.split(',')
+            }
+            is JsonArray -> {
+                val out = ArrayList<String>(elem.size)
+                for (item in elem) {
+                    val prim = item as? JsonPrimitive
+                    if (prim == null || !prim.isString) {
+                        return Result.failure(IllegalArgumentException("accept_encoding 数组元素必须为字符串"))
+                    }
+                    out.add(prim.content)
+                }
+                out
+            }
+            else -> return Result.failure(IllegalArgumentException("accept_encoding 必须为字符串或字符串数组"))
+        }
+
+        val acceptsGzip = tokens.any { rawToken ->
+            val parts = rawToken.trim().lowercase(Locale.US).split(';')
+            val name = parts.firstOrNull()?.trim().orEmpty()
+            if (name != "gzip") return@any false
+            val qZero = parts.drop(1).any { param ->
+                val kv = param.trim().split('=')
+                kv.size == 2 && kv[0].trim() == "q" && kv[1].trim().toDoubleOrNull() == 0.0
+            }
+            !qZero
+        }
+        return Result.success(acceptsGzip)
+    }
 
     fun parseDiffParams(params: JsonObject): Result<DiffRequestParams> {
         val sinceKey = when {
@@ -90,6 +148,7 @@ internal object UiTreeResponseBuilder {
                 result.previousFingerprint?.let { put("previous_fingerprint", it) }
                 payload.packageName?.let { put("package_name", it) }
                 payload.activityClassName?.let { put("activity_class", it) }
+                payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
                 put("node_count", payload.nodeCount)
                 put("ref_count", payload.refCount)
                 put("truncated", payload.truncated)
@@ -104,6 +163,7 @@ internal object UiTreeResponseBuilder {
                 result.previousFingerprint?.let { put("previous_fingerprint", it) }
                 payload.packageName?.let { put("package_name", it) }
                 payload.activityClassName?.let { put("activity_class", it) }
+                payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
                 put("node_count", payload.nodeCount)
                 put("ref_count", payload.refCount)
                 put("truncated", payload.truncated)
@@ -126,6 +186,156 @@ internal object UiTreeResponseBuilder {
                 }
             }
         }
+    }
+
+    fun buildNegotiatedResponseData(
+        result: UiTreeQueryResult,
+        ocrAugment: OcrCoordinator.TreeOcrAugmentResult,
+        acceptGzip: Boolean,
+        displayId: Int? = null,
+        maxDataJsonBytes: Int = MAX_ENVELOPE_DATA_JSON_BYTES,
+    ): JsonObject {
+        if (!acceptGzip) {
+            val baseData = buildResponseData(result = result, displayId = displayId)
+            return ocrAugment.applyToTreeData(
+                baseData = baseData,
+                baseRedactedCount = result.payload.redactedCount,
+            )
+        }
+        return buildGzipCompressedData(
+            result = result,
+            ocrAugment = ocrAugment,
+            displayId = displayId,
+            maxDataJsonBytes = maxDataJsonBytes,
+        )
+    }
+
+    internal fun buildGzipCompressedData(
+        result: UiTreeQueryResult,
+        ocrAugment: OcrCoordinator.TreeOcrAugmentResult,
+        displayId: Int? = null,
+        maxDataJsonBytes: Int = MAX_ENVELOPE_DATA_JSON_BYTES,
+    ): JsonObject {
+        val payload = result.payload
+        val compressedNodes = if (result.diffMode == UiSnapshotRegistry.DIFF_MODE_FULL) {
+            UiTreePruner.compressContainerPaths(payload.nodes)
+        } else {
+            emptyList()
+        }
+
+        fun encodeAttempt(
+            nodeLimit: Int?,
+            ocrBlockLimit: Int?,
+            diffItemLimit: Int?,
+            textMaxLen: Int?,
+            compressionTruncated: Boolean,
+        ): Pair<JsonObject, Int> {
+            val prunedJson = UiTreePruner.buildPrunedTreeJson(
+                result = result,
+                ocrAugment = ocrAugment,
+                displayId = displayId,
+                compressedNodes = compressedNodes,
+                nodeLimit = nodeLimit,
+                ocrBlockLimit = ocrBlockLimit,
+                diffItemLimit = diffItemLimit,
+                textMaxLen = textMaxLen,
+                compressionTruncated = compressionTruncated,
+            )
+            val rawUtf8 = compactJson.encodeToString(prunedJson).toByteArray(Charsets.UTF_8)
+            val gzipBytes = GzipTreeCodec.compressLevel1(rawUtf8)
+            val payloadB64 = Base64Strict.encode(gzipBytes)
+
+            val keptNodeCount = (prunedJson["node_count"] as? JsonPrimitive)?.content?.toIntOrNull()
+                ?: payload.nodeCount
+            val isTruncated = (prunedJson["truncated"] as? JsonPrimitive)?.booleanOrNull ?: payload.truncated
+
+            val wrapper = buildJsonObject {
+                put("encoding", "gzip")
+                put("compression_level", GzipTreeCodec.GZIP_LEVEL)
+                put("pruned", true)
+                put("raw_bytes", rawUtf8.size)
+                put("compressed_bytes", gzipBytes.size)
+                put("payload_base64", payloadB64)
+                put("fingerprint", payload.fingerprint)
+                if (displayId != null) put("display_id", displayId)
+                payload.packageName?.takeIf { it.isNotBlank() }?.let { put("package_name", it) }
+                payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
+                put("node_count", keptNodeCount)
+                put("truncated", isTruncated)
+                if (compressionTruncated) put("compression_truncated", true)
+            }
+            val wrapperSize = compactJson.encodeToString(wrapper).toByteArray(Charsets.UTF_8).size
+            return wrapper to wrapperSize
+        }
+
+        val (initialWrapper, initialSize) = encodeAttempt(
+            nodeLimit = null,
+            ocrBlockLimit = null,
+            diffItemLimit = null,
+            textMaxLen = null,
+            compressionTruncated = false,
+        )
+        if (initialSize <= maxDataJsonBytes) {
+            return initialWrapper
+        }
+
+        // 压缩后仍超 256 KiB 协议上限：走截断降级不撞帧
+        var nodeLimit: Int? = if (compressedNodes.isNotEmpty()) compressedNodes.size else null
+        var ocrLimit: Int? = if (ocrAugment.blocks.isNotEmpty()) ocrAugment.blocks.size else null
+        var diffLimit: Int? = result.diff?.let { maxOf(it.added.size, it.removed.size, it.changed.size) }
+        var textMaxLen: Int? = null
+        var currentSize = initialSize
+        var lastWrapper = initialWrapper
+
+        // 阶段 1：优先按比例缩减节点数
+        while (currentSize > maxDataJsonBytes && nodeLimit != null && nodeLimit > 0) {
+            val scaled = ((nodeLimit.toLong() * maxDataJsonBytes.toLong()) / currentSize.coerceAtLeast(1) * 85L / 100L).toInt()
+            val nextLimit = when {
+                nodeLimit == 1 -> 0
+                scaled >= nodeLimit -> nodeLimit / 2
+                else -> scaled.coerceAtLeast(1)
+            }
+            nodeLimit = nextLimit
+            val (w, sz) = encodeAttempt(nodeLimit, ocrLimit, diffLimit, textMaxLen, compressionTruncated = true)
+            lastWrapper = w
+            currentSize = sz
+            if (currentSize <= maxDataJsonBytes) return lastWrapper
+        }
+
+        // 阶段 2：缩减 OCR 块或 delta diff 条目
+        while (currentSize > maxDataJsonBytes && ((ocrLimit != null && ocrLimit > 0) || (diffLimit != null && diffLimit > 0))) {
+            if (ocrLimit != null && ocrLimit > 0) {
+                ocrLimit = if (ocrLimit == 1) 0 else ocrLimit / 2
+            }
+            if (diffLimit != null && diffLimit > 0) {
+                diffLimit = if (diffLimit == 1) 0 else diffLimit / 2
+            }
+            val (w, sz) = encodeAttempt(nodeLimit, ocrLimit, diffLimit, textMaxLen, compressionTruncated = true)
+            lastWrapper = w
+            currentSize = sz
+            if (currentSize <= maxDataJsonBytes) return lastWrapper
+        }
+
+        // 阶段 3：若仍超限（如单节点超大文本），截断文本并保底返回空节点降级响应
+        for (cap in listOf(1024, 256, 64)) {
+            if (currentSize <= maxDataJsonBytes) return lastWrapper
+            textMaxLen = cap
+            val (w, sz) = encodeAttempt(nodeLimit, ocrLimit, diffLimit, textMaxLen, compressionTruncated = true)
+            lastWrapper = w
+            currentSize = sz
+        }
+
+        if (currentSize > maxDataJsonBytes) {
+            val (w, _) = encodeAttempt(
+                nodeLimit = 0,
+                ocrBlockLimit = 0,
+                diffItemLimit = 0,
+                textMaxLen = 64,
+                compressionTruncated = true,
+            )
+            lastWrapper = w
+        }
+        return lastWrapper
     }
 }
 
@@ -303,9 +513,8 @@ internal object RefTapCoordinator {
             }
         }
 
-        val sensitiveNode = targetNode.password ||
-            targetNode.redacted ||
-            OperationSafetyGuard.isSensitiveTargetNode(
+        val sensitiveNode = targetNode.redacted ||
+            OperationSafetyGuard.isSensitiveTargetNodeBlocked(
                 isPassword = targetNode.password,
                 viewIdResourceName = targetNode.viewId,
                 className = targetNode.className,
@@ -355,6 +564,9 @@ internal object RefTapCoordinator {
                     activityClassName = livePayload.activityClassName,
                     pageTitle = pageTitle,
                     textCandidates = listOf(targetNode.text, targetNode.contentDescription),
+                    nodeIsPassword = targetNode.password,
+                    nodeViewIdResourceName = targetNode.viewId,
+                    nodeClassName = targetNode.className,
                 )
             ) {
                 is ConfirmationGateDecision.Rejected -> {

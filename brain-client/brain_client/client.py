@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ from .crypto import (
     MSG_TYPE_RESPONSE,
     ReplayGuard,
     build_envelope,
+    decode_b64_strict,
     load_private_key,
     load_public_key,
     open_envelope,
@@ -41,6 +44,12 @@ from .policy import ActionPolicyDecision, evaluate_action, evaluate_phase1_actio
 
 MAX_WAIT_MS = 30000
 MAX_EVENTS_BATCH_BYTES = 4 * 1024 * 1024  # Up to 200 envelopes in GET /v1/events
+MAX_DECOMPRESSED_TREE_BYTES = 8 * 1024 * 1024  # 8 MiB zip-bomb guard
+TREE_ACTIONS = frozenset({"ui.tree", "display.tree"})
+ALLOWED_DEVICE_WAKE_METHODS = frozenset({"auto", "power_manager", "keycode_wakeup"})
+MAX_DEVICE_WAKE_REASON_LENGTH = 64
+
+logger = logging.getLogger("brain_client")
 
 
 @dataclass(frozen=True)
@@ -113,6 +122,7 @@ class UiTreeSnapshotSummary:
     previous_fingerprint: str | None = None
     package_name: str | None = None
     activity_class: str | None = None
+    source: str | None = None
     node_count: int = 0
     ref_count: int = 0
     snapshot_ts_ms: int = 0
@@ -151,8 +161,10 @@ def build_ui_tree_params(
     diff: bool | None = None,
     display_id: int | None = None,
     force_ocr: bool | None = None,
+    accept_encoding: str | None = None,
+    debug_plaintext: bool | None = None,
 ) -> dict[str, Any]:
-    """Build params dict for ui.tree / display.tree with optional incremental diff & force_ocr."""
+    """Build params dict for ui.tree / display.tree with optional incremental diff, force_ocr, and encoding."""
     params: dict[str, Any] = {}
     if display_id is not None:
         params["display_id"] = display_id
@@ -164,7 +176,53 @@ def build_ui_tree_params(
         params["diff"] = bool(diff)
     if force_ocr is not None:
         params["force_ocr"] = bool(force_ocr)
+    if debug_plaintext is True:
+        params["accept_encoding"] = "identity"
+    elif accept_encoding is not None and accept_encoding.strip():
+        params["accept_encoding"] = accept_encoding.strip()
+    elif debug_plaintext is False:
+        params["accept_encoding"] = "gzip"
     return params
+
+
+def decompress_gzip_tree_data(data: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Decode and decompress a gzip-encoded tree response data dict with zip-bomb guard."""
+    payload_b64 = data.get("payload_base64")
+    if not isinstance(payload_b64, str) or not payload_b64:
+        raise ProtocolError("gzip 读树响应缺少有效的 payload_base64", code=ERR_INVALID_PARAMS)
+
+    compressed_bytes = decode_b64_strict(payload_b64, "payload_base64")
+    try:
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        raw_bytes = decomp.decompress(compressed_bytes, MAX_DECOMPRESSED_TREE_BYTES + 1)
+        if len(raw_bytes) > MAX_DECOMPRESSED_TREE_BYTES or decomp.unconsumed_tail:
+            raise ProtocolError("gzip 读树解压后体积超出安全上限", code=ERR_INVALID_PARAMS)
+        tail = decomp.flush(MAX_DECOMPRESSED_TREE_BYTES + 1 - len(raw_bytes))
+        raw_bytes += tail
+        if len(raw_bytes) > MAX_DECOMPRESSED_TREE_BYTES or not decomp.eof:
+            raise ProtocolError("gzip 读树解压流不完整或超出安全上限", code=ERR_INVALID_PARAMS)
+    except ProtocolError:
+        raise
+    except Exception as exc:
+        raise ProtocolError(f"gzip 读树响应解压失败: {exc}", code=ERR_INVALID_PARAMS) from exc
+
+    try:
+        restored = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        raise ProtocolError(f"gzip 读树解压后 JSON 解析失败: {exc}", code=ERR_INVALID_PARAMS) from exc
+    if not isinstance(restored, dict):
+        raise ProtocolError("gzip 读树解压后载荷必须为 JSON 对象", code=ERR_INVALID_PARAMS)
+
+    stats: dict[str, Any] = {
+        "encoding": "gzip",
+        "compressed_bytes": len(compressed_bytes),
+        "decompressed_bytes": len(raw_bytes),
+        "raw_bytes": data.get("raw_bytes", len(raw_bytes)),
+        "pruned": bool(data.get("pruned", True)),
+        "node_count": restored.get("node_count"),
+        "truncated": bool(restored.get("truncated", False)),
+    }
+    return restored, stats
 
 
 def build_tap_text_ocr_params(
@@ -269,6 +327,41 @@ def build_handoff_resume_params(handoff_id: str | None = None) -> dict[str, Any]
     return {"handoff_id": handoff_id.strip()}
 
 
+def build_device_wake_params(
+    *,
+    reason: str | None = None,
+    method: str | None = None,
+    force: bool | None = None,
+) -> dict[str, Any]:
+    """Build params dict for device.wake (MIUI/AOSP screen wake via Shizuku)."""
+    params: dict[str, Any] = {}
+    if reason is not None:
+        if not isinstance(reason, str) or not reason.strip():
+            raise ProtocolError("reason 必须为非空字符串", code=ERR_INVALID_PARAMS)
+        cleaned_reason = reason.strip()
+        if len(cleaned_reason) > MAX_DEVICE_WAKE_REASON_LENGTH:
+            raise ProtocolError(
+                f"reason 长度不能超过 {MAX_DEVICE_WAKE_REASON_LENGTH} 字符",
+                code=ERR_INVALID_PARAMS,
+            )
+        params["reason"] = cleaned_reason
+    if method is not None:
+        if not isinstance(method, str) or not method.strip():
+            raise ProtocolError("method 必须为非空字符串", code=ERR_INVALID_PARAMS)
+        cleaned_method = method.strip().lower()
+        if cleaned_method not in ALLOWED_DEVICE_WAKE_METHODS:
+            raise ProtocolError(
+                "method 仅支持 'auto'、'power_manager' 或 'keycode_wakeup'",
+                code=ERR_INVALID_PARAMS,
+            )
+        params["method"] = cleaned_method
+    if force is not None:
+        if not isinstance(force, bool):
+            raise ProtocolError("force 必须为布尔值", code=ERR_INVALID_PARAMS)
+        params["force"] = force
+    return params
+
+
 def parse_ui_tree_data(data: dict[str, Any]) -> UiTreeSnapshotSummary:
     """Parse ui.tree / display.tree response data payload into UiTreeSnapshotSummary."""
     nodes_raw = data.get("nodes")
@@ -301,6 +394,11 @@ def parse_ui_tree_data(data: dict[str, Any]) -> UiTreeSnapshotSummary:
         activity_class=(
             str(data["activity_class"])
             if isinstance(data.get("activity_class"), str)
+            else None
+        ),
+        source=(
+            str(data["source"])
+            if isinstance(data.get("source"), str) and data["source"].strip()
             else None
         ),
         node_count=int(data.get("node_count") or 0),
@@ -339,11 +437,17 @@ class BrainClient:
         seq_store: MonotonicSeqStore | None = None,
         replay_guard: ReplayGuard | None = None,
         warn_key_permissions: bool = True,
+        debug_plaintext_tree: bool | None = None,
     ) -> None:
         self.config = config
         self._seq_store = seq_store or MonotonicSeqStore(config.seq_state_path)
         self._replay_guard = replay_guard or ReplayGuard()
         self._warn_key_permissions = warn_key_permissions
+        self._debug_plaintext_tree = (
+            bool(config.debug_plaintext_tree)
+            if debug_plaintext_tree is None
+            else bool(debug_plaintext_tree)
+        )
 
         self._brain_sign_key: ec.EllipticCurvePrivateKey | None = None
         self._brain_ecdh_key: ec.EllipticCurvePrivateKey | None = None
@@ -493,6 +597,7 @@ class BrainClient:
         allow_handoff: bool = False,
         allow_operations: bool = False,
         allow_virtual_display: bool = False,
+        debug_plaintext_tree: bool | None = None,
     ) -> tuple[dict[str, Any], ActionPolicyDecision]:
         """Evaluate client whitelist and construct an encrypted & signed task.request envelope."""
         # Reject forbidden actions locally BEFORE allocating seq or encrypting.
@@ -507,9 +612,17 @@ class BrainClient:
         if params is None:
             payload_params: dict[str, Any] = {}
         elif isinstance(params, dict):
-            payload_params = params
+            payload_params = dict(params)
         else:
             raise ProtocolError("params 必须为 JSON 对象 (dict)", code=ERR_INVALID_PARAMS)
+
+        use_plaintext = (
+            self._debug_plaintext_tree
+            if debug_plaintext_tree is None
+            else bool(debug_plaintext_tree)
+        )
+        if decision.action in TREE_ACTIONS and "accept_encoding" not in payload_params and not use_plaintext:
+            payload_params["accept_encoding"] = "gzip"
 
         self._ensure_keys_loaded()
         assert self._brain_sign_key is not None
@@ -538,6 +651,31 @@ class BrainClient:
         )
         return envelope, decision
 
+    def _maybe_decompress_response(
+        self,
+        inner: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        data = inner.get("data")
+        if not isinstance(data, dict):
+            return inner, None
+        encoding = data.get("encoding")
+        if encoding != "gzip":
+            return inner, None
+
+        restored_data, stats = decompress_gzip_tree_data(data)
+        logger.info(
+            "Decompressed tree response: encoding=%s compressed_bytes=%d decompressed_bytes=%d raw_bytes=%s node_count=%s truncated=%s",
+            stats["encoding"],
+            stats["compressed_bytes"],
+            stats["decompressed_bytes"],
+            stats["raw_bytes"],
+            stats["node_count"],
+            stats["truncated"],
+        )
+        restored_inner = dict(inner)
+        restored_inner["data"] = restored_data
+        return restored_inner, stats
+
     def verify_and_decrypt_response(
         self,
         response_envelope: dict[str, Any] | bytes | str,
@@ -546,12 +684,12 @@ class BrainClient:
         expected_seq: int,
         now: int | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Verify phone ECDSA signature, check expiry/replay, and decrypt a task.response."""
+        """Verify phone ECDSA signature, check expiry/replay, decrypt, and decompress if gzipped."""
         self._ensure_keys_loaded()
         assert self._phone_sign_pub is not None
         assert self._brain_ecdh_key is not None
 
-        return open_envelope(
+        meta, inner = open_envelope(
             response_envelope,
             expected_msg_type=MSG_TYPE_RESPONSE,
             expected_sender_id=self.config.device_id,
@@ -563,6 +701,11 @@ class BrainClient:
             replay_guard=self._replay_guard,
             now=now,
         )
+        inner, comp_stats = self._maybe_decompress_response(inner)
+        if comp_stats is not None:
+            meta = dict(meta)
+            meta["compression"] = comp_stats
+        return meta, inner
 
     def submit(
         self,
@@ -575,6 +718,7 @@ class BrainClient:
         allow_handoff: bool = False,
         allow_operations: bool = False,
         allow_virtual_display: bool = False,
+        debug_plaintext_tree: bool | None = None,
     ) -> TaskResult:
         """Submit a task to POST /v1/tasks?wait_ms=... and verify/decrypt any response."""
         # Check client policy first so forbidden actions fail immediately even offline.
@@ -602,6 +746,7 @@ class BrainClient:
             allow_handoff=allow_handoff,
             allow_operations=allow_operations,
             allow_virtual_display=allow_virtual_display,
+            debug_plaintext_tree=debug_plaintext_tree,
         )
         task_id = envelope["task_id"]
         seq = envelope["seq"]
@@ -642,6 +787,7 @@ class BrainClient:
                     "recipient_id": meta["recipient_id"],
                     "issued_at": meta["issued_at"],
                     "expires_at": meta["expires_at"],
+                    **({"compression": meta["compression"]} if "compression" in meta else {}),
                 },
             )
 
@@ -666,6 +812,7 @@ class BrainClient:
         diff: bool | None = None,
         wait_ms: int | None = None,
         ttl_seconds: int | None = None,
+        debug_plaintext_tree: bool | None = None,
     ) -> TaskResult:
         """Submit ui.tree with optional incremental diff / fingerprint parameters."""
         params = build_ui_tree_params(
@@ -678,6 +825,7 @@ class BrainClient:
             params,
             wait_ms=wait_ms,
             ttl_seconds=ttl_seconds,
+            debug_plaintext_tree=debug_plaintext_tree,
         )
 
     def program_save(
@@ -812,6 +960,7 @@ class BrainClient:
                     "recipient_id": meta["recipient_id"],
                     "issued_at": meta["issued_at"],
                     "expires_at": meta["expires_at"],
+                    **({"compression": meta["compression"]} if "compression" in meta else {}),
                 },
             )
 

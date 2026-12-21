@@ -140,6 +140,15 @@ class EncryptedPairingConfigStore(
         prefs.edit().putBoolean(KEY_SENSITIVE_CONFIRM_ENABLED, enabled).apply()
     }
 
+    /**
+     * Dhizuku 禁止卸载自身开关（默认开启；仅允许用户在手机端 MainActivity 手动关闭，避免锁死无法卸载）。
+     */
+    fun isUninstallProtectionEnabled(): Boolean = prefs.getBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, true)
+
+    fun setUninstallProtectionEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, enabled).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "muse_executor_secure_prefs"
         private const val KEY_ENCRYPTED_PAIRING = "pairing_config_enc"
@@ -147,5 +156,6 @@ class EncryptedPairingConfigStore(
         private const val KEY_LAST_MUSE_SEEN_MS = "last_muse_seen_ms"
         private const val KEY_FOLLOW_SLEEPING = "follow_sleeping"
         private const val KEY_SENSITIVE_CONFIRM_ENABLED = "sensitive_confirm_enabled"
+        private const val KEY_UNINSTALL_PROTECTION_ENABLED = "dhizuku_uninstall_protection_enabled"
     }
 }

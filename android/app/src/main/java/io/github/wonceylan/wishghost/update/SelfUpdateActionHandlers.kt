@@ -63,6 +63,26 @@ sealed class InstallSessionResult {
     ) : InstallSessionResult()
 }
 
+sealed class SilentInstallResult {
+    data class Installed(
+        val sessionId: Int,
+        val channel: String = "dhizuku",
+    ) : SilentInstallResult()
+
+    data class UnavailableOrFailed(
+        val reason: String,
+        val attempted: Boolean,
+    ) : SilentInstallResult()
+}
+
+interface SilentPackageInstaller {
+    fun trySilentInstall(
+        apkFile: File,
+        expectedPackageName: String,
+        requestedVersionName: String,
+    ): SilentInstallResult
+}
+
 interface ApkDownloader {
     fun downloadAndVerifySha256(url: String, expectedSha256Hex: String): ApkDownloadResult
 }
@@ -315,6 +335,7 @@ class SelfUpdateActionHandlers(
     private val downloader: ApkDownloader? = null,
     private val packageInspector: ApkPackageInspector? = null,
     private val installerSubmitter: PackageInstallerSubmitter? = null,
+    private val silentInstaller: SilentPackageInstaller? = null,
     private val isPausedProvider: () -> Boolean = { ExecutorRuntimeState.isPaused.value },
     private val allowedHostProvider: () -> String? = { null },
 ) : SelfUpdateActionExecutor {
@@ -413,14 +434,52 @@ class SelfUpdateActionHandlers(
                 is ValidationOutcome.Valid -> Unit
             }
 
+            val silentOutcome = silentInstaller?.trySilentInstall(
+                apkFile = apkFile,
+                expectedPackageName = currentMeta.packageName,
+                requestedVersionName = versionName,
+            )
+            if (silentOutcome is SilentInstallResult.Installed) {
+                deleteFileQuietly(apkFile)
+                val data = buildJsonObject {
+                    put("status", "silent_installed")
+                    put("requires_user_confirmation", false)
+                    put("install_channel", silentOutcome.channel)
+                    put("session_id", silentOutcome.sessionId)
+                    put("package_name", currentMeta.packageName)
+                    put("requested_version_name", versionName)
+                    put("apk_version_name", candidateMeta.versionName ?: versionName)
+                    put("current_version_code", currentMeta.longVersionCode)
+                    put("target_version_code", candidateMeta.longVersionCode)
+                    put("sha256", downloaded.actualSha256Hex)
+                    put("byte_count", downloaded.byteCount)
+                }
+                return ActionExecutionOutcome(
+                    ok = true,
+                    code = ErrorCodes.OK,
+                    message = "已通过 ${silentOutcome.channel} 静默安装完成更新",
+                    data = data,
+                    auditSummary = "$action 静默安装成功：channel=${silentOutcome.channel}, session_id=${silentOutcome.sessionId}, version=$versionName, version_code=${currentMeta.longVersionCode}->${candidateMeta.longVersionCode}, bytes=${downloaded.byteCount}",
+                )
+            }
+
+            val silentFallbackReason = (silentOutcome as? SilentInstallResult.UnavailableOrFailed)
+                ?.takeIf { it.attempted }
+                ?.reason
+
             when (val submitRes = activeSubmitter.submitInstallSession(apkFile, currentMeta.packageName, versionName)) {
                 is InstallSessionResult.Failure -> {
                     deleteFileQuietly(apkFile)
+                    val failMsg = if (silentFallbackReason != null) {
+                        "静默安装失败（$silentFallbackReason），且回退系统安装弹窗失败：${submitRes.message}"
+                    } else {
+                        submitRes.message
+                    }
                     ActionExecutionOutcome(
                         ok = false,
                         code = ErrorCodes.ERR_ACTION_FAILED,
-                        message = submitRes.message,
-                        auditSummary = "$action 失败：${submitRes.message}",
+                        message = failMsg,
+                        auditSummary = "$action 失败：$failMsg",
                     )
                 }
                 is InstallSessionResult.Submitted -> {
@@ -429,6 +488,10 @@ class SelfUpdateActionHandlers(
                     val data = buildJsonObject {
                         put("status", "pending_user_action")
                         put("requires_user_confirmation", true)
+                        put("install_channel", if (silentFallbackReason != null) "system_prompt_fallback" else "system_prompt")
+                        if (silentFallbackReason != null) {
+                            put("silent_fallback_reason", silentFallbackReason)
+                        }
                         put("session_id", submitRes.sessionId)
                         put("package_name", currentMeta.packageName)
                         put("requested_version_name", versionName)
@@ -439,12 +502,18 @@ class SelfUpdateActionHandlers(
                         put("byte_count", downloaded.byteCount)
                         put("can_request_package_installs", submitRes.canRequestPackageInstalls)
                     }
+                    val message = if (silentFallbackReason != null) {
+                        "Dhizuku 静默安装失败（$silentFallbackReason），已自动回退系统安装确认弹窗"
+                    } else {
+                        "已提交系统安装会话，等待用户点击系统确认弹窗完成安装"
+                    }
+                    val fallbackAuditSuffix = if (silentFallbackReason != null) ", fallback_from_silent=$silentFallbackReason" else ""
                     ActionExecutionOutcome(
                         ok = true,
                         code = ErrorCodes.OK,
-                        message = "已提交系统安装会话，等待用户点击系统确认弹窗完成安装",
+                        message = message,
                         data = data,
-                        auditSummary = "$action 成功：session_id=${submitRes.sessionId}, version=$versionName, version_code=${currentMeta.longVersionCode}->${candidateMeta.longVersionCode}, bytes=${downloaded.byteCount}",
+                        auditSummary = "$action 成功：session_id=${submitRes.sessionId}, version=$versionName, version_code=${currentMeta.longVersionCode}->${candidateMeta.longVersionCode}, bytes=${downloaded.byteCount}$fallbackAuditSuffix",
                     )
                 }
             }
@@ -496,6 +565,7 @@ class SelfUpdateActionHandlers(
                 downloader = OkHttpApkDownloader(appCtx, configProvider),
                 packageInspector = AndroidApkPackageInspector(appCtx),
                 installerSubmitter = AndroidPackageInstallerSubmitter(appCtx),
+                silentInstaller = io.github.wonceylan.wishghost.dhizuku.DhizukuManager,
                 isPausedProvider = isPausedProvider,
                 allowedHostProvider = { SelfUpdateValidator.extractHost(configProvider()?.relayUrl) },
             )

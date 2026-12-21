@@ -2,6 +2,20 @@
 
 All notable changes to WishGhost are documented in this file.
 
+## [0.5.4]
+
+### Added
+- **Shell-downgrade virtual display creation & UID-aware `FakeContext` (#1)**: when Shizuku runs under root (UID 0), WishGhost spawns a shell-downgraded (`su 2000` / `app_process`) helper with UID-aware `FakeContext` to avoid `SecurityException` during virtual display creation on affected ROMs.
+- **Virtual display `UiAutomation` tree fallback**: when an app on a virtual display exposes no accessibility window (verified on device with Xiaohongshu), `display.tree` automatically falls back to Shizuku `UiAutomation` (`source="uiautomation_fallback"`) with security hardening against sensitive windows and blacklists.
+- **Screen-off wake (`device.wake` / `device_wake` MCP tool)**: wakes the physical screen via Shizuku (`IPowerManager.wakeUp` with `KEYCODE_WAKEUP` fallback) for ROMs such as MIUI/HyperOS. *(Note: unit-tested, not yet verified on a physical MIUI device.)*
+- **5 manual dangerous-permission switches**: added on-device Permissions tab switches for Developer/SIM, Privilege escalation, Account & security, Factory reset/wipe, and Payment/credentials. All 5 default to **OFF**, cannot be toggled remotely, honor bypass ordering before confirm/pre-checks, and record bypass audit entries.
+- **UI tree gzip compression & pruning**: `ui.tree` / `display.tree` now prune redundant node attributes and gzip-compress payloads by default (`brain-client` decompresses transparently; `debug_plaintext=true` remains available for debugging).
+- **Optional Dhizuku Device Owner channel**: supports silent APK self-update installation and guarded app management (`app.freeze`, `app.unfreeze`, `app.hide`, `app.unhide`) when Dhizuku is installed and authorized; silently degrades with zero impact when unavailable.
+- **Black-frame / `FLAG_SECURE` detection & virtual display lifecycle hardening**: added OCR black-frame / suspected `FLAG_SECURE` detection (`BlackFrameDetector`), SDK-level graded virtual display flags, automatic virtual display teardown/migration on executor pause, and `battery.stats` (`battery_stats` MCP tool).
+
+### Changed
+- **Release bump (`versionCode = 52`)**: modularized Android Kotlin handlers/services/UI by responsibility; expanded test suite to 333 Android unit tests, 32 `brain-client` tests, and 19 `mcp-server` tests (38 MCP tools total).
+
 ## [0.4.31]
 
 ### Fixed

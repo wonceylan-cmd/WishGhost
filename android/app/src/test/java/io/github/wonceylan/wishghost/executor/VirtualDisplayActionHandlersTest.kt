@@ -9,6 +9,8 @@ import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationOutcome
 import io.github.wonceylan.wishghost.guard.SensitiveSessionGrantManager
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
+import io.github.wonceylan.wishghost.ocr.BlackFrameAnalysis
+import io.github.wonceylan.wishghost.ocr.BlackFrameDetector
 import io.github.wonceylan.wishghost.service.AccessibleNodeLike
 import io.github.wonceylan.wishghost.service.ClipboardBridge
 import io.github.wonceylan.wishghost.service.DisplayInputResult
@@ -3539,5 +3541,53 @@ class VirtualDisplayActionHandlersTest {
         assertNull(sessionGrants.findValidGrant(2, "com.example.vd", SensitiveActionCategory.SEND))
         assertNotNull(sessionGrants.findValidGrant(0, "com.example.main", SensitiveActionCategory.SEND))
         assertNull(ExecutorRuntimeState.getDisplayWindow(2))
+    }
+
+    @Test
+    fun `display capture rejects black frame as suspected secure window and degrades on analyzer error`() {
+        val shizuku = FakeShizukuOps()
+        val fakeBytes = byteArrayOf(1, 2, 3, 4, 5)
+        shizuku.nextCaptureResult = ShizukuOperationResult.Success(fakeBytes)
+
+        val blackHandlers = VirtualDisplayActionHandlers(
+            shizukuOps = shizuku,
+            isPausedProvider = { false },
+            displayWindowGuardProvider = { WindowGuardResult.Allowed },
+            blackFrameAnalyzer = {
+                BlackFrameAnalysis(
+                    isBlackFrame = true,
+                    sampleCount = 576,
+                    meanLuminance = 0.0,
+                    luminanceVariance = 0.0,
+                    reason = BlackFrameDetector.REASON_SUSPECTED_SECURE_WINDOW,
+                )
+            },
+        )
+        val blocked = blackHandlers.executeVirtualDisplayAction(
+            "display.capture",
+            buildJsonObject { put("display_id", 2) },
+        )
+        assertFalse(blocked.ok)
+        assertEquals(ErrorCodes.ERR_SECURE_WINDOW_SUSPECTED, blocked.code)
+        assertTrue(blocked.message.contains("FLAG_SECURE"))
+        assertEquals(true, (blocked.data["suspected_secure_window"] as JsonPrimitive).booleanOrNull)
+        assertEquals(true, (blocked.data["black_frame"] as JsonPrimitive).booleanOrNull)
+        assertEquals(576, (blocked.data["sample_count"] as JsonPrimitive).intOrNull)
+        assertNull(blocked.data["image_base64"])
+        assertTrue(blocked.auditSummary.contains(ErrorCodes.ERR_SECURE_WINDOW_SUSPECTED))
+
+        val throwingHandlers = VirtualDisplayActionHandlers(
+            shizukuOps = shizuku,
+            isPausedProvider = { false },
+            displayWindowGuardProvider = { WindowGuardResult.Allowed },
+            blackFrameAnalyzer = { throw IllegalStateException("decoder failure") },
+        )
+        val degraded = throwingHandlers.executeVirtualDisplayAction(
+            "display.capture",
+            buildJsonObject { put("display_id", 2) },
+        )
+        assertTrue(degraded.ok)
+        assertEquals(ErrorCodes.OK, degraded.code)
+        assertEquals(Base64Strict.encode(fakeBytes), (degraded.data["image_base64"] as JsonPrimitive).contentOrNull)
     }
 }

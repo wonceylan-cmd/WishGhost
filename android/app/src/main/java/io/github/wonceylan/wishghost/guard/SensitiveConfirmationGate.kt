@@ -523,21 +523,39 @@ class SensitiveConfirmationGate(
         activityClassName: String? = null,
         pageTitle: String? = null,
         textCandidates: List<String?> = emptyList(),
+        nodeIsPassword: Boolean = false,
+        nodeViewIdResourceName: String? = null,
+        nodeHintText: String? = null,
+        nodeClassName: String? = null,
     ): ConfirmationGateDecision {
         val displayTag = if (displayId > 0) "display_id=$displayId" else "main_display"
         val candidateArray = textCandidates.toTypedArray()
+        var bypassedBySwitch = false
 
-        // Tier 4 / Tier 3 最高优先级兜底：黑名单包即使误入白名单也坚决硬拒绝，绝不弹窗或放行
+        // Tier 4 / Tier 3 最高优先级兜底：执行器自身永远硬拒绝；黑名单包仅在对应危险权限开关开启时放行并记审计
         if (OperationSafetyGuard.isPackageBlocked(packageName)) {
-            val stats = auditTracker.snapshot()
-            val auditSummary = "$action 命中安全黑名单硬拒绝（$displayTag, ${stats.toAuditTag()}）"
-            auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_BLACKLISTED_PACKAGE, false, auditSummary)
-            return ConfirmationGateDecision.Rejected(
-                errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
-                message = "目标应用命中本地安全黑名单，硬拒绝执行 $action",
-                stats = stats,
-                auditSummary = auditSummary,
-            )
+            val bypassCategory = if (SecurityBlacklist.isSelfPackage(packageName)) {
+                null
+            } else {
+                SecurityBlacklist.classifyBlacklistedPackage(packageName)
+                    ?.takeIf { DangerousPermissionSwitches.isEnabled(it) }
+            }
+            if (bypassCategory != null) {
+                bypassedBySwitch = true
+                val stats = auditTracker.snapshot()
+                val auditSummary = "$action 危险权限开关放行(category=${bypassCategory.wireName}, pkg=${packageName.orEmpty().trim()}, $displayTag, ${stats.toAuditTag()})"
+                auditLogger?.invoke(DangerousPermissionSwitches.AUDIT_ACTION_BYPASS, ErrorCodes.OK, false, auditSummary)
+            } else {
+                val stats = auditTracker.snapshot()
+                val auditSummary = "$action 命中安全黑名单硬拒绝（$displayTag, ${stats.toAuditTag()}）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_BLACKLISTED_PACKAGE, false, auditSummary)
+                return ConfirmationGateDecision.Rejected(
+                    errorCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
+                    message = "目标应用命中本地安全黑名单，硬拒绝执行 $action",
+                    stats = stats,
+                    auditSummary = auditSummary,
+                )
+            }
         }
 
         // 四档边界策略判定（提权链硬拒绝 / 开发者与SIM交接 / 设置按页分级 / 安装卸载权限拨号）
@@ -571,13 +589,32 @@ class SensitiveConfirmationGate(
                     auditSummary = auditSummary,
                 )
             }
-            is BoundaryDecision.Confirm,
-            is BoundaryDecision.Allow,
-            -> Unit
+            is BoundaryDecision.Allow -> {
+                if (boundary.bypassedCategories.isNotEmpty()) {
+                    bypassedBySwitch = true
+                    val stats = auditTracker.snapshot()
+                    val catNames = boundary.bypassedCategories.joinToString(",") { it.wireName }
+                    val auditSummary = "$action 危险权限开关放行(categories=$catNames, reason=${boundary.reason}, $displayTag, ${stats.toAuditTag()})"
+                    auditLogger?.invoke(DangerousPermissionSwitches.AUDIT_ACTION_BYPASS, ErrorCodes.OK, false, auditSummary)
+                }
+            }
+            is BoundaryDecision.Confirm -> Unit
         }
 
-        // Tier 3 最高优先级兜底：付款/银行/钱包/密码/验证码/账号安全硬拒绝，白名单与会话授权永不可覆盖
-        if (textCandidates.any { OperationSafetyGuard.containsSensitiveNodeKeyword(it) }) {
+        // Tier 3 最高优先级兜底：付款/银行/钱包/密码/验证码/账号安全硬拒绝，白名单与会话授权永不可覆盖（仅对应危险权限开关开启时放行并记审计）
+        val isPasswordNode = SensitiveDataRedactor.isPasswordOrSensitiveNode(
+            isPassword = nodeIsPassword,
+            viewIdResourceName = nodeViewIdResourceName,
+            hintText = nodeHintText,
+            className = nodeClassName,
+        )
+        val keywordBypass = OperationSafetyGuard.evaluateSensitiveKeywordsWithSwitches(
+            candidates = textCandidates,
+            isCategoryEnabled = DangerousPermissionSwitches::isEnabled,
+        )
+        if ((isPasswordNode && !DangerousPermissionSwitches.isEnabled(DangerousPermissionCategory.PAYMENT_CREDENTIALS)) ||
+            !keywordBypass.allowed
+        ) {
             val stats = auditTracker.snapshot()
             val auditSummary = "$action 命中支付/密码/验证码硬拒绝规则（$displayTag, ${stats.toAuditTag()}）"
             auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED, false, auditSummary)
@@ -587,6 +624,38 @@ class SensitiveConfirmationGate(
                 stats = stats,
                 auditSummary = auditSummary,
             )
+        }
+        if (isPasswordNode || keywordBypass.bypassedCategories.isNotEmpty()) {
+            bypassedBySwitch = true
+            val stats = auditTracker.snapshot()
+            val bypassedCategories = if (isPasswordNode) {
+                LinkedHashSet<DangerousPermissionCategory>().apply {
+                    add(DangerousPermissionCategory.PAYMENT_CREDENTIALS)
+                    addAll(keywordBypass.bypassedCategories)
+                }
+            } else {
+                keywordBypass.bypassedCategories
+            }
+            val catNames = bypassedCategories.joinToString(",") { it.wireName }
+            val detailReason = if (isPasswordNode) {
+                buildString {
+                    append("password_or_sensitive_field")
+                    if (keywordBypass.bypassedKeywords.isNotEmpty()) {
+                        append(",")
+                        append(keywordBypass.bypassedKeywords.joinToString(","))
+                    }
+                }
+            } else {
+                keywordBypass.bypassedKeywords.joinToString(",")
+            }
+            val auditSummary = "$action 危险权限开关放行(categories=$catNames, keywords=$detailReason, $displayTag, ${stats.toAuditTag()})"
+            auditLogger?.invoke(DangerousPermissionSwitches.AUDIT_ACTION_BYPASS, ErrorCodes.OK, false, auditSummary)
+        }
+
+        // 若目标动作已因危险权限开关放行（黑名单包 / 边界策略 / 敏感词），跳过后续 Confirm 档敏感词弹窗；
+        // 对应 permission_switch.bypass 审计日志已在上面各分支记录。
+        if (bypassedBySwitch) {
+            return ConfirmationGateDecision.NotSensitive
         }
 
         val boundaryConfirm = boundary as? BoundaryDecision.Confirm

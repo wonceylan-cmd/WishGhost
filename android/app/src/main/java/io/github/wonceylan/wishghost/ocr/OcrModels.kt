@@ -55,6 +55,7 @@ data class OcrImageFrame(
     val jpegBytes: ByteArray? = null,
     val androidBitmap: Any? = null,
     val onRecycle: (() -> Unit)? = null,
+    val blackFrameAnalysis: BlackFrameAnalysis? = null,
 ) {
     fun recycle() {
         runCatching { onRecycle?.invoke() }

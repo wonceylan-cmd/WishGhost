@@ -141,9 +141,14 @@ object PasswordHandoffPolicy {
         hintText: String? = null,
         labelText: String? = null,
         contentDescription: String? = null,
+        isCategoryEnabled: (DangerousPermissionCategory) -> Boolean = DangerousPermissionSwitches::isEnabled,
     ): HandoffTriggerDecision {
-        // 1. 黑名单与敏感 Activity 最高优先级硬拒绝，绝不进入 handoff
-        val windowGuard = SecurityBlacklist.evaluateWindow(foregroundPackage, foregroundClassName)
+        // 1. 黑名单与敏感 Activity 最高优先级硬拒绝，绝不进入 handoff（开关已开时按五类策略放行，自身包永不放宽）
+        val windowGuard = SecurityBlacklist.evaluateWindow(
+            packageName = foregroundPackage,
+            activityClassName = foregroundClassName,
+            isCategoryEnabled = isCategoryEnabled,
+        )
         if (windowGuard is WindowGuardResult.Blocked) {
             return HandoffTriggerDecision.HardDeny(
                 code = windowGuard.code,
@@ -155,12 +160,21 @@ object PasswordHandoffPolicy {
             ?: foregroundPackage?.trim()?.takeIf { it.isNotEmpty() }
 
         if (OperationSafetyGuard.isPackageBlocked(effectivePkg)) {
-            return HandoffTriggerDecision.HardDeny(
-                code = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
-                reason = "目标应用命中本地安全黑名单，拒绝 handoff",
-            )
+            val bypassed = !SecurityBlacklist.isSelfPackage(effectivePkg) &&
+                SecurityBlacklist.classifyBlacklistedPackage(effectivePkg)?.let(isCategoryEnabled) == true
+            if (!bypassed) {
+                return HandoffTriggerDecision.HardDeny(
+                    code = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
+                    reason = "目标应用命中本地安全黑名单，拒绝 handoff",
+                )
+            }
         }
-        if (SecurityBlacklist.isSensitiveActivity(effectivePkg, foregroundClassName)) {
+        if (!SecurityBlacklist.evaluateSensitiveActivityWithSwitches(
+                packageName = effectivePkg,
+                activityClassName = foregroundClassName,
+                isCategoryEnabled = isCategoryEnabled,
+            ).allowed
+        ) {
             return HandoffTriggerDecision.HardDeny(
                 code = ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED,
                 reason = "当前页面命中敏感支付/凭证/账号安全 Activity 熔断规则，拒绝 handoff",
@@ -174,8 +188,13 @@ object PasswordHandoffPolicy {
             contentDescription,
         ).joinToString(" ").lowercase()
 
-        // 2. 支付/银行/钱包/转账/账号安全关键词仍硬拒绝，绝不 handoff
-        if (combinedMeta.isNotBlank() && hardDenyFinancialKeywords.any { combinedMeta.contains(it) }) {
+        // 2. 支付/银行/钱包/转账/账号安全关键词：对应开关未开时硬拒绝，绝不 handoff；开关已开时放行后续判定
+        if (combinedMeta.isNotBlank() &&
+            hardDenyFinancialKeywords.any { kw ->
+                combinedMeta.contains(kw) &&
+                    !isCategoryEnabled(OperationSafetyGuard.classifySensitiveNodeKeyword(kw))
+            }
+        ) {
             return HandoffTriggerDecision.HardDeny(
                 code = ErrorCodes.ERR_SENSITIVE_NODE_BLOCKED,
                 reason = "目标节点命中支付/银行/钱包/账号安全硬拒绝规则，拒绝 handoff",

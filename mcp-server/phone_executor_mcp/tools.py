@@ -8,12 +8,14 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .bridge import (
+    ALLOWED_DEVICE_WAKE_METHODS,
     ALLOWED_EVENT_MSG_TYPES,
     BrainClient,
     ERR_INVALID_PARAMS,
     MAX_TTL_SECONDS,
     MAX_WAIT_MS,
     ProtocolError,
+    build_device_wake_params,
     build_handoff_resume_params,
     build_program_delete_params,
     build_program_run_params,
@@ -388,19 +390,21 @@ def _handle_apps_list(client: BrainClient, args: dict[str, Any]) -> dict[str, An
 def _handle_ui_tree(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(
         args,
-        {"max_nodes", "since_fingerprint", "diff", "force_ocr", "wait_ms", "ttl_seconds"},
+        {"max_nodes", "since_fingerprint", "diff", "force_ocr", "debug_plaintext", "wait_ms", "ttl_seconds"},
         "ui_tree",
     )
     max_nodes = _parse_optional_int(args, "max_nodes", minimum=1, maximum=MAX_UI_NODES)
     since_fp = _parse_optional_str(args, "since_fingerprint")
     diff = _parse_optional_bool(args, "diff")
     force_ocr = _parse_optional_bool(args, "force_ocr")
+    debug_plaintext = _parse_optional_bool(args, "debug_plaintext")
     wait_ms, ttl_seconds = _extract_transport(args)
     params = build_ui_tree_params(
         max_nodes=max_nodes,
         since_fingerprint=since_fp,
         diff=diff,
         force_ocr=force_ocr,
+        debug_plaintext=debug_plaintext,
     )
     return _format_task_result(
         client.submit("ui.tree", params, wait_ms=wait_ms, ttl_seconds=ttl_seconds)
@@ -570,21 +574,27 @@ def _handle_ui_input(client: BrainClient, args: dict[str, Any]) -> dict[str, Any
     )
 
 
-def _handle_app_launch(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
-    _check_allowed_keys(args, {"package_name", "wait_ms", "ttl_seconds"}, "app_launch")
-    package_name = _parse_required_str(
-        args, "package_name", max_length=256, no_whitespace=True
-    )
-    wait_ms, ttl_seconds = _extract_transport(args)
-    return _format_task_result(
-        client.submit(
-            "app.launch",
-            {"package_name": package_name},
-            wait_ms=wait_ms,
-            ttl_seconds=ttl_seconds,
-            allow_operations=True,
+def _handle_app_package_action(
+    action: str,
+    tool_name: str,
+) -> Callable[[BrainClient, dict[str, Any]], dict[str, Any]]:
+    def _run(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
+        _check_allowed_keys(args, {"package_name", "wait_ms", "ttl_seconds"}, tool_name)
+        package_name = _parse_required_str(
+            args, "package_name", max_length=256, no_whitespace=True
         )
-    )
+        wait_ms, ttl_seconds = _extract_transport(args)
+        return _format_task_result(
+            client.submit(
+                action,
+                {"package_name": package_name},
+                wait_ms=wait_ms,
+                ttl_seconds=ttl_seconds,
+                allow_operations=True,
+            )
+        )
+
+    return _run
 
 
 def _handle_display_create(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
@@ -745,6 +755,28 @@ def _handle_display_switch(client: BrainClient, args: dict[str, Any]) -> dict[st
     )
 
 
+def _handle_device_wake(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
+    _check_allowed_keys(
+        args,
+        {"reason", "method", "force", "wait_ms", "ttl_seconds"},
+        "device_wake",
+    )
+    reason = _parse_optional_str(args, "reason")
+    method = _parse_optional_str(args, "method")
+    force = _parse_optional_bool(args, "force")
+    wait_ms, ttl_seconds = _extract_transport(args)
+    params = build_device_wake_params(reason=reason, method=method, force=force)
+    return _format_task_result(
+        client.submit(
+            "device.wake",
+            params,
+            wait_ms=wait_ms,
+            ttl_seconds=ttl_seconds,
+            allow_operations=True,
+        )
+    )
+
+
 def _handle_display_tree(client: BrainClient, args: dict[str, Any]) -> dict[str, Any]:
     _check_allowed_keys(
         args,
@@ -754,6 +786,7 @@ def _handle_display_tree(client: BrainClient, args: dict[str, Any]) -> dict[str,
             "since_fingerprint",
             "diff",
             "force_ocr",
+            "debug_plaintext",
             "wait_ms",
             "ttl_seconds",
         },
@@ -764,6 +797,7 @@ def _handle_display_tree(client: BrainClient, args: dict[str, Any]) -> dict[str,
     since_fp = _parse_optional_str(args, "since_fingerprint")
     diff = _parse_optional_bool(args, "diff")
     force_ocr = _parse_optional_bool(args, "force_ocr")
+    debug_plaintext = _parse_optional_bool(args, "debug_plaintext")
     wait_ms, ttl_seconds = _extract_transport(args)
     params = build_ui_tree_params(
         display_id=display_id,
@@ -771,6 +805,7 @@ def _handle_display_tree(client: BrainClient, args: dict[str, Any]) -> dict[str,
         since_fingerprint=since_fp,
         diff=diff,
         force_ocr=force_ocr,
+        debug_plaintext=debug_plaintext,
     )
     return _format_task_result(
         client.submit(
@@ -1143,6 +1178,10 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
                 "since_fingerprint": {"type": "string", "description": "Previous snapshot fingerprint for incremental diff."},
                 "diff": {"type": "boolean", "description": "Return delta diff when since_fingerprint is provided."},
                 "force_ocr": {"type": "boolean", "description": "Force on-device OCR augmentation on the captured window."},
+                "debug_plaintext": {
+                    "type": "boolean",
+                    "description": "Debug switch: request unpruned plaintext UI tree instead of gzip-compressed tree.",
+                },
             }
         ),
         handler=_handle_ui_tree,
@@ -1317,7 +1356,97 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
             {"package_name": {"type": "string", "description": "Android package name (e.g. com.example.app)."}},
             required=["package_name"],
         ),
-        handler=_handle_app_launch,
+        handler=_handle_app_package_action("app.launch", "app_launch"),
+    ),
+    ToolSpec(
+        name="device_wake",
+        wire_action="device.wake",
+        category="operation",
+        description=(
+            "Wake the physical Android screen via Shizuku (IPowerManager.wakeUp with KEYCODE_WAKEUP fallback) "
+            "for screen-off recovery (e.g. MIUI/HyperOS sleep). Waking the screen itself is not blocked when a "
+            "blacklisted app is in the foreground while asleep, but the phone kill-switch (paused) still blocks it "
+            "(ERR_EXECUTOR_PAUSED) and all subsequent reads/operations remain strictly gated by phone-side security "
+            "blacklists and sensitive-activity guards."
+        ),
+        input_schema=_schema(
+            {
+                "reason": {
+                    "type": "string",
+                    "description": "Optional wake reason tag (max 64 chars, default 'muse_device_wake').",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": sorted(ALLOWED_DEVICE_WAKE_METHODS),
+                    "description": "Optional wake strategy: 'auto' (default), 'power_manager', or 'keycode_wakeup'.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Force wake invocation even if device already reports interactive (default false).",
+                },
+            }
+        ),
+        handler=_handle_device_wake,
+    ),
+    ToolSpec(
+        name="app_freeze",
+        wire_action="app.freeze",
+        category="operation",
+        description=(
+            "Suspend/freeze an Android app via Dhizuku DevicePolicyManager (setPackagesSuspended). "
+            "Returns ERR_DHIZUKU_INACTIVE if Dhizuku is unavailable; refuses self, critical system apps, and payment/bank/wallet/password/OTP apps. "
+            + SECURITY_RESTRICTIONS_NOTE
+        ),
+        input_schema=_schema(
+            {"package_name": {"type": "string", "description": "Android package name to freeze."}},
+            required=["package_name"],
+        ),
+        handler=_handle_app_package_action("app.freeze", "app_freeze"),
+    ),
+    ToolSpec(
+        name="app_unfreeze",
+        wire_action="app.unfreeze",
+        category="operation",
+        description=(
+            "Unsuspend/unfreeze an Android app via Dhizuku DevicePolicyManager (setPackagesSuspended). "
+            "Returns ERR_DHIZUKU_INACTIVE if Dhizuku is unavailable. "
+            + SECURITY_RESTRICTIONS_NOTE
+        ),
+        input_schema=_schema(
+            {"package_name": {"type": "string", "description": "Android package name to unfreeze."}},
+            required=["package_name"],
+        ),
+        handler=_handle_app_package_action("app.unfreeze", "app_unfreeze"),
+    ),
+    ToolSpec(
+        name="app_hide",
+        wire_action="app.hide",
+        category="operation",
+        description=(
+            "Hide an Android app via Dhizuku DevicePolicyManager (setApplicationHidden). "
+            "Returns ERR_DHIZUKU_INACTIVE if Dhizuku is unavailable; refuses self, critical system apps, and payment/bank/wallet/password/OTP apps. "
+            + SECURITY_RESTRICTIONS_NOTE
+        ),
+        input_schema=_schema(
+            {"package_name": {"type": "string", "description": "Android package name to hide."}},
+            required=["package_name"],
+        ),
+        handler=_handle_app_package_action("app.hide", "app_hide"),
+    ),
+    ToolSpec(
+        name="app_unhide",
+        wire_action="app.unhide",
+        category="operation",
+        description=(
+            "Unhide a previously hidden Android app via Dhizuku DevicePolicyManager (setApplicationHidden). "
+            "Returns ERR_DHIZUKU_INACTIVE if Dhizuku is unavailable. "
+            + SECURITY_RESTRICTIONS_NOTE
+        ),
+        input_schema=_schema(
+            {"package_name": {"type": "string", "description": "Android package name to unhide."}},
+            required=["package_name"],
+        ),
+        handler=_handle_app_package_action("app.unhide", "app_unhide"),
     ),
     # --- Virtual display operations (13) ---
     ToolSpec(
@@ -1443,7 +1572,8 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
         category="virtual_display",
         description=(
             "Capture the redacted accessibility UI tree of a virtual display (display_id > 0), "
-            "with optional incremental diff and OCR fallback. "
+            "with automatic Shizuku UiAutomation fallback (annotated with source='uiautomation_fallback') when no "
+            "accessibility window is exposed, plus optional incremental diff and OCR fallback. "
             + READONLY_SECURITY_NOTE
         ),
         input_schema=_schema(
@@ -1453,6 +1583,10 @@ TOOL_DEFINITIONS: tuple[ToolSpec, ...] = (
                 "since_fingerprint": {"type": "string"},
                 "diff": {"type": "boolean"},
                 "force_ocr": {"type": "boolean"},
+                "debug_plaintext": {
+                    "type": "boolean",
+                    "description": "Debug switch: request unpruned plaintext UI tree instead of gzip-compressed tree.",
+                },
             },
             required=["display_id"],
         ),

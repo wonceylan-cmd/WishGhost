@@ -6,6 +6,7 @@ import io.github.wonceylan.wishghost.guard.SensitiveDataRedactor
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 @Serializable
 data class UiBounds(
@@ -29,6 +30,8 @@ data class UiNodeSnapshot(
     val password: Boolean,
     val redacted: Boolean,
     val ref: String? = null,
+    @Transient val scrollable: Boolean = false,
+    @Transient val focused: Boolean = false,
 )
 
 @Serializable
@@ -42,6 +45,7 @@ data class UiTreePayload(
     val fingerprint: String = "",
     @SerialName("ref_count") val refCount: Int = 0,
     @SerialName("snapshot_ts_ms") val snapshotTsMs: Long = 0L,
+    val source: String? = null,
 )
 
 sealed class UiTreeCaptureResult {
@@ -49,6 +53,7 @@ sealed class UiTreeCaptureResult {
     data class Blocked(
         val errorCode: String,
         val message: String,
+        val noAccessibilityWindow: Boolean = false,
     ) : UiTreeCaptureResult()
 }
 
@@ -86,6 +91,7 @@ interface AccessibleNodeLike {
     val isPassword: Boolean
     val isEnabled: Boolean get() = true
     val isFocused: Boolean get() = false
+    val isScrollable: Boolean get() = false
     val isVisibleToUser: Boolean get() = true
     val isPasswordInputType: Boolean get() = false
     val childCount: Int
@@ -502,8 +508,10 @@ object UiTreeExtractor {
                     continue
                 }
 
-                // 防御跨窗口嵌入：若子节点本身属于黑名单包名，整棵子树跳过并记脱敏
-                if (SecurityBlacklist.isPackageBlacklisted(current.node.packageName)) {
+                // 防御跨窗口嵌入：若子节点本身属于黑名单包名或执行器自身包名，整棵子树跳过并记脱敏
+                if (SecurityBlacklist.isPackageBlacklisted(current.node.packageName) ||
+                    SecurityBlacklist.isSelfPackage(current.node.packageName)
+                ) {
                     totalRedactions++
                     continue
                 }
@@ -542,6 +550,8 @@ object UiTreeExtractor {
                         editable = current.node.isEditable,
                         password = current.node.isPassword,
                         redacted = nodeRedactions > 0,
+                        scrollable = current.node.isScrollable,
+                        focused = current.node.isFocused,
                     ),
                 )
 
@@ -610,5 +620,144 @@ object UiTreeExtractor {
             }
         }
         return null
+    }
+
+    /**
+     * 对经 IPC 兜底渠道（如 Shizuku UiAutomation）返回的 UiTreePayload 做进程内二次安全复核与脱敏，
+     * 确保停用开关、黑名单应用、自身包、敏感 Activity/标题、敏感节点脱敏与主无障碍路径保持完全一致，
+     * 兜底渠道绝不能绕过任何安全边界。
+     */
+    fun validateAndSanitizeFallbackPayload(
+        payload: UiTreePayload,
+        isPaused: Boolean = false,
+        maxNodes: Int = DEFAULT_MAX_NODES,
+        source: String = "uiautomation_fallback",
+    ): UiTreeCaptureResult {
+        if (isPaused) {
+            return UiTreeCaptureResult.Blocked(
+                errorCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                message = "执行器已处于一键停用状态，拒绝读取界面树",
+            )
+        }
+
+        val effectivePackage = payload.packageName?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveActivity = payload.activityClassName?.trim()?.takeIf { it.isNotEmpty() }
+        when (val guard = SecurityBlacklist.evaluateWindow(effectivePackage, effectiveActivity)) {
+            is WindowGuardResult.Blocked -> {
+                return UiTreeCaptureResult.Blocked(
+                    errorCode = guard.code,
+                    message = guard.reason,
+                )
+            }
+            WindowGuardResult.Allowed -> Unit
+        }
+
+        val safeMax = maxNodes.coerceIn(1, DEFAULT_MAX_NODES)
+        var truncated = payload.truncated || payload.nodes.size > safeMax
+        val limitedNodes = if (payload.nodes.size > safeMax) {
+            payload.nodes.take(safeMax)
+        } else {
+            payload.nodes
+        }
+
+        var extraRedactions = 0
+        val sanitizedNodes = ArrayList<UiNodeSnapshot>(limitedNodes.size)
+        for ((idx, node) in limitedNodes.withIndex()) {
+            val viewIdPkg = node.viewId
+                ?.takeIf { it.contains(":id/") }
+                ?.substringBefore(":id/")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            if (viewIdPkg != null &&
+                (SecurityBlacklist.isSelfPackage(viewIdPkg) || SecurityBlacklist.isPackageBlacklisted(viewIdPkg))
+            ) {
+                if (effectivePackage == null) {
+                    val pkgGuard = SecurityBlacklist.evaluateWindow(viewIdPkg, effectiveActivity)
+                    if (pkgGuard is WindowGuardResult.Blocked) {
+                        return UiTreeCaptureResult.Blocked(
+                            errorCode = pkgGuard.code,
+                            message = pkgGuard.reason,
+                        )
+                    }
+                }
+                val hadUnredactedText = !node.text.isNullOrEmpty() && node.text != SensitiveDataRedactor.REDACTED_PLACEHOLDER
+                val hadUnredactedDesc = !node.contentDescription.isNullOrEmpty() && node.contentDescription != SensitiveDataRedactor.REDACTED_PLACEHOLDER
+                if (hadUnredactedText) extraRedactions++
+                if (hadUnredactedDesc) extraRedactions++
+                sanitizedNodes.add(
+                    node.copy(
+                        index = idx,
+                        text = if (node.text.isNullOrEmpty()) node.text else SensitiveDataRedactor.REDACTED_PLACEHOLDER,
+                        contentDescription = if (node.contentDescription.isNullOrEmpty()) node.contentDescription else SensitiveDataRedactor.REDACTED_PLACEHOLDER,
+                        redacted = true,
+                    ),
+                )
+                continue
+            }
+
+            val textAlreadyPlaceholder = node.redacted && node.text == SensitiveDataRedactor.REDACTED_PLACEHOLDER
+            val textRes = if (textAlreadyPlaceholder) {
+                io.github.wonceylan.wishghost.guard.RedactionResult(node.text, 0)
+            } else {
+                SensitiveDataRedactor.redactNodeText(
+                    value = node.text,
+                    isPassword = node.password,
+                    viewIdResourceName = node.viewId,
+                    hintText = null,
+                    className = node.className,
+                    isEditable = node.editable,
+                )
+            }
+            val descAlreadyPlaceholder = node.redacted && node.contentDescription == SensitiveDataRedactor.REDACTED_PLACEHOLDER
+            val descRes = if (descAlreadyPlaceholder) {
+                io.github.wonceylan.wishghost.guard.RedactionResult(node.contentDescription, 0)
+            } else {
+                SensitiveDataRedactor.redactNodeText(
+                    value = node.contentDescription,
+                    isPassword = node.password,
+                    viewIdResourceName = node.viewId,
+                    hintText = null,
+                    className = node.className,
+                    isEditable = node.editable,
+                )
+            }
+            val nodeExtra = textRes.redactedCount + descRes.redactedCount
+            extraRedactions += nodeExtra
+            sanitizedNodes.add(
+                node.copy(
+                    index = idx,
+                    text = textRes.text,
+                    contentDescription = descRes.text,
+                    redacted = node.redacted || nodeExtra > 0,
+                ),
+            )
+        }
+
+        val pageTitle = extractPageTitle(sanitizedNodes)
+        if (!pageTitle.isNullOrBlank()) {
+            when (val titleGuard = SecurityBlacklist.evaluateWindow(effectivePackage, effectiveActivity, pageTitle)) {
+                is WindowGuardResult.Blocked -> {
+                    return UiTreeCaptureResult.Blocked(
+                        errorCode = titleGuard.code,
+                        message = titleGuard.reason,
+                    )
+                }
+                WindowGuardResult.Allowed -> Unit
+            }
+        }
+
+        val totalRedacted = maxOf(payload.redactedCount, 0) + extraRedactions
+        val normalized = UiTreePayload(
+            packageName = effectivePackage,
+            activityClassName = effectiveActivity,
+            nodeCount = sanitizedNodes.size,
+            truncated = truncated,
+            redactedCount = totalRedacted,
+            nodes = sanitizedNodes,
+            source = source,
+        )
+        return UiTreeCaptureResult.Success(
+            UiSnapshotProcessor.annotateTree(normalized),
+        )
     }
 }

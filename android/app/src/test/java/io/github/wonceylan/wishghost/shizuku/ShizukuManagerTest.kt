@@ -228,6 +228,10 @@ class ShizukuManagerTest {
                 return """{"display_id":2,"own_focus":$ownFocus,"flags":$flags,"flags_hex":"0x${flags.toString(16)}","ime_policy_applied":true,"ime_policy":$policy,"ime_policy_name":"$policyName","ime_policy_requested":"$policyName","ime_policy_degraded":false}"""
             }
             override fun destroyVirtualDisplay(displayId: Int): Boolean = true
+            override fun dumpDisplayTreeViaUiAutomation(displayId: Int, maxNodes: Int, timeoutMs: Int): String =
+                """{"display_id":$displayId,"ok":false,"error_code":"ERR_ACTION_FAILED","diagnostic":"stub"}"""
+            override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
+                """{"ok":true,"woken":true,"method":"stub"}"""
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun launchAppOnDisplayWithOptions(
                 packageName: String?,
@@ -353,6 +357,11 @@ class ShizukuManagerTest {
                 lastRecoverCall = "options"
                 lastRecoverBounceOnHidden = bounceOnImeInputHidden
                 return """{"virtual_display_id":$virtualDisplayId,"attempted":true,"recovered":true,"degraded":false,"regular_restore_attempted":false,"regular_restore_succeeded":false,"bounce_triggered":$bounceOnImeInputHidden,"bounce_trigger_reason":"ime_input_hidden_rebuild_connection:ime_input_hidden_after_baseline_shown","bounce_succeeded":${allowFocusBounce && bounceOnImeInputHidden},"bounce_strategy":"display_focus_bounce","ime_input_shown_preserved":false}"""
+            }
+
+            override fun getActiveDisplayIds(): IntArray {
+                throwOnCall?.let { throw it }
+                return intArrayOf(4, 0, 2, -1)
             }
         }
 
@@ -550,6 +559,14 @@ class ShizukuManagerTest {
         val destroyNone = bridge.destroyVirtualDisplayWithReport(2, migrateTasks = false) as ShizukuOperationResult.Success
         assertEquals("none", lastDestroyPolicy)
         assertEquals("none", destroyNone.value.migratePolicy)
+
+        val activeIds = bridge.getActiveDisplayIds() as ShizukuOperationResult.Success
+        assertEquals(listOf(2, 4), activeIds.value)
+        val activeIdsNoBind = bridge.getActiveDisplayIdsWithoutAutoBind() as ShizukuOperationResult.Success
+        assertEquals(listOf(2, 4), activeIdsNoBind.value)
+        val destroyNoBind = bridge.destroyVirtualDisplayWithReportWithoutAutoBind(2, migrateTasks = null) as ShizukuOperationResult.Success
+        assertTrue(destroyNoBind.value.destroyed)
+        assertEquals(listOf(101), destroyNoBind.value.migratedTaskIds)
     }
 
     @Test
@@ -562,6 +579,10 @@ class ShizukuManagerTest {
             override fun ping(): String = "pong"
             override fun createVirtualDisplay(name: String?, width: Int, height: Int, densityDpi: Int): Int = 5
             override fun destroyVirtualDisplay(displayId: Int): Boolean = true
+            override fun dumpDisplayTreeViaUiAutomation(displayId: Int, maxNodes: Int, timeoutMs: Int): String =
+                """{"display_id":$displayId,"ok":false,"error_code":"ERR_ACTION_FAILED","diagnostic":"stub"}"""
+            override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
+                """{"ok":true,"woken":true,"method":"stub"}"""
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun injectTap(displayId: Int, x: Float, y: Float): Boolean = true
             override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean = true
@@ -592,6 +613,7 @@ class ShizukuManagerTest {
             override fun probeMainDisplayFocusAndIme(): String = """{"available":false}"""
             override fun recoverMainDisplayImeBinding(virtualDisplayId: Int, baselineJson: String?, allowFocusBounce: Boolean): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false}"""
             override fun recoverMainDisplayImeBindingWithOptions(virtualDisplayId: Int, baselineJson: String?, allowFocusBounce: Boolean, bounceOnImeInputHidden: Boolean): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false}"""
+            override fun getActiveDisplayIds(): IntArray = intArrayOf(5)
         }
 
         val boundService = AtomicReference<IMuseShizukuService?>(null)
@@ -753,5 +775,31 @@ class ShizukuManagerTest {
         val asyncFailRes = asyncFailCoordinator.ensureBound("injectKey", 5_000L)
         assertTrue(asyncFailRes is ShizukuOperationResult.Failure)
         assertEquals(ErrorCodes.ERR_SHIZUKU_INACTIVE, (asyncFailRes as ShizukuOperationResult.Failure).code)
+    }
+
+    @Test
+    fun `withoutAutoBind helpers degrade immediately without triggering bind when unbound`() {
+        val autoBindCalls = AtomicInteger(0)
+        val bridge = ShizukuServiceBridge(
+            refreshStatusProvider = { ShizukuStatus.READY },
+            serviceProvider = { null },
+            onError = { _, _, _ -> },
+            autoBindServiceProvider = { _, _ ->
+                autoBindCalls.incrementAndGet()
+                error("must not auto-bind")
+            },
+        )
+
+        val idsRes = bridge.getActiveDisplayIdsWithoutAutoBind()
+        assertTrue(idsRes is ShizukuOperationResult.Failure)
+        assertEquals(ErrorCodes.ERR_SHIZUKU_INACTIVE, (idsRes as ShizukuOperationResult.Failure).code)
+        assertTrue(idsRes.message.contains("不假装已销毁"))
+
+        val destroyRes = bridge.destroyVirtualDisplayWithReportWithoutAutoBind(2, migrateTasks = null)
+        assertTrue(destroyRes is ShizukuOperationResult.Failure)
+        assertEquals(ErrorCodes.ERR_SHIZUKU_INACTIVE, (destroyRes as ShizukuOperationResult.Failure).code)
+        assertTrue(destroyRes.message.contains("不自动重绑"))
+
+        assertEquals(0, autoBindCalls.get())
     }
 }

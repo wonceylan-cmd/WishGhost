@@ -1,0 +1,450 @@
+package io.github.wonceylan.wishghost.ui
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import io.github.wonceylan.wishghost.R
+import io.github.wonceylan.wishghost.audit.AuditEntry
+import io.github.wonceylan.wishghost.audit.SqliteAuditLogStore
+import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
+import io.github.wonceylan.wishghost.config.PairingConfigParser
+import io.github.wonceylan.wishghost.config.PairingParseResult
+import io.github.wonceylan.wishghost.crypto.AndroidKeystorePhoneKeyProvider
+import io.github.wonceylan.wishghost.crypto.PublicKeyCodec
+import io.github.wonceylan.wishghost.dhizuku.DhizukuManager
+import io.github.wonceylan.wishghost.dhizuku.DhizukuOperationResult
+import io.github.wonceylan.wishghost.dhizuku.DhizukuPermissionRequestResult
+import io.github.wonceylan.wishghost.dhizuku.DhizukuStatus
+import io.github.wonceylan.wishghost.guard.ErrorCodes
+import io.github.wonceylan.wishghost.guard.LowRiskConfirmWhitelistPolicy
+import io.github.wonceylan.wishghost.guard.LowRiskWhitelistMutationResult
+import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
+import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
+import io.github.wonceylan.wishghost.service.ConnectionState
+import io.github.wonceylan.wishghost.service.ExecutorForegroundService
+import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
+import io.github.wonceylan.wishghost.service.FollowModePolicy
+import io.github.wonceylan.wishghost.service.FollowModeState
+import io.github.wonceylan.wishghost.service.MuseAccessibilityService
+import io.github.wonceylan.wishghost.service.NotificationFilterPolicy
+import io.github.wonceylan.wishghost.service.NotificationListenerStatus
+import io.github.wonceylan.wishghost.service.NotificationListenerStatusHelper
+import io.github.wonceylan.wishghost.service.SharedPrefsNotificationWhitelistStore
+import io.github.wonceylan.wishghost.service.WhitelistMutationResult
+import io.github.wonceylan.wishghost.shizuku.ShizukuManager
+import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
+import io.github.wonceylan.wishghost.shizuku.ShizukuPermissionRequestResult
+import io.github.wonceylan.wishghost.shizuku.ShizukuStatus
+import io.github.wonceylan.wishghost.shizuku.ShizukuStatusResolver
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+import io.github.wonceylan.wishghost.ui.MainActivity.ConsoleTab
+import io.github.wonceylan.wishghost.ui.MainActivity.Palette
+
+internal fun MainActivity.buildPermissionsTab(): LinearLayout {
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+
+    // 1. 系统权限与常驻服务
+    val systemCard = createCard("系统权限与服务调度")
+    systemCard.addView(
+        createSecondaryButton("打开无障碍服务设置") {
+            openAccessibilitySettings()
+        },
+    )
+    notificationAccessBtn = createSecondaryButton("通知访问权限设置") {
+        openNotificationListenerSettings()
+    }
+    shizukuAuthBtn = createSecondaryButton("申请 Shizuku 授权 / 刷新状态") {
+        onShizukuAuthClicked()
+    }
+    val shizukuBindTestBtn = createSecondaryButton("测试绑定 Shizuku UserService（骨架）") {
+        onShizukuBindTestClicked()
+    }
+    val batteryBtn = createSecondaryButton("申请电池优化豁免") {
+        requestBatteryOptimizationExemption()
+    }
+    val serviceBtn = createPrimaryButton("启动 / 刷新常驻连接服务") {
+        startForegroundServiceSafely()
+    }
+
+    systemCard.addView(notificationAccessBtn)
+    systemCard.addView(shizukuAuthBtn)
+    systemCard.addView(shizukuBindTestBtn)
+    systemCard.addView(batteryBtn)
+    systemCard.addView(serviceBtn)
+    container.addView(systemCard)
+
+    // 1.5 Dhizuku 增强通道与防卸载开关
+    val dhizukuCard = createCard("Dhizuku 增强通道（Device Owner）")
+    val dhizukuStatusRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+    dhizukuPermDotView = View(this).apply {
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Palette.TEXT_MUTED)
+        }
+        layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+            marginEnd = dp(8)
+        }
+    }
+    dhizukuPermStatusView = TextView(this).apply {
+        text = "Dhizuku 状态：检测中..."
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(Palette.TEXT_PRIMARY)
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    dhizukuStatusRow.addView(dhizukuPermDotView)
+    dhizukuStatusRow.addView(dhizukuPermStatusView)
+
+    dhizukuPermHintView = createInfoLine().apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(Palette.TEXT_MUTED)
+        setPadding(dp(2), dp(8), dp(2), dp(2))
+    }
+
+    dhizukuAuthBtn = createSecondaryButton("申请 Dhizuku 授权 / 刷新状态") {
+        onDhizukuAuthClicked()
+    }
+
+    val uninstallProtectRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(10)
+        }
+    }
+    val uninstallProtectCol = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(10)
+        }
+    }
+    uninstallProtectCol.addView(
+        TextView(this).apply {
+            text = "禁止卸载自身（防误删保护）"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+        },
+    )
+    uninstallProtectCol.addView(
+        TextView(this).apply {
+            text = "Dhizuku 已授权时通过 DevicePolicyManager 阻止卸载本应用；如需卸载请先关闭"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Palette.TEXT_MUTED)
+            setPadding(0, dp(2), 0, 0)
+        },
+    )
+    uninstallProtectSwitch = createStyledSwitch(Palette.BRAND).apply {
+        isChecked = configStore.isUninstallProtectionEnabled()
+        setOnCheckedChangeListener { _, isChecked ->
+            if (suppressUninstallProtectListener) return@setOnCheckedChangeListener
+            onUninstallProtectToggled(isChecked)
+        }
+    }
+    uninstallProtectRow.addView(uninstallProtectCol)
+    uninstallProtectRow.addView(uninstallProtectSwitch)
+
+    dhizukuCard.addView(dhizukuStatusRow)
+    dhizukuCard.addView(dhizukuPermHintView)
+    dhizukuCard.addView(dhizukuAuthBtn)
+    dhizukuCard.addView(uninstallProtectRow)
+    container.addView(dhizukuCard)
+
+    // 1.8 危险权限手动开关（默认全关，拨开即生效）
+    container.addView(buildDangerousPermissionSwitchesCard())
+
+    // 2. 通知监听白名单
+    val notifWhitelistCard = createCard("通知监听白名单（默认含 Gemini）")
+    notificationWhitelistSummaryView = createInfoLine().apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(Palette.TEXT_MUTED)
+    }
+    notificationWhitelistListView = createMonospaceInfoLine()
+    notificationWhitelistInput = createStyledInput(
+        hintText = "输入应用包名（如 com.example.app）",
+        singleLine = true,
+    )
+    val whitelistBtnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(8), 0, 0)
+    }
+    val addWhitelistBtn = createPrimaryButton("添加") {
+        onAddNotificationWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val removeWhitelistBtn = createSecondaryButton("移除") {
+        onRemoveNotificationWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val resetWhitelistBtn = createSecondaryButton("恢复默认") {
+        onResetNotificationWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    whitelistBtnRow.addView(addWhitelistBtn)
+    whitelistBtnRow.addView(removeWhitelistBtn)
+    whitelistBtnRow.addView(resetWhitelistBtn)
+
+    notifWhitelistCard.addView(notificationWhitelistSummaryView)
+    notifWhitelistCard.addView(notificationWhitelistListView)
+    notifWhitelistCard.addView(notificationWhitelistInput)
+    notifWhitelistCard.addView(whitelistBtnRow)
+    container.addView(notifWhitelistCard)
+
+    // 3. 敏感确认低风险白名单
+    val lowRiskCard = createCard("低风险免弹窗白名单（默认含 Gemini/计算器/便签）")
+    lowRiskWhitelistSummaryView = createInfoLine().apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(Palette.TEXT_MUTED)
+    }
+    lowRiskWhitelistListView = createMonospaceInfoLine()
+    lowRiskWhitelistInput = createStyledInput(
+        hintText = "输入低风险应用包名（黑名单永不豁免）",
+        singleLine = true,
+    )
+    val lowRiskBtnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(8), 0, 0)
+    }
+    val addLowRiskBtn = createPrimaryButton("添加") {
+        onAddLowRiskWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val removeLowRiskBtn = createSecondaryButton("移除") {
+        onRemoveLowRiskWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val resetLowRiskBtn = createSecondaryButton("恢复默认") {
+        onResetLowRiskWhitelistClicked()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    lowRiskBtnRow.addView(addLowRiskBtn)
+    lowRiskBtnRow.addView(removeLowRiskBtn)
+    lowRiskBtnRow.addView(resetLowRiskBtn)
+    val clearSessionsBtn = createDangerOutlineButton("清除当前全部会话级免弹授权") {
+        onClearSensitiveSessionsClicked()
+    }
+
+    lowRiskCard.addView(lowRiskWhitelistSummaryView)
+    lowRiskCard.addView(lowRiskWhitelistListView)
+    lowRiskCard.addView(lowRiskWhitelistInput)
+    lowRiskCard.addView(lowRiskBtnRow)
+    lowRiskCard.addView(clearSessionsBtn)
+    container.addView(lowRiskCard)
+
+    return container
+}
+
+internal fun MainActivity.buildPairingTab(): LinearLayout {
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+
+    // 1. 本机公钥卡片
+    val keyCard = createCard("本机公钥（Android Keystore）")
+    phoneKeyStorageView = createInfoLine().apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(Palette.BRAND_DARK)
+        setTypeface(null, Typeface.BOLD)
+    }
+    phoneSignPubKeyView = createMonospaceInfoLine()
+    phoneEcdhPubKeyView = createMonospaceInfoLine()
+
+    val copyJsonBtn = createPrimaryButton("复制配对公钥 JSON（SPKI Base64）") {
+        copyPhoneKeysJsonToClipboard()
+    }
+    val pemRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(8), 0, 0)
+    }
+    val copySignPemBtn = createSecondaryButton("复制签名 PEM") {
+        copyTextToClipboard("phone_sign_pubkey_pem", cachedSignPubPem, "已复制手机签名公钥 (PEM)")
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        }
+    }
+    val copyEcdhPemBtn = createSecondaryButton("复制协商 PEM") {
+        copyTextToClipboard("phone_ecdh_pubkey_pem", cachedEcdhPubPem, "已复制手机协商公钥 (PEM)")
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    pemRow.addView(copySignPemBtn)
+    pemRow.addView(copyEcdhPemBtn)
+
+    keyCard.addView(phoneKeyStorageView)
+    keyCard.addView(phoneSignPubKeyView)
+    keyCard.addView(phoneEcdhPubKeyView)
+    keyCard.addView(copyJsonBtn)
+    keyCard.addView(pemRow)
+    container.addView(keyCard)
+
+    // 2. 配对配置导入卡片
+    val pairingCard = createCard("配对配置导入（保存后自动建立 WSS 连接）")
+    pairingJsonInput = createStyledInput(
+        hintText = """粘贴配对 JSON（支持可选 brain_ecdh_pubkey、sender_id/brain_id、tls_ca_pem）：
+{"relay_url":"wss://relay.example.com:8443/v1/ws","device_id":"YOUR_DEVICE_ID","device_token":"<token>","brain_sign_pubkey":"<P256_SPKI_B64>"}""",
+        singleLine = false,
+    ).apply {
+        minLines = 5
+        maxLines = 9
+        gravity = Gravity.TOP or Gravity.START
+        typeface = Typeface.MONOSPACE
+    }
+    pairingFeedbackView = TextView(this).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTextColor(Palette.TEXT_BODY)
+        setPadding(dp(2), dp(8), dp(2), dp(8))
+    }
+    val pairingBtnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    val importBtn = createPrimaryButton("校验保存并连接") {
+        importPairingConfig()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
+        }
+    }
+    val clearBtn = createDangerOutlineButton("清除配对并断开") {
+        clearPairingConfig()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+    }
+    pairingBtnRow.addView(importBtn)
+    pairingBtnRow.addView(clearBtn)
+
+    pairingCard.addView(pairingJsonInput)
+    pairingCard.addView(pairingFeedbackView)
+    pairingCard.addView(pairingBtnRow)
+    container.addView(pairingCard)
+
+    return container
+}
+
+internal fun MainActivity.buildAuditTab(): LinearLayout {
+    val container = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+
+    val auditCard = createCard("本地哈希链审计日志（最近 20 条）")
+    auditSummaryView = TextView(this).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(Palette.TEXT_BODY)
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 10)
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+    }
+    val auditBtnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(10), 0, dp(10))
+    }
+    val refreshAuditBtn = createSecondaryButton("刷新") {
+        refreshAuditSection()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.75f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val verifyChainBtn = createPrimaryButton("校验链完整性") {
+        verifyAuditChain()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+            marginEnd = dp(6)
+        }
+    }
+    val copyJsonlBtn = createSecondaryButton("复制 JSONL") {
+        copyAuditJsonlToClipboard()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f)
+    }
+    auditBtnRow.addView(refreshAuditBtn)
+    auditBtnRow.addView(verifyChainBtn)
+    auditBtnRow.addView(copyJsonlBtn)
+
+    auditListContainer = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+    }
+    auditCard.addView(auditSummaryView)
+    auditCard.addView(auditBtnRow)
+    auditCard.addView(auditListContainer)
+    container.addView(auditCard)
+
+    return container
+}

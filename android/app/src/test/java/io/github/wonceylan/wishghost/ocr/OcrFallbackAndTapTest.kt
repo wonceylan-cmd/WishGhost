@@ -546,6 +546,10 @@ class OcrFallbackAndTapTest {
                 capturedArgs.add(Triple(displayId, maxWidth, quality))
                 return frameToReturn
             }
+            override fun dumpDisplayTreeViaUiAutomation(displayId: Int, maxNodes: Int, timeoutMs: Int): String =
+                """{"display_id":$displayId,"ok":false,"error_code":"ERR_ACTION_FAILED","diagnostic":"stub"}"""
+            override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
+                """{"ok":true,"woken":true,"method":"stub"}"""
             override fun queryAppOps(packageName: String?, hours: Int): String = "{}"
             override fun queryBatteryStats(packageName: String?, topN: Int): String = "{}"
             override fun listDisplayTasks(displayId: Int): String =
@@ -599,6 +603,7 @@ class OcrFallbackAndTapTest {
                 allowFocusBounce: Boolean,
                 bounceOnImeInputHidden: Boolean,
             ): String = """{"virtual_display_id":$virtualDisplayId,"attempted":false,"recovered":false,"skipped_reason":"mock"}"""
+            override fun getActiveDisplayIds(): IntArray = IntArray(0)
         }
 
         val bridge = ShizukuServiceBridge(

@@ -13,6 +13,12 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- 第三阶段签名自更新：提交 PackageInstaller 会话（始终弹系统确认由用户点击） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 可选 Dhizuku Device Owner 增强通道权限（未安装/未激活/未授权时完全静默降级） -->
+    <uses-permission android:name="com.rosan.dhizuku.permission.API" />
+
+    <queries>
+        <package android:name="com.rosan.dhizuku" />
+    </queries>
 
     <!--
         安全基线说明：

@@ -245,9 +245,8 @@ internal object CoordTapCoordinator {
                 }
             }
 
-            val hardBlocked = hitNode.password ||
-                hitNode.redacted ||
-                OperationSafetyGuard.isSensitiveTargetNode(
+            val hardBlocked = hitNode.redacted ||
+                OperationSafetyGuard.isSensitiveTargetNodeBlocked(
                     isPassword = hitNode.password,
                     viewIdResourceName = hitNode.viewId,
                     className = hitNode.className,
@@ -282,6 +281,9 @@ internal object CoordTapCoordinator {
                         activityClassName = payload.activityClassName,
                         pageTitle = pageTitle,
                         textCandidates = listOf(hitNode.text, hitNode.contentDescription),
+                        nodeIsPassword = hitNode.password,
+                        nodeViewIdResourceName = hitNode.viewId,
+                        nodeClassName = hitNode.className,
                     )
                 ) {
                     is ConfirmationGateDecision.Rejected -> {
@@ -348,8 +350,8 @@ internal object CoordTapCoordinator {
         payload: UiTreePayload,
         node: UiNodeSnapshot,
     ): Boolean {
-        if (node.password || node.redacted) return true
-        if (OperationSafetyGuard.isSensitiveTargetNode(
+        if (node.redacted) return true
+        if (OperationSafetyGuard.isSensitiveTargetNodeBlocked(
                 isPassword = node.password,
                 viewIdResourceName = node.viewId,
                 className = node.className,

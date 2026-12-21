@@ -4,3 +4,4 @@
 -keep class io.github.wonceylan.wishghost.audit.AuditEntry { *; }
 -keep class io.github.wonceylan.wishghost.service.UiNodeSnapshot { *; }
 -keep class io.github.wonceylan.wishghost.shizuku.** { *; }
+-keep class io.github.wonceylan.wishghost.dhizuku.** { *; }

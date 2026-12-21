@@ -13,7 +13,7 @@ Do the work yourself; only stop for the human checkpoints marked
 2. **WishGhost APK** (Android 10+ phone): accessibility + Shizuku +
    virtual second display. Download the latest signed APK from
    GitHub Releases — do not build from source unless the human asks.
-3. **Brain client / MCP server** (on your machine): 32 MCP tools.
+3. **Brain client / MCP server** (on your machine): 38 MCP tools.
    Docs: `mcp-server/README.md`, pairing: `docs/pairing.md`.
 
 ## Before you start, ask the human
@@ -57,7 +57,7 @@ Do the work yourself; only stop for the human checkpoints marked
    `python phone.py checkup`. Expected: `device.status` returns
    battery level, connection `CONNECTED`, Shizuku `ready`.
 6. Register the MCP server (`mcp-server/README.md`) in your agent
-   runtime if you support MCP. Expected: 32 tools listed.
+   runtime if you support MCP. Expected: 38 tools listed.
 7. Smoke test, in this order, and report each result to the human:
    `device.status` → create a virtual display → launch the
    calculator on it → read its UI tree → destroy the display.

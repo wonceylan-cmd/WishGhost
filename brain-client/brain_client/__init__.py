@@ -9,11 +9,13 @@ from .checkup import (
     run_checkup,
 )
 from .client import (
+    ALLOWED_DEVICE_WAKE_METHODS,
     BrainClient,
     DeviceEvent,
     PendingTask,
     TaskResult,
     UiTreeSnapshotSummary,
+    build_device_wake_params,
     build_handoff_resume_params,
     build_program_delete_params,
     build_program_run_params,
@@ -82,6 +84,7 @@ from .policy import (
 )
 
 __all__ = [
+    "ALLOWED_DEVICE_WAKE_METHODS",
     "ALLOWED_EVENT_MSG_TYPES",
     "ActionNotAllowedError",
     "BrainClient",
@@ -127,6 +130,7 @@ __all__ = [
     "VIRTUAL_DISPLAY_ACTIONS",
     "build_aad",
     "build_android_pairing_payload",
+    "build_device_wake_params",
     "build_envelope",
     "build_handoff_resume_params",
     "build_pairing_template",
