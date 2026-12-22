@@ -23,7 +23,7 @@
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
 
-## What is WishGhost
+## 📖 What is WishGhost
 
 **WishGhost is a safety-first execution layer on your Android phone.** Hand a task to any AI agent and it opens apps, reads screens, taps and types on a virtual second display in the background — research, forms, moving content across apps — while you keep chatting, scrolling and typing on your main screen. Your keyboard is never stolen, and work continues with the screen off.
 
@@ -55,7 +55,7 @@ Any MCP-capable agent can dispatch tasks; no model lock-in. The blind relay forw
 </tr>
 </table>
 
-## Interface at a glance
+## 📱 Interface at a glance
 
 
 <p align="center">
@@ -67,7 +67,7 @@ Any MCP-capable agent can dispatch tasks; no model lock-in. The blind relay forw
 <p align="center"><sub>Connected or stopped, at a glance · Five keys, locked by default · Every step leaves a trace. Demo configuration; account, network and key details are redacted.</sub></p>
 
 
-## Download and get started
+## 📲 Download and get started
 
 **You need:**
 
@@ -93,7 +93,7 @@ Setup and daily use: [usage guide](docs/usage.md). Every release ships notes lis
 > [!NOTE]
 > The project iterates fast. Dangerous-permission switches are all off by default; the agent can only do a category you have flipped on, and flipping back restores the block instantly.
 
-## What it can do
+## ✨ What it can do
 
 
 | What you want | How WishGhost does it |
@@ -105,7 +105,15 @@ Setup and daily use: [usage guide](docs/usage.md). Every release ships notes lis
 | Hard-to-read apps | UI tree, fallback channel, OCR — tiered, with honest errors |
 | No PC | End-to-end encrypted via your own blind relay, which sees ciphertext only |
 
-## Safety boundary and architecture
+## 🏗️ Architecture and how it runs
+
+<p align="center">
+  <img src="docs/assets/architecture.en.svg" width="100%" alt="Architecture: an external agent sends encrypted commands through a blind relay, the phone decides locally, apps run on a virtual display">
+</p>
+
+The brain stays outside, the keys stay on the phone, the work happens on the second screen. The relay sees ciphertext only, policy is decided locally, and every step lands in the hash-chained audit log.
+
+## 🛡️ Safety boundary
 
 
 ![Safety boundary](docs/assets/safety-boundary.en.svg)
@@ -122,7 +130,7 @@ The agent's brain can live anywhere. The phone dials out to your blind relay, wh
 Payments, banking and wallets sit under the "payments & passwords/codes" switch: blocked by default, allowed only if you flip that switch by hand on the phone. The agent cannot flip it.
 
 
-## Before you automate
+## ⚠️ Before you automate
 
 > [!CAUTION]
 > Automated operation may violate some apps' terms of service and can put accounts at risk. Think before dispatching, and do not tap through confirmation dialogs blindly.
@@ -131,7 +139,7 @@ Payments, banking and wallets sit under the "payments & passwords/codes" switch:
 - **Honest failures**: if the UI tree, fallback channel and OCR all fail, WishGhost reports an error instead of guessing from a black frame.
 - **Known limits**: screen-off wake-up `device.wake` is not yet verified on MIUI / HyperOS hardware; default-quality screenshots can exceed the response envelope — lower the quality if that happens.
 
-## Capabilities, in detail
+## 🔍 Capabilities, in detail
 
 <details>
 <summary>Virtual display, tree reading, wake-up and lifecycle, piece by piece</summary>
@@ -168,7 +176,7 @@ Notifications, UI changes and task completion arrive as events. The agent waits 
 
 </details>
 
-## Architecture deep dive
+## 🧱 Architecture deep dive
 
 <details>
 <summary>Blind relay, four tiers, permission switches and auditing</summary>
@@ -210,7 +218,7 @@ With Dhizuku present, WishGhost can silently overwrite-install, freeze/hide apps
 
 </details>
 
-## How it compares
+## ⚖️ How it compares
 
 <details>
 <summary>Expand comparison</summary>
@@ -226,7 +234,7 @@ With Dhizuku present, WishGhost can silently overwrite-install, freeze/hide apps
 
 </details>
 
-## FAQ
+## ❓ FAQ
 
 - **Root required?** No. Accessibility plus Shizuku is enough; root-started Shizuku is also supported.
 - **iOS?** No — virtual displays, Shizuku and AppOps auditing are Android-only.
