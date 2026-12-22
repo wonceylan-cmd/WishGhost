@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1240" height="700" viewBox="0 0 1240 700" font-family="'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif">
+<rect width="1240" height="700" rx="24" fill="#1A120F"/>
+<text x="620" y="44" text-anchor="middle" font-size="21" fill="#D99A4E">加密指令 → 执行结果</text>
+<rect x="32" y="72" width="278" height="430" rx="18" fill="#241812" stroke="#6E2F22" stroke-width="2"/>
+<text x="54" y="116" font-size="27" font-weight="bold" fill="#EDE3D3">外部智能体</text>
+<text x="54" y="148" font-size="17" fill="#C9B8A3">Muse / Gemini / MCP 大脑</text>
+<rect x="50" y="172" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="68" y="210" font-size="21" font-weight="bold" fill="#EDE3D3">派活与推理</text>
+<text x="68" y="240" font-size="16" fill="#C9B8A3">大脑在外面，换谁都行</text>
+<rect x="50" y="316" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="68" y="354" font-size="21" font-weight="bold" fill="#EDE3D3">签名指令</text>
+<text x="68" y="384" font-size="16" fill="#C9B8A3">无签名不执行</text>
+<text x="324" y="287" text-anchor="middle" font-size="26" fill="#D99A4E">→</text>
+<rect x="334" y="72" width="278" height="430" rx="18" fill="#241812" stroke="#6E2F22" stroke-width="2"/>
+<text x="356" y="116" font-size="27" font-weight="bold" fill="#EDE3D3">盲中继</text>
+<text x="356" y="148" font-size="17" fill="#C9B8A3">你自建的小服务器</text>
+<rect x="352" y="172" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="370" y="210" font-size="21" font-weight="bold" fill="#EDE3D3">只转发密文</text>
+<text x="370" y="240" font-size="16" fill="#C9B8A3">端到端加密，看不见内容</text>
+<rect x="352" y="316" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="370" y="354" font-size="21" font-weight="bold" fill="#EDE3D3">零入站监听</text>
+<text x="370" y="384" font-size="16" fill="#C9B8A3">手机主动外连</text>
+<text x="626" y="287" text-anchor="middle" font-size="26" fill="#D99A4E">→</text>
+<rect x="636" y="72" width="278" height="430" rx="18" fill="#241812" stroke="#D99A4E" stroke-width="2"/>
+<text x="658" y="116" font-size="27" font-weight="bold" fill="#EDE3D3">手机 · WishGhost</text>
+<text x="658" y="148" font-size="17" fill="#C9B8A3">本地判定，本地把关</text>
+<rect x="654" y="172" width="242" height="92" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="672" y="210" font-size="21" font-weight="bold" fill="#EDE3D3">策略四档</text>
+<text x="672" y="240" font-size="16" fill="#C9B8A3">放行 / 确认 / 交接 / 硬拒绝</text>
+<rect x="654" y="280" width="242" height="92" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="672" y="318" font-size="21" font-weight="bold" fill="#EDE3D3">五类危险权限开关</text>
+<text x="672" y="348" font-size="16" fill="#C9B8A3">默认全关，只能手拨</text>
+<rect x="654" y="388" width="242" height="92" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="672" y="426" font-size="21" font-weight="bold" fill="#EDE3D3">审计哈希链</text>
+<text x="672" y="456" font-size="16" fill="#C9B8A3">每一步本地留痕</text>
+<text x="928" y="287" text-anchor="middle" font-size="26" fill="#D99A4E">→</text>
+<rect x="938" y="72" width="278" height="430" rx="18" fill="#241812" stroke="#6E2F22" stroke-width="2"/>
+<text x="960" y="116" font-size="27" font-weight="bold" fill="#EDE3D3">虚拟副屏</text>
+<text x="960" y="148" font-size="17" fill="#C9B8A3">后台运行</text>
+<rect x="956" y="172" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="974" y="210" font-size="21" font-weight="bold" fill="#EDE3D3">App 在副屏干活</text>
+<text x="974" y="240" font-size="16" fill="#C9B8A3">读界面树、点按、输入</text>
+<rect x="956" y="316" width="242" height="128" rx="12" fill="#2E1F16" stroke="#4A3222"/>
+<text x="974" y="354" font-size="21" font-weight="bold" fill="#EDE3D3">主屏不受影响</text>
+<text x="974" y="384" font-size="16" fill="#C9B8A3">你照常聊天刷视频</text>
+<line x1="32" y1="538" x2="214" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="32" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">结构化读树</text>
+<text x="32" y="600" font-size="14" fill="#C9B8A3">不靠截图猜</text>
+<line x1="230" y1="538" x2="412" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="230" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">后台执行</text>
+<text x="230" y="600" font-size="14" fill="#C9B8A3">不占主屏</text>
+<line x1="428" y1="538" x2="610" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="428" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">本地硬拦截</text>
+<text x="428" y="600" font-size="14" fill="#C9B8A3">付款密码默认拒</text>
+<line x1="626" y1="538" x2="808" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="626" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">人在回路</text>
+<text x="626" y="600" font-size="14" fill="#C9B8A3">确认与接管</text>
+<line x1="824" y1="538" x2="1006" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="824" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">大脑可替换</text>
+<text x="824" y="600" font-size="14" fill="#C9B8A3">不绑模型</text>
+<line x1="1022" y1="538" x2="1204" y2="538" stroke="#D99A4E" stroke-width="3"/>
+<text x="1022" y="572" font-size="19" font-weight="bold" fill="#EDE3D3">审计可验证</text>
+<text x="1022" y="600" font-size="14" fill="#C9B8A3">哈希链留痕</text>
+</svg>
