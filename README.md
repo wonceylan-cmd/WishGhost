@@ -4,51 +4,132 @@
 
 <h1 align="center">WishGhost</h1>
 
-<p align="center"><strong>You keep your screen. The ghost gets its own.</strong></p>
+<h3 align="center">You keep your screen. The ghost gets its own.</h3>
+
+<p align="center">An agent works your apps in the background. The keys to risky permissions stay in your hand.</p>
 
 <p align="center">
-  An AI agent runs your Android apps on a virtual second display while you carry on as usual.<br>
-  E2E-encrypted blind relay · No PC, ADB or VPN · Risky permissions are switched on by hand, on the phone only
+  <a href="https://github.com/wonceylan-cmd/WishGhost/releases/latest"><img src="https://img.shields.io/github/v/release/wonceylan-cmd/wishghost?include_prereleases&label=Download%20APK&style=for-the-badge&logo=android&logoColor=white&color=6E2F22" alt="Download APK" height="40"></a>
 </p>
 
+<p align="center"><sub>Android 11+ · No root · Bring a small VPS for the blind relay · Bring an MCP-capable agent · <a href="https://github.com/wonceylan-cmd/WishGhost/releases">All releases</a> · <a href="CHANGELOG.md">Changelog</a></sub></p>
+
 <p align="center">
-  <a href="https://github.com/wonceylan-cmd/WishGhost/releases"><img src="https://img.shields.io/github/v/release/wonceylan-cmd/wishghost?style=flat-square&label=release&color=6E2F22" alt="Release"></a>
   <a href="https://github.com/wonceylan-cmd/WishGhost/actions"><img src="https://img.shields.io/github/actions/workflow/status/wonceylan-cmd/wishghost/ci.yml?style=flat-square&label=CI&color=6E2F22" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/wonceylan-cmd/wishghost?style=flat-square&color=6E2F22" alt="License"></a>
+  <img src="https://img.shields.io/badge/Android-11%2B-6E2F22?style=flat-square" alt="Android 11+">
 </p>
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
 
-## Quick start
 
-Don't want to read docs? Send this to your AI agent and let it install WishGhost for you:
+## What is WishGhost
+
+**WishGhost is a safety-first execution layer on your Android phone.** Hand a task to any AI agent and it opens apps, reads screens, taps and types on a virtual second display in the background — research, forms, moving content across apps — while you keep chatting, scrolling and typing on your main screen. Your keyboard is never stolen, and work continues with the screen off.
+
+Unlike agents that pack the whole brain into the phone, WishGhost binds no model and burns no API quota as a brain: the brain lives outside and is replaceable. The phone executes and guards. Commands arrive end-to-end encrypted through your own blind relay, which sees ciphertext only. Payments, banking, passwords and verification codes are blocked on-device by default; only a switch you flip by hand, on the phone, lets them through.
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### Works on its own screen
+
+Tasks run on a system-level virtual second display — not an overlay, not mirroring. Your foreground app and keyboard are untouched, screen-off included.
+
+</td>
+<td width="33%" valign="top">
+
+### Safety decided on-device
+
+Four policy tiers plus 5 dangerous-permission switches, all off by default, flippable only by hand on the phone. The agent cannot flip them remotely.
+
+</td>
+<td width="33%" valign="top">
+
+### Bring any brain
+
+Any MCP-capable agent can dispatch tasks; no model lock-in. The blind relay forwards ciphertext only — no PC left on, no cable.
+
+</td>
+</tr>
+</table>
+
+## Interface at a glance
+
+
+<p align="center">
+  <img src="docs/assets/shots/overview.jpg" width="260" alt="Overview: connected or stopped, at a glance">&nbsp;
+  <img src="docs/assets/shots/permissions.jpg" width="260" alt="Five risky-permission switches: five keys, locked by default">&nbsp;
+  <img src="docs/assets/shots/audit.jpg" width="260" alt="Local hash-chain audit log: every step leaves a trace">
+</p>
+
+<p align="center"><sub>Connected or stopped, at a glance · Five keys, locked by default · Every step leaves a trace. Demo configuration; account, network and key details are redacted.</sub></p>
+
+
+## Download and get started
+
+**You need:**
+
+- An Android 11+ phone, no root required; accessibility service enabled and Shizuku installed (root-started Shizuku is supported too).
+- A small server the phone can reach, running the blind relay. It forwards ciphertext only and stores none of your data.
+- An MCP-capable AI agent to dispatch tasks.
+
+| Step | What to do |
+| :---: | :--- |
+| **1** | Download the latest APK from [Releases](https://github.com/wonceylan-cmd/WishGhost/releases/latest) and install it |
+| **2** | Run the blind relay per the [relay guide](docs/relay.md), then pair the phone per the [pairing guide](docs/pairing.md) |
+| **3** | Enable accessibility, Shizuku and notification access, register the MCP server with your agent, and dispatch your first task |
+
+Rather not read docs? Send this to your AI agent and it will install WishGhost itself:
 
 ```text
-Search GitHub for wonceylan-cmd/wishghost, read the AGENTS.md in the repo root,
-and install WishGhost for me step by step. Ask me only at the human checkpoints it marks.
+Search GitHub for wonceylan-cmd/wishghost, read AGENTS.md at the repo root,
+and walk me through installing WishGhost. Ask me only at its marked human checkpoints.
 ```
 
-Or manually, in three steps:
+Setup and daily use: [usage guide](docs/usage.md). Every release ships notes listing what was added and fixed: [changelog](CHANGELOG.md).
 
-1. **Deploy the blind relay** on any small VPS. It forwards ciphertext only and cannot read your traffic.
-2. **Install the app and grant access**: accessibility, Shizuku, notification access. The in-app checkup shows what is missing.
-3. **Pair and delegate**: generate the pairing payload, register the MCP server with your agent, send the first task.
+> [!NOTE]
+> The project iterates fast. Dangerous-permission switches are all off by default; the agent can only do a category you have flipped on, and flipping back restores the block instantly.
 
-Details: [relay setup](docs/relay.md) · [pairing](docs/pairing.md) · [after-install guide](docs/usage.md).
+## What it can do
 
-## What it does for you
 
-- **Background errands**: look things up, fill forms, move content between apps — on the second display, without stealing your screen or keyboard, even with the screen off.
-- **Watch and report**: notifications and UI changes arrive as events, so the agent doesn't burn quota polling screenshots.
-- **Privacy audit**: see which apps touched location, contacts or clipboard in the background, and what they cost in battery.
-
-It reads the UI tree first, falls back to a second channel for apps that hide their windows, and uses screenshot OCR as the last resort. Trees are compressed and pruned by default, so responses stay small and fast.
+| What you want | How WishGhost does it |
+| --- | --- |
+| Keep using your phone | Works on a virtual second display; no main-screen or keyboard takeover, works screen-off |
+| Background errands | Research, forms, moving content across apps — done on the second display |
+| Only bother me when it matters | Notification and UI changes pushed as events, no screenshot polling |
+| See who is snooping | AppOps history of background sensitive-permission access, battery included |
+| Hard-to-read apps | UI tree, fallback channel, OCR — tiered, with honest errors |
+| No PC | End-to-end encrypted via your own blind relay, which sees ciphertext only |
 
 ## Safety boundary and architecture
+
 
 ![Safety boundary](docs/assets/safety-boundary.en.svg)
 
 The agent's brain can live anywhere. The phone dials out to your blind relay, which sees ciphertext only. Every dangerous decision is made on the phone: four local tiers — allow, confirm, hand off to you, hard refusal — plus 5 dangerous-permission switches, all off by default, flippable only by hand on the device, never remotely. 333 unit tests and CI guard this line on every change.
+
+| Tier | Meaning | Example |
+| --- | --- | --- |
+| Allow | Everyday actions run directly | Open apps, scroll, read UI |
+| Confirm | A dialog on the phone; proceeds only if you tap | Sending, deleting |
+| Hand off | The agent stops and leaves it to you | Developer options, SIM management (switch off) |
+| Hard refusal | Never runs, no switch opens it | Emergency calls, uninstalling protected apps, sideloading unknown APKs |
+
+Payments, banking and wallets sit under the "payments & passwords/codes" switch: blocked by default, allowed only if you flip that switch by hand on the phone. The agent cannot flip it.
+
+
+## Before you automate
+
+> [!CAUTION]
+> Automated operation may violate some apps' terms of service and can put accounts at risk. Think before dispatching, and do not tap through confirmation dialogs blindly.
+
+- **Mind the switches**: a flipped dangerous-permission switch stays on. Its state is visible on the permissions page; flip it back when done.
+- **Honest failures**: if the UI tree, fallback channel and OCR all fail, WishGhost reports an error instead of guessing from a black frame.
+- **Known limits**: screen-off wake-up `device.wake` is not yet verified on MIUI / HyperOS hardware; default-quality screenshots can exceed the response envelope — lower the quality if that happens.
 
 ## Capabilities, in detail
 
@@ -149,8 +230,8 @@ With Dhizuku present, WishGhost can silently overwrite-install, freeze/hide apps
 
 - **Root required?** No. Accessibility plus Shizuku is enough; root-started Shizuku is also supported.
 - **iOS?** No — virtual displays, Shizuku and AppOps auditing are Android-only.
-- **Will it touch my banking apps?** No. Payments, banking and wallets are hard refusals the agent cannot override, unless you flip the matching switch on the phone yourself.
-- **Battery?** About 0.58% per day measured under heavy testing; it sleeps when idle.
+- **Will it touch my banking apps?** Payments, banking and wallets are blocked by default. They are allowed only if you flip the "payments & passwords/codes" switch by hand on the phone; the agent cannot flip it.
+- **Battery?** About 0.58% per day measured on one device under heavy testing (not a guarantee; varies by device and workload); it sleeps when idle.
 - **Do I need a server?** The relay needs somewhere your phone can reach; a small VPS is plenty. It forwards ciphertext and stores none of your data.
 - **Which agents work?** Anything that speaks MCP can register and delegate. WishGhost is not tied to one model vendor.
 - **An app's UI cannot be read?** The UiAutomation fallback kicks in, then screenshot OCR. If all three fail, you get an explicit error, never a fake success.

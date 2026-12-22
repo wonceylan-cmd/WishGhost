@@ -2,24 +2,84 @@
   <img src="docs/assets/banner.png" alt="WishGhost" width="100%">
 </p>
 
-<h1 align="center">WishGhost</h1>
+<h1 align="center">WishGhost · 许愿鬼</h1>
 
-<p align="center"><strong>你用主屏，鬼用副屏。</strong></p>
+<h3 align="center">你用主屏，鬼用副屏。</h3>
+
+<p align="center">智能体在后台替你操作 App，危险权限的钥匙在你手里。</p>
 
 <p align="center">
-  AI 智能体在安卓虚拟第二屏上替你操作 App，你的手机照常用。<br>
-  端到端加密盲中继 · 无需电脑 / ADB / VPN · 危险权限只能在手机上手动开启
+  <a href="https://github.com/wonceylan-cmd/WishGhost/releases/latest"><img src="https://img.shields.io/github/v/release/wonceylan-cmd/wishghost?include_prereleases&label=%E4%B8%8B%E8%BD%BD%20APK&style=for-the-badge&logo=android&logoColor=white&color=6E2F22" alt="下载 APK" height="40"></a>
 </p>
 
+<p align="center"><sub>安卓 11 及以上 · 无需 root · 需自备一台小 VPS 跑盲中继 · 需支持 MCP 的智能体派活 · <a href="https://github.com/wonceylan-cmd/WishGhost/releases">全部版本</a> · <a href="CHANGELOG.md">更新日志</a></sub></p>
+
 <p align="center">
-  <a href="https://github.com/wonceylan-cmd/WishGhost/releases"><img src="https://img.shields.io/github/v/release/wonceylan-cmd/wishghost?style=flat-square&label=release&color=6E2F22" alt="Release"></a>
   <a href="https://github.com/wonceylan-cmd/WishGhost/actions"><img src="https://img.shields.io/github/actions/workflow/status/wonceylan-cmd/wishghost/ci.yml?style=flat-square&label=CI&color=6E2F22" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/wonceylan-cmd/wishghost?style=flat-square&color=6E2F22" alt="License"></a>
+  <img src="https://img.shields.io/badge/Android-11%2B-6E2F22?style=flat-square" alt="Android 11+">
 </p>
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 
-## 快速开始
+
+## 项目介绍
+
+**WishGhost（许愿鬼）是装在安卓手机上的安全执行层。** 你把活派给任意 AI 智能体，它在手机的虚拟第二屏上后台打开 App、读界面、点按输入，替你查资料、填表、跨应用搬内容；你主屏照常聊天、刷视频、打字，键盘不会被抢，息屏也能继续。
+
+和「把完整智能体塞进手机」不同，许愿鬼不绑模型、不烧你的 API 额度做大脑——大脑在外面，换谁都行；手机这边只做执行和把关：指令经你自建的盲中继端到端加密送达，中继只见密文；付款、银行、密码、验证码默认在设备端硬拦截，只有你本人在手机上亲手拨开开关才放行。
+
+<table>
+<tr>
+<td width="33%" valign="top">
+
+### 副屏干活，不打扰你
+
+任务跑在系统级虚拟第二屏，不是悬浮窗也不是投屏。主屏前台和键盘不受影响，息屏照常执行。
+
+</td>
+<td width="33%" valign="top">
+
+### 安全判定在手机本地
+
+四档策略加 5 类危险权限开关，默认全关，只能在手机上手动拨。智能体说了不算，远程拨不动开关。
+
+</td>
+<td width="33%" valign="top">
+
+### 大脑可替换
+
+任何支持 MCP 的智能体都能派活，不绑定某一家模型。盲中继只转发密文，不用电脑常开、不用数据线。
+
+</td>
+</tr>
+</table>
+
+## 界面速览
+
+
+<p align="center">
+  <img src="docs/assets/shots/overview.jpg" width="260" alt="总览：能连能停，一眼看清">&nbsp;
+  <img src="docs/assets/shots/permissions.jpg" width="260" alt="危险权限五类开关：五把钥匙，默认全锁">&nbsp;
+  <img src="docs/assets/shots/audit.jpg" width="260" alt="本地哈希链审计日志：每一步都留痕">
+</p>
+
+<p align="center"><sub>能连能停，一眼看清 · 五把钥匙，默认全锁 · 每一步都留痕。以上为演示配置，账号、网络与密钥信息已打码。</sub></p>
+
+
+## 下载与上手
+
+**准备：**
+
+- 一部安卓 11 及以上的手机，无需 root；需要打开无障碍服务，并装好 Shizuku（root 启动 Shizuku 也已支持）。
+- 一台能被手机连上的小服务器跑盲中继，它只转发密文，不存你的数据。
+- 一个支持 MCP（模型上下文协议）的 AI 智能体来派活。
+
+| 步骤 | 操作 |
+| :---: | :--- |
+| **1** | 前往 [Releases](https://github.com/wonceylan-cmd/WishGhost/releases/latest) 下载最新 APK 并安装 |
+| **2** | 按 [中继部署](docs/relay.md) 在小服务器上跑起盲中继，再按 [配对](docs/pairing.md) 把手机连上 |
+| **3** | 打开无障碍、Shizuku 与通知访问，把 MCP 服务注册给你的智能体，第一条活就可以派了 |
 
 不想读文档？把这句发给你的 AI 智能体，它会自己装：
 
@@ -28,27 +88,48 @@
 一步步帮我装好 WishGhost。只在它标明的人工检查点问我。
 ```
 
-手动装三步：
+装好之后的设置与用法见 [使用指南](docs/usage.md)。每个正式版都附版本介绍，写清新增与修复，见 [更新日志](CHANGELOG.md)。
 
-1. **部署盲中继**：在一台小服务器上跑仓库里的中继，它只转发密文，看不见内容。
-2. **装 App 并授权**：装上 WishGhost，打开无障碍、Shizuku 与通知访问，体检页会告诉你还缺什么。
-3. **配对并派活**：生成配对信息连上手机，把 MCP（模型上下文协议）服务注册给你的智能体，第一条活就可以派了。
+> [!NOTE]
+> 项目仍在快速迭代。危险权限开关默认全关；拨开哪类，智能体才能做哪类，随时拨回即恢复拦截。
 
-细节见 [中继部署](docs/relay.md) · [配对](docs/pairing.md) · [装好之后怎么设置、怎么用](docs/usage.md)。
+## 能做什么
 
-## 它能替你做什么
 
-- **后台跑腿**：查信息、填表单、跨 App 搬运内容，在副屏上完成，不抢你的主屏和键盘，息屏也能继续。
-- **盯梢汇报**：通知和界面变化以事件推送，不用智能体反复轮询截图烧额度。
-- **隐私审计**：查哪些 App 在后台碰过定位、通讯录、剪贴板，耗电也一并看。
-
-读界面优先用界面树，读不到的 App 自动换一条通道兜底，再不行还有截图 OCR（光学字符识别）。界面树默认压缩裁剪，传输体积小、响应快。
+| 你要的 | 许愿鬼怎么做 |
+| --- | --- |
+| 手机照常用 | 虚拟第二屏操作，不抢主屏和键盘，息屏也能继续 |
+| 后台跑腿 | 查资料、填表、跨应用搬内容，在副屏上完成 |
+| 有事再叫你 | 通知和界面变化以事件推送，不用反复轮询截图 |
+| 查谁在偷看 | AppOps 查后台应用最近一次访问敏感权限的时间，耗电一并看 |
+| 难读的应用 | 界面树、备用通道、OCR 逐级兜底，读不到明确报错 |
+| 不用电脑 | 经自建盲中继端到端加密连接，中继只见密文 |
 
 ## 安全边界与架构
+
 
 ![安全边界](docs/assets/safety-boundary.svg)
 
 智能体的大脑可以在任何地方，手机主动外拨连上盲中继，中继只见密文。所有危险判定在手机本地做：四档策略分放行、弹窗确认、交接本人、硬拒绝；5 类危险权限开关默认全关，只能在手机上手动拨，远程永远拨不动。333 个单测与 CI 守着这条线，每次改动自动跑。
+
+| 档位 | 含义 | 例子 |
+| --- | --- | --- |
+| 放行 | 日常操作直接执行 | 打开应用、滚动、读界面 |
+| 弹窗确认 | 手机上弹框，你点了才继续 | 发送、删除等敏感动作 |
+| 交接本人 | 智能体停手，交给你亲自处理 | 开发者选项、SIM 管理（开关关着时） |
+| 硬拒绝 | 永远不执行，开关也放不开 | 紧急呼叫、卸载受保护应用、直装未知来源 APK |
+
+付款、银行、钱包属于 5 类开关里的「付款与密码验证码」：默认拦截，只有你本人在手机上亲手拨开开关才放行，智能体自己拨不动。
+
+
+## 注意事项
+
+> [!CAUTION]
+> 自动化操作可能违反部分 App 的服务条款，存在账号受限风险。派活前先想清楚，敏感动作的确认弹窗不要无脑点过。
+
+- **开关别忘关**：5 类危险权限开关拨开后一直生效，状态在权限页一眼可见；用完拨回。
+- **读不到就报错**：界面树、备用通道、OCR 三条路都失败时明确报错，不会拿黑图或猜测糊弄。
+- **已知限制**：息屏唤醒 `device.wake` 尚未在 MIUI / HyperOS 真机验证；默认质量截图响应可能超过信封上限，降低截图质量即可。
 
 ## 能力细节，展开讲
 
@@ -149,8 +230,8 @@ Shizuku 以 root（最高权限）方式启动时，系统对建屏进程的身�
 
 - **需要 root 吗？** 不需要。无障碍加 Shizuku 就够；root 启动 Shizuku 的设备也已支持。
 - **支持 iPhone 吗？** 不支持。虚拟第二屏、Shizuku 与权限审计都是安卓能力。
-- **会碰我的银行 App 吗？** 不会。付款、银行、钱包默认硬拒绝，智能体改不了；除非你本人在手机上拨开对应开关。
-- **耗电吗？** 重度测试实测约每天 0.58%，闲置自动休眠。
+- **会碰我的银行 App 吗？** 不会。付款、银行、钱包默认拦截，只有你本人在手机上亲手拨开「付款与密码验证码」开关才放行；智能体自己拨不动开关。
+- **耗电吗？** 单机重度测试实测约每天 0.58%（非承诺值，随机型与任务量变化），闲置自动休眠。
 - **必须有服务器吗？** 中继需要一个能被手机连上的落点，一台小 VPS（云服务器）就够；它只转发密文，不存你的数据。
 - **哪些智能体能用？** 任何支持 MCP 的智能体都可以注册进来派活，WishGhost 不绑定某一家模型。
 - **某个 App 读不到界面怎么办？** 自动走 UiAutomation 兜底通道，再不行截图 OCR；三条路都失败会明确报错，不会假装成功。
