@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" font-family="'Segoe UI','Helvetica Neue',Arial,sans-serif">
+  <rect width="1200" height="675" rx="28" fill="#1A120F"/>
+  <rect x="24" y="24" width="1152" height="627" rx="20" fill="none" stroke="#6E2F22" stroke-width="2"/>
+  <text x="64" y="92" font-size="40" font-weight="700" fill="#EDE3D3">Safety boundary</text>
+  <text x="64" y="132" font-size="20" fill="#C9BBA6">Rules run on the phone, not in the prompt. 333 unit tests and CI guard this line.</text>
+  <line x1="64" y1="160" x2="1136" y2="160" stroke="#6E2F22" stroke-width="2"/>
+  <g font-size="20">
+    <text x="64" y="216" font-size="24" font-weight="700" fill="#D99A4E">The AI can reach</text>
+    <text x="64" y="262" fill="#EDE3D3">· Apps on the virtual display</text>
+    <text x="64" y="302" fill="#EDE3D3">· UI tree and screenshot OCR</text>
+    <text x="64" y="342" fill="#EDE3D3">· Low-risk, read-only actions</text>
+    <text x="64" y="382" fill="#EDE3D3">· Send / delete after confirm</text>
+    <text x="64" y="422" fill="#EDE3D3">· Notification and UI events</text>
+
+    <text x="448" y="216" font-size="24" font-weight="700" fill="#D99A4E">The AI cannot reach</text>
+    <text x="448" y="262" fill="#EDE3D3">· Your main screen and keyboard</text>
+    <text x="448" y="302" fill="#EDE3D3">· Payments, banking, wallets</text>
+    <text x="448" y="342" fill="#EDE3D3">· Passwords and OTP codes</text>
+    <text x="448" y="382" fill="#EDE3D3">· Factory reset and data wipes</text>
+    <text x="448" y="422" fill="#EDE3D3">· WishGhost's own settings</text>
+
+    <text x="832" y="216" font-size="24" font-weight="700" fill="#D99A4E">Only in your hands</text>
+    <text x="832" y="262" fill="#EDE3D3">· 5 permission switches</text>
+    <text x="832" y="302" fill="#EDE3D3">· Off by default, flipped locally</text>
+    <text x="832" y="342" fill="#EDE3D3">· Never toggleable remotely</text>
+    <text x="832" y="382" fill="#EDE3D3">· Pairing keys you keep</text>
+    <text x="832" y="422" fill="#EDE3D3">· The relay sees ciphertext only</text>
+  </g>
+  <line x1="416" y1="196" x2="416" y2="452" stroke="#3A2A22" stroke-width="2"/>
+  <line x1="800" y1="196" x2="800" y2="452" stroke="#3A2A22" stroke-width="2"/>
+  <rect x="64" y="492" width="1072" height="112" rx="16" fill="#241813"/>
+  <text x="96" y="540" font-size="22" fill="#EDE3D3">Four local tiers: allow · confirm · hand off to you · hard refusal.</text>
+  <text x="96" y="580" font-size="20" fill="#C9BBA6">Flip a switch and that category opens; flip it back and the block returns. Every bypass is audit-logged locally.</text>
+</svg>

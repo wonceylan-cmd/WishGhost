@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675" font-family="'Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif">
+  <rect width="1200" height="675" rx="28" fill="#1A120F"/>
+  <rect x="24" y="24" width="1152" height="627" rx="20" fill="none" stroke="#6E2F22" stroke-width="2"/>
+  <text x="64" y="92" font-size="40" font-weight="700" fill="#EDE3D3">安全边界</text>
+  <text x="64" y="132" font-size="20" fill="#C9BBA6">规则在手机本地执行，不靠提示词自觉。333 个单测与 CI 守着这条线。</text>
+  <line x1="64" y1="160" x2="1136" y2="160" stroke="#6E2F22" stroke-width="2"/>
+  <!-- three columns -->
+  <g font-size="21">
+    <text x="64" y="216" font-size="24" font-weight="700" fill="#D99A4E">AI 能碰</text>
+    <text x="64" y="262" fill="#EDE3D3">· 虚拟副屏里的应用</text>
+    <text x="64" y="302" fill="#EDE3D3">· 界面树与截图 OCR</text>
+    <text x="64" y="342" fill="#EDE3D3">· 低风险只读操作</text>
+    <text x="64" y="382" fill="#EDE3D3">· 发送 / 删除前先弹窗确认</text>
+    <text x="64" y="422" fill="#EDE3D3">· 通知与界面变化事件</text>
+
+    <text x="448" y="216" font-size="24" font-weight="700" fill="#D99A4E">AI 碰不到</text>
+    <text x="448" y="262" fill="#EDE3D3">· 你的主屏与键盘</text>
+    <text x="448" y="302" fill="#EDE3D3">· 付款、银行与钱包</text>
+    <text x="448" y="342" fill="#EDE3D3">· 密码与验证码读取</text>
+    <text x="448" y="382" fill="#EDE3D3">· 恢复出厂与清数据</text>
+    <text x="448" y="422" fill="#EDE3D3">· WishGhost 自身设置</text>
+
+    <text x="832" y="216" font-size="24" font-weight="700" fill="#D99A4E">只在你手里</text>
+    <text x="832" y="262" fill="#EDE3D3">· 5 类危险权限开关</text>
+    <text x="832" y="302" fill="#EDE3D3">· 默认全关，本地手动拨</text>
+    <text x="832" y="342" fill="#EDE3D3">· 远程与 MCP 永远拨不动</text>
+    <text x="832" y="382" fill="#EDE3D3">· 配对密钥由你生成保管</text>
+    <text x="832" y="422" fill="#EDE3D3">· 中继只见密文，看不见内容</text>
+  </g>
+  <line x1="416" y1="196" x2="416" y2="452" stroke="#3A2A22" stroke-width="2"/>
+  <line x1="800" y1="196" x2="800" y2="452" stroke="#3A2A22" stroke-width="2"/>
+  <rect x="64" y="492" width="1072" height="112" rx="16" fill="#241813"/>
+  <text x="96" y="540" font-size="22" fill="#EDE3D3">四档本地策略：放行 · 弹窗确认 · 交接本人 · 硬拒绝。</text>
+  <text x="96" y="580" font-size="20" fill="#C9BBA6">开关拨开哪类，智能体才能做哪类；关上，立刻恢复拦截。每次绕过都记本地审计。</text>
+</svg>
