@@ -1250,3 +1250,68 @@ func TestEventNotificationEnvelopeQueuedAndDrained(t *testing.T) {
 		t.Fatalf("blind relay modified or reordered mixed event envelopes")
 	}
 }
+
+func TestMirrorEventQueueIsolatedAndDropsOldest(t *testing.T) {
+	relay := NewRelayServer(newTestConfig(), log.New(io.Discard, "", 0))
+	defer relay.Close()
+
+	srv := httptest.NewServer(relay.Handler())
+	defer srv.Close()
+
+	now := time.Now()
+	evUI := makeEnvelopeJSON(t, msgTypeEventUIChanged, "evt-ui-keep-0001", testDeviceID, testBrainID, 1, now)
+	relay.handleDeviceMessage(testDeviceID, evUI)
+
+	// Send 130 mirror chunks (exceeds defaultMaxMirrorEvents=120)
+	for i := 1; i <= 130; i++ {
+		taskID := fmt.Sprintf("evt-mr-cap-%04d", i)
+		ev := makeEnvelopeJSON(t, msgTypeEventMirrorChunk, taskID, testDeviceID, testBrainID, int64(i+1), now)
+		relay.handleDeviceMessage(testDeviceID, ev)
+	}
+
+	// Default control event queue must still contain only the UI event untouched.
+	reqCtrl, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/events?wait_ms=0", nil)
+	reqCtrl.Header.Set("Authorization", "Bearer "+testBrainToken)
+	respCtrl, err := srv.Client().Do(reqCtrl)
+	if err != nil {
+		t.Fatalf("GET /v1/events: %v", err)
+	}
+	ctrlBody, _ := io.ReadAll(respCtrl.Body)
+	_ = respCtrl.Body.Close()
+	if respCtrl.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", respCtrl.StatusCode)
+	}
+	var ctrlGot []json.RawMessage
+	if err := json.Unmarshal(ctrlBody, &ctrlGot); err != nil {
+		t.Fatalf("unmarshal control events: %v", err)
+	}
+	if len(ctrlGot) != 1 || !bytes.Equal(ctrlGot[0], evUI) {
+		t.Fatalf("mirror burst polluted control events queue: len=%d", len(ctrlGot))
+	}
+
+	// Mirror stream must keep newest 120 chunks (11..130)
+	reqMir, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/events?stream=mirror&wait_ms=0", nil)
+	reqMir.Header.Set("Authorization", "Bearer "+testBrainToken)
+	respMir, err := srv.Client().Do(reqMir)
+	if err != nil {
+		t.Fatalf("GET /v1/events?stream=mirror: %v", err)
+	}
+	mirBody, _ := io.ReadAll(respMir.Body)
+	_ = respMir.Body.Close()
+	if respMir.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d", respMir.StatusCode)
+	}
+	var mirGot []EnvelopeMeta
+	if err := json.Unmarshal(mirBody, &mirGot); err != nil {
+		t.Fatalf("unmarshal mirror events: %v", err)
+	}
+	if len(mirGot) != defaultMaxMirrorEvents {
+		t.Fatalf("expected %d mirror events, got %d", defaultMaxMirrorEvents, len(mirGot))
+	}
+	if mirGot[0].TaskID != "evt-mr-cap-0011" {
+		t.Fatalf("expected oldest kept mirror chunk evt-mr-cap-0011, got %s", mirGot[0].TaskID)
+	}
+	if mirGot[len(mirGot)-1].TaskID != "evt-mr-cap-0130" {
+		t.Fatalf("expected newest mirror chunk evt-mr-cap-0130, got %s", mirGot[len(mirGot)-1].TaskID)
+	}
+}

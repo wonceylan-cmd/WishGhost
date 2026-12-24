@@ -17,7 +17,12 @@ import android.os.SystemClock
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
+import io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig
+import io.github.wonceylan.wishghost.mirror.MirrorOutputSink
+import io.github.wonceylan.wishghost.mirror.MirrorSessionSnapshot
+import io.github.wonceylan.wishghost.mirror.VirtualDisplayMirrorSession
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 
 interface VirtualDisplayHandle {
@@ -25,6 +30,14 @@ interface VirtualDisplayHandle {
     val imePolicyOutcome: HiddenApiSupport.DisplayImePolicyOutcome?
         get() = null
     fun captureFrame(maxWidth: Int, quality: Int): ByteArray? = null
+    fun startMirror(config: MirrorEncoderConfig, outputSink: MirrorOutputSink): Boolean = false
+    fun startMirrorWithPipe(outputStream: java.io.OutputStream, config: MirrorEncoderConfig, onBrokenPipe: (Throwable) -> Unit = {}): Boolean = false
+    fun startMirrorToFile(outputFile: File, config: MirrorEncoderConfig = MirrorEncoderConfig()): Boolean = false
+    fun stopMirror(reason: String = "manual") {}
+    fun requestMirrorKeyFrame(): Boolean = false
+    fun mirrorSnapshot(): MirrorSessionSnapshot? = null
+    fun attachMirrorOverlaySurface(overlaySurface: android.view.Surface, width: Int, height: Int): Boolean = false
+    fun detachMirrorOverlaySurface(reason: String = "overlay_detached") {}
     fun release()
 }
 
@@ -291,11 +304,18 @@ internal class AndroidVirtualDisplayHandle(
     private val virtualDisplay: VirtualDisplay,
     private val imageReader: ImageReader,
     override val imePolicyOutcome: HiddenApiSupport.DisplayImePolicyOutcome? = null,
+    private val sourceWidth: Int = imageReader.width,
+    private val sourceHeight: Int = imageReader.height,
 ) : VirtualDisplayHandle {
 
     private val released = java.util.concurrent.atomic.AtomicBoolean(false)
     private val imageLock = Any()
     private var retainedImage: Image? = null
+    private val mirrorLock = Any()
+
+    // 默认 null：开关关闭时不创建编码器、GL Tee 或后台线程（零开销）
+    @Volatile
+    private var mirrorSession: VirtualDisplayMirrorSession? = null
 
     fun onImageAvailable(reader: ImageReader) {
         synchronized(imageLock) {
@@ -349,8 +369,84 @@ internal class AndroidVirtualDisplayHandle(
         }
     }
 
+    private fun getOrCreateMirrorSession(): VirtualDisplayMirrorSession {
+        mirrorSession?.let { return it }
+        return synchronized(mirrorLock) {
+            mirrorSession ?: VirtualDisplayMirrorSession(
+                boundDisplayId = displayId,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                primaryImageReaderSurface = imageReader.surface,
+                attachDisplaySurface = { surface ->
+                    if (!released.get()) {
+                        virtualDisplay.surface = surface
+                    }
+                },
+            ).also { mirrorSession = it }
+        }
+    }
+
+    override fun startMirror(config: MirrorEncoderConfig, outputSink: MirrorOutputSink): Boolean {
+        if (released.get()) return false
+        return getOrCreateMirrorSession().start(displayId, config, outputSink)
+    }
+
+    override fun startMirrorWithPipe(
+        outputStream: java.io.OutputStream,
+        config: MirrorEncoderConfig,
+        onBrokenPipe: (Throwable) -> Unit,
+    ): Boolean {
+        if (released.get()) {
+            runCatching { outputStream.close() }
+            return false
+        }
+        val sink = io.github.wonceylan.wishghost.mirror.PipeWriterMirrorSink(
+            displayId = displayId,
+            outputStream = outputStream,
+            onBrokenPipe = { err ->
+                // 避免在 MediaCodec drainThread 内同步调用 stopMirror/release 造成线程自 join 与并发释放编码器
+                Thread({
+                    runCatching { stopMirror("pipe_broken") }
+                    runCatching { onBrokenPipe(err) }
+                }, "wg-mirror-broken-pipe-$displayId").apply {
+                    isDaemon = true
+                    start()
+                }
+            },
+        )
+        return startMirror(config, sink)
+    }
+
+    override fun startMirrorToFile(outputFile: File, config: MirrorEncoderConfig): Boolean {
+        if (released.get()) return false
+        return getOrCreateMirrorSession().startToLocalFile(displayId, outputFile, config)
+    }
+
+    override fun stopMirror(reason: String) {
+        mirrorSession?.stop(reason)
+    }
+
+    override fun requestMirrorKeyFrame(): Boolean = mirrorSession?.requestKeyFrame() ?: false
+
+    override fun mirrorSnapshot(): MirrorSessionSnapshot? = mirrorSession?.snapshot()
+
+    override fun attachMirrorOverlaySurface(
+        overlaySurface: android.view.Surface,
+        width: Int,
+        height: Int,
+    ): Boolean {
+        if (released.get()) return false
+        return getOrCreateMirrorSession().attachOverlaySurface(displayId, overlaySurface, width, height)
+    }
+
+    override fun detachMirrorOverlaySurface(reason: String) {
+        mirrorSession?.detachOverlaySurface(reason)
+    }
+
     override fun release() {
         if (!released.compareAndSet(false, true)) return
+        runCatching { mirrorSession?.stopAll("virtual_display_release") }
+        mirrorSession = null
         runCatching { imageReader.setOnImageAvailableListener(null, null) }
         synchronized(imageLock) {
             runCatching { retainedImage?.close() }
@@ -568,6 +664,8 @@ internal class AndroidVirtualDisplayBackend(
             virtualDisplay = virtualDisplay,
             imageReader = imageReader,
             imePolicyOutcome = imeOutcome,
+            sourceWidth = width,
+            sourceHeight = height,
         )
         // 持续消费并仅保留最新 1 帧，避免缓冲区阻塞的同时确保静态屏幕也可截图
         imageReader.setOnImageAvailableListener({ reader ->

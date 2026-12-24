@@ -211,9 +211,29 @@ internal fun MainActivity.refreshStatusViewsOnly() {
     val shizukuSnapshot = ShizukuManager.state.value
     when (shizukuSnapshot.status) {
         ShizukuStatus.READY -> {
-            shizukuStatusView.text = "已就绪 · ${shizukuSnapshot.userServiceBindState.displayNameZh}"
-            shizukuStatusView.setTextColor(Palette.OK_TEXT)
-            setDotColor(shizukuDotView, Palette.OK_DOT)
+            val hs = shizukuSnapshot.handshake
+            when (hs?.status) {
+                io.github.wonceylan.wishghost.shizuku.UserServiceHandshakeStatus.VERSION_MISMATCH -> {
+                    shizukuStatusView.text = "已就绪 · 版本不匹配（v${hs.serviceVersion}/需v${hs.expectedVersion}）"
+                    shizukuStatusView.setTextColor(Palette.ERR_TEXT)
+                    setDotColor(shizukuDotView, Palette.ERR_DOT)
+                }
+                io.github.wonceylan.wishghost.shizuku.UserServiceHandshakeStatus.LEGACY_NO_VERSION -> {
+                    shizukuStatusView.text = "已就绪 · 服务过旧无版本回报"
+                    shizukuStatusView.setTextColor(Palette.ERR_TEXT)
+                    setDotColor(shizukuDotView, Palette.ERR_DOT)
+                }
+                io.github.wonceylan.wishghost.shizuku.UserServiceHandshakeStatus.MATCHED -> {
+                    shizukuStatusView.text = "已就绪 · ${shizukuSnapshot.userServiceBindState.displayNameZh} · v${hs.serviceVersion}"
+                    shizukuStatusView.setTextColor(Palette.OK_TEXT)
+                    setDotColor(shizukuDotView, Palette.OK_DOT)
+                }
+                else -> {
+                    shizukuStatusView.text = "已就绪 · ${shizukuSnapshot.userServiceBindState.displayNameZh}"
+                    shizukuStatusView.setTextColor(Palette.OK_TEXT)
+                    setDotColor(shizukuDotView, Palette.OK_DOT)
+                }
+            }
         }
         ShizukuStatus.UNAUTHORIZED -> {
             shizukuStatusView.text = "未授权（点击授权）"
@@ -331,6 +351,9 @@ internal fun MainActivity.refreshStatusViewsOnly() {
     }
 
     refreshDangerousPermissionSwitches()
+    refreshMirrorSwitchCard()
+    refreshRelayProfileCard()
+    pairingSummaryView.text = RelayProfileCardUiSpec.formatOverviewPairingSummary(configStore.loadBundle())
 }
 
 internal fun MainActivity.refreshAllUi() {
@@ -348,12 +371,8 @@ internal fun MainActivity.refreshAllUi() {
         setDotColor(batteryDotView, Palette.WARN_DOT)
     }
 
-    val savedConfig = configStore.load()
-    pairingSummaryView.text = if (savedConfig != null) {
-        "当前配对：${savedConfig.safeDisplaySummary()}  ›"
-    } else {
-        "当前配对：尚未导入配对配置（点击前往导入）  ›"
-    }
+    pairingSummaryView.text = RelayProfileCardUiSpec.formatOverviewPairingSummary(configStore.loadBundle())
+    refreshPairingSelfCheckNotifHint()
 
     refreshNotificationWhitelistSection()
     refreshLowRiskWhitelistSection()
@@ -363,13 +382,119 @@ internal fun MainActivity.refreshAllUi() {
 internal fun MainActivity.refreshLowRiskWhitelistSection() {
     val whitelist = lowRiskWhitelistStore.getWhitelist()
     lowRiskWhitelistSummaryView.text =
-        "白名单应用内触发 Tier 2 敏感词（如发送/删除）免弹窗放行并记审计日志（当前 ${whitelist.size} 项）；微信/短信/邮件保留弹窗；付款/银行/钱包/密码/验证码/账号安全与黑名单永远硬拒绝。"
-    lowRiskWhitelistListView.text = if (whitelist.isEmpty()) {
-        "（低风险白名单为空，所有敏感词动作均需弹窗确认）"
-    } else {
-        whitelist.joinToString("\n") { pkg ->
-            val label = LowRiskConfirmWhitelistPolicy.DEFAULT_PACKAGE_LABELS[pkg]
-            if (label != null) "• $pkg  ($label)" else "• $pkg"
+        "白名单应用内触发 Tier 2 敏感词（如发送/删除）免弹窗放行并记审计日志（当前 ${whitelist.size} 项）；微信/短信/邮件保留弹窗；付款/银行/钱包/密码/验证码/账号安全与黑名单永远硬拒绝。点按名单右侧「移除」可直接移出。"
+
+    val renderSeq = ++lowRiskWhitelistRenderSeq
+    lowRiskWhitelistListContainer.removeAllViews()
+    if (whitelist.isEmpty()) {
+        lowRiskWhitelistListContainer.addView(
+            TextView(this).apply {
+                text = "（低风险白名单为空，所有敏感词动作均需弹窗确认）"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Palette.TEXT_MUTED)
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+            },
+        )
+        return
+    }
+
+    val items = LowRiskAppPickerPolicy.buildWhitelistItems(whitelist)
+    val placeholderIcon = createAppIconPlaceholderDrawable()
+    val iconViews = HashMap<String, ImageView>(items.size)
+    val labelViews = HashMap<String, TextView>(items.size)
+
+    items.forEachIndexed { index, item ->
+        if (index > 0) {
+            lowRiskWhitelistListContainer.addView(
+                View(this).apply {
+                    setBackgroundColor(Palette.BORDER_HAIRLINE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        dp(1),
+                    )
+                },
+            )
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(8), dp(2), dp(8))
+        }
+        val iconView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageDrawable(placeholderIcon)
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val titleView = TextView(this).apply {
+            text = item.displayLabel
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val pkgView = TextView(this).apply {
+            text = item.packageName
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.TEXT_MUTED)
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(0, dp(1), 0, 0)
+        }
+        textCol.addView(titleView)
+        textCol.addView(pkgView)
+
+        val removePill = TextView(this).apply {
+            text = "移除"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.ERR_TEXT)
+            background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 8)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                onRemoveSingleLowRiskWhitelistItem(item.packageName, titleView.text.toString())
+            }
+        }
+
+        row.addView(iconView)
+        row.addView(textCol)
+        row.addView(removePill)
+        lowRiskWhitelistListContainer.addView(row)
+
+        iconViews[item.packageName] = iconView
+        labelViews[item.packageName] = titleView
+    }
+
+    // Async resolve installed app icons & labels without blocking UI thread
+    uiScope.launch {
+        val resolvedMeta = withContext(Dispatchers.IO) {
+            items.associate { item ->
+                val label = resolveInstalledAppLabel(packageManager, item.packageName)
+                val icon = runCatching { packageManager.getApplicationIcon(item.packageName) }.getOrNull()
+                item.packageName to Pair(label, icon)
+            }
+        }
+        if (lowRiskWhitelistRenderSeq != renderSeq) return@launch
+        for ((pkg, meta) in resolvedMeta) {
+            val (installedLabel, icon) = meta
+            if (!installedLabel.isNullOrBlank()) {
+                labelViews[pkg]?.text = LowRiskAppPickerPolicy.buildDisplayLabel(pkg, installedLabel)
+            }
+            if (icon != null) {
+                iconViews[pkg]?.setImageDrawable(icon)
+            }
         }
     }
 }

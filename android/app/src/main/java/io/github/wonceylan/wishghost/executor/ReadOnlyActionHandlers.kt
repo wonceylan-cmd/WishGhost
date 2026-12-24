@@ -17,6 +17,10 @@ import io.github.wonceylan.wishghost.guard.SecurityBlacklist
 import io.github.wonceylan.wishghost.ocr.OcrCoordinator
 import io.github.wonceylan.wishghost.ocr.OcrImageFrame
 import io.github.wonceylan.wishghost.ocr.OnDeviceOcrEngine
+import io.github.wonceylan.wishghost.privacy.AppOpsPrivacyAuditRepository
+import io.github.wonceylan.wishghost.privacy.PrivacyAuditLoadResult
+import io.github.wonceylan.wishghost.privacy.PrivacyAuditOptions
+import io.github.wonceylan.wishghost.privacy.PrivacyAuditReportGenerator
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
 import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.NotificationListenerStatusHelper
@@ -219,6 +223,100 @@ internal object BatteryStatsActionHandler {
 }
 
 /**
+ * 纯 JVM 可测试的 privacy.audit_report 协议参数校验、报告生成与审计摘要组装处理器。
+ * 复用现有 Shizuku appops.query 全量拉取通路与 PrivacyAuditReportGenerator，输出 schema_version=1 报告 JSON。
+ */
+internal object PrivacyAuditReportActionHandler {
+    private const val MAX_PACKAGE_NAME_LENGTH = 256
+
+    fun execute(
+        params: JsonObject,
+        appOpsOps: ShizukuAppOpsOperations,
+        knownForegroundPackages: Set<String> = emptySet(),
+        appLabelResolver: ((String) -> String?)? = null,
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    ): ActionExecutionOutcome {
+        val hours = if (params.containsKey("hours") && params["hours"] !is JsonNull) {
+            val prim = params["hours"] as? JsonPrimitive
+            val parsed = if (prim != null && !prim.isString) prim.intOrNull else null
+            if (parsed == null || parsed !in AppOpsPrivacyAuditRepository.MIN_HOURS..AppOpsPrivacyAuditRepository.MAX_HOURS) {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = ErrorCodes.ERR_INVALID_PARAMS,
+                    message = "privacy.audit_report 参数 hours 必须为 ${AppOpsPrivacyAuditRepository.MIN_HOURS}..${AppOpsPrivacyAuditRepository.MAX_HOURS} 之间的整数",
+                    auditSummary = "privacy.audit_report 参数非法：hours",
+                )
+            }
+            parsed
+        } else {
+            PrivacyAuditReportGenerator.DEFAULT_HOURS
+        }
+
+        val packageName = if (params.containsKey("package_name") && params["package_name"] !is JsonNull) {
+            val prim = params["package_name"] as? JsonPrimitive
+            val raw = if (prim != null && prim.isString) prim.content.trim() else null
+            if (raw.isNullOrEmpty() || raw.length > MAX_PACKAGE_NAME_LENGTH || raw.any { it.isWhitespace() }) {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = ErrorCodes.ERR_INVALID_PARAMS,
+                    message = "privacy.audit_report 参数 package_name 必须为合法非空包名字符串",
+                    auditSummary = "privacy.audit_report 参数非法：package_name",
+                )
+            }
+            raw
+        } else {
+            null
+        }
+
+        val maxTimelineEvents = if (params.containsKey("max_timeline_events") && params["max_timeline_events"] !is JsonNull) {
+            val prim = params["max_timeline_events"] as? JsonPrimitive
+            val parsed = if (prim != null && !prim.isString) prim.intOrNull else null
+            if (parsed == null || parsed !in 1..PrivacyAuditOptions.MAX_TIMELINE_EVENTS_LIMIT) {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = ErrorCodes.ERR_INVALID_PARAMS,
+                    message = "privacy.audit_report 参数 max_timeline_events 必须为 1..${PrivacyAuditOptions.MAX_TIMELINE_EVENTS_LIMIT} 之间的整数",
+                    auditSummary = "privacy.audit_report 参数非法：max_timeline_events",
+                )
+            }
+            parsed
+        } else {
+            PrivacyAuditOptions.DEFAULT_MAX_TIMELINE_EVENTS
+        }
+
+        val repo = AppOpsPrivacyAuditRepository(
+            appOpsOps = appOpsOps,
+            nowMsProvider = nowMsProvider,
+        )
+        val options = PrivacyAuditOptions(
+            packageFilter = packageName,
+            maxTimelineEvents = maxTimelineEvents,
+            knownForegroundPackages = knownForegroundPackages,
+            appLabelResolver = appLabelResolver,
+        )
+        return when (val result = repo.loadAuditReport(hours = hours, options = options)) {
+            is PrivacyAuditLoadResult.Failure -> ActionExecutionOutcome(
+                ok = false,
+                code = result.code,
+                message = result.message,
+                auditSummary = "privacy.audit_report 失败：${result.code}${result.shizukuStatus?.let { " (${it.wireValue})" }.orEmpty()}",
+            )
+            is PrivacyAuditLoadResult.Success -> {
+                val report = result.report
+                val ov = report.overview
+                ActionExecutionOutcome(
+                    ok = true,
+                    code = ErrorCodes.OK,
+                    message = "success",
+                    data = report.toJsonObject(),
+                    auditSummary = "privacy.audit_report 成功：schema=v${report.schemaVersion}, hours=$hours, pkg=${packageName ?: "all"}, apps=${ov.totalApps}, high=${ov.highRiskApps}, medium=${ov.mediumRiskApps}, bg=${ov.totalBackgroundAccessCount}, source=${report.source}",
+                )
+            }
+        }
+    }
+}
+
+/**
  * Android 端只读动作实现：
  * - ui.tree：调用无障碍服务只读界面树提取（内置黑名单/敏感页熔断与脱敏）
  * - apps.list：通过 PackageManager 枚举启动器可见应用及本地黑名单标记
@@ -249,6 +347,7 @@ class AndroidReadOnlyActionExecutor(
             "app.foreground" -> handleAppForeground()
             "appops.query" -> AppOpsActionHandler.execute(params, appOpsOps)
             "battery.stats" -> BatteryStatsActionHandler.execute(params, batteryStatsOps)
+            "privacy.audit_report" -> handlePrivacyAuditReport(params)
             else -> ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_NOT_IMPLEMENTED_PHASE1,
@@ -535,7 +634,17 @@ class AndroidReadOnlyActionExecutor(
             put("notificationListener", notifListenerSnapshot.toJsonObject())
             put("shizuku_status", shizukuStatus.wireValue)
             put("shizuku_user_service_bound", shizukuSnapshot.isUserServiceBound)
-            if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank() && shizukuStatus != ShizukuStatus.READY) {
+            put("shizuku_expected_version", io.github.wonceylan.wishghost.shizuku.ShizukuServiceContract.USER_SERVICE_VERSION)
+            shizukuSnapshot.handshake?.let { hs ->
+                put("shizuku_handshake_status", hs.status.wireValue)
+                hs.serviceVersion?.let { put("shizuku_service_version", it) }
+                if (hs.capabilities.isNotEmpty()) {
+                    put("shizuku_capabilities", JsonArray(hs.capabilities.sorted().map { kotlinx.serialization.json.JsonPrimitive(it) }))
+                }
+            }
+            if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank() &&
+                (shizukuStatus != ShizukuStatus.READY || shizukuSnapshot.handshake?.isMatched == false)
+            ) {
                 put("shizuku_error", shizukuSnapshot.lastErrorMessage)
             }
             put("dhizuku_status", dhizukuStatus.wireValue)
@@ -552,6 +661,33 @@ class AndroidReadOnlyActionExecutor(
             message = "success",
             data = data,
             auditSummary = "device.status 成功：电量=${batteryPercent}%, 网络=$networkType, VPN=$vpnActive, Shizuku=${shizukuStatus.wireValue}, Dhizuku=${dhizukuStatus.wireValue}, Notif=${notifListenerSnapshot.status.wireValue}",
+        )
+    }
+
+    private fun handlePrivacyAuditReport(params: JsonObject): ActionExecutionOutcome {
+        val pm = appContext.packageManager
+        val labelCache = HashMap<String, String>()
+        val labelResolver: (String) -> String? = { pkg ->
+            labelCache.getOrPut(pkg) {
+                runCatching {
+                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getApplicationInfo(pkg, 0)
+                    }
+                    pm.getApplicationLabel(info)?.toString()?.trim().orEmpty()
+                }.getOrDefault("")
+            }.ifBlank { null }
+        }
+        val knownFg = setOfNotNull(
+            ExecutorRuntimeState.foregroundPackage?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        return PrivacyAuditReportActionHandler.execute(
+            params = params,
+            appOpsOps = appOpsOps,
+            knownForegroundPackages = knownFg,
+            appLabelResolver = labelResolver,
         )
     }
 

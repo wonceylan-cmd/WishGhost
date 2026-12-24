@@ -56,12 +56,19 @@ data class ShizukuRuntimeSnapshot(
     val lastErrorCode: String? = null,
     val lastErrorMessage: String? = null,
     val updatedAtMs: Long = 0L,
+    val handshake: UserServiceHandshakeResult? = null,
 ) {
     val isReady: Boolean
         get() = status == ShizukuStatus.READY
 
     val isUserServiceBound: Boolean
         get() = userServiceBindState == UserServiceBindState.BOUND
+
+    val serviceVersion: Int?
+        get() = handshake?.serviceVersion
+
+    val serviceCapabilities: Set<String>
+        get() = handshake?.capabilities.orEmpty()
 }
 
 /**
@@ -94,6 +101,12 @@ sealed class ShizukuPermissionRequestResult {
  */
 interface ShizukuVirtualDisplayOperations {
     fun ping(): ShizukuOperationResult<String>
+    fun handshake(): ShizukuOperationResult<UserServiceHandshakeResult> =
+        ShizukuOperationResult.Failure(
+            code = ShizukuStatusResolver.CODE_LEGACY_SERVICE,
+            message = ShizukuServiceHandshakeEvaluator.LEGACY_NO_VERSION_MESSAGE,
+            status = ShizukuStatus.READY,
+        )
     fun createVirtualDisplay(
         name: String = "muse-vd",
         width: Int = HiddenApiSupport.DEFAULT_VD_WIDTH,
@@ -307,6 +320,10 @@ interface ShizukuDeviceWakeOperations {
 object ShizukuStatusResolver {
     const val DEFAULT_DISPLAY_ID = 0
     const val CODE_NOT_IMPLEMENTED = "ERR_SHIZUKU_NOT_IMPLEMENTED"
+    const val CODE_VERSION_MISMATCH = "ERR_SHIZUKU_VERSION_MISMATCH"
+    const val CODE_LEGACY_SERVICE = "ERR_SHIZUKU_LEGACY_SERVICE"
+    const val CODE_UNKNOWN_TRANSACTION = "ERR_SHIZUKU_UNKNOWN_TRANSACTION"
+    const val CODE_CAPABILITY_UNSUPPORTED = "ERR_SHIZUKU_CAPABILITY_UNSUPPORTED"
 
     fun resolveStatus(
         binderAlive: Boolean,
@@ -381,6 +398,25 @@ object ShizukuStatusResolver {
         statusBeforeCall: ShizukuStatus,
         statusAfterCall: ShizukuStatus,
     ): Pair<ShizukuOperationResult.Failure, Boolean> {
+        val rawMsg = err.message?.trim().orEmpty()
+        if (rawMsg.contains(CODE_UNKNOWN_TRANSACTION)) {
+            return ShizukuOperationResult.Failure(
+                code = CODE_UNKNOWN_TRANSACTION,
+                message = rawMsg,
+                status = statusBeforeCall,
+            ) to false
+        }
+        val lowerMsg = rawMsg.lowercase()
+        if (lowerMsg.contains("unknown transaction") ||
+            err is NoSuchMethodError ||
+            err is AbstractMethodError
+        ) {
+            return ShizukuOperationResult.Failure(
+                code = CODE_LEGACY_SERVICE,
+                message = "${ShizukuServiceHandshakeEvaluator.LEGACY_NO_VERSION_MESSAGE}（$actionName）",
+                status = statusBeforeCall,
+            ) to false
+        }
         if (err is UnsupportedOperationException) {
             return ShizukuOperationResult.Failure(
                 code = CODE_NOT_IMPLEMENTED,
@@ -388,7 +424,6 @@ object ShizukuStatusResolver {
                 status = statusBeforeCall,
             ) to false
         }
-        val rawMsg = err.message?.trim().orEmpty()
         val matchedCode = KNOWN_BUSINESS_ERROR_CODES.firstOrNull { code ->
             rawMsg.startsWith("$code:") || rawMsg == code
         }
@@ -531,6 +566,9 @@ internal class ShizukuServiceBridge(
     private val shizukuUidProvider: () -> Int? = { runCatching { Shizuku.getUid() }.getOrNull() },
     private val packagesForUid0Provider: () -> Pair<List<String>?, String?> = { null to null },
     private val uiAutomationIpcGraceMs: Long = DEFAULT_UIAUTOMATION_IPC_GRACE_MS,
+    private val handshakeProvider: () -> UserServiceHandshakeResult? = { null },
+    private val onHandshakeResult: ((UserServiceHandshakeResult) -> Unit)? = null,
+    private val expectedServiceVersion: Int = ShizukuServiceContract.USER_SERVICE_VERSION,
 ) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations {
 
     companion object {
@@ -539,6 +577,27 @@ internal class ShizukuServiceBridge(
 
     private val json = Json {
         ignoreUnknownKeys = true
+    }
+
+    override fun handshake(): ShizukuOperationResult<UserServiceHandshakeResult> {
+        return invokeServiceOperation(actionName = "handshake", displayId = null) { service ->
+            val result = ShizukuServiceHandshakeEvaluator.performHandshake(
+                service = service,
+                expectedVersion = expectedServiceVersion,
+            )
+            onHandshakeResult?.invoke(result)
+            when (result.status) {
+                UserServiceHandshakeStatus.MATCHED -> ShizukuOperationResult.Success(result)
+                UserServiceHandshakeStatus.VERSION_MISMATCH,
+                UserServiceHandshakeStatus.LEGACY_NO_VERSION,
+                UserServiceHandshakeStatus.FAILED,
+                -> ShizukuOperationResult.Failure(
+                    code = result.errorCode ?: ErrorCodes.ERR_SHIZUKU_INACTIVE,
+                    message = result.message ?: ShizukuServiceHandshakeEvaluator.LEGACY_NO_VERSION_MESSAGE,
+                    status = ShizukuStatus.READY,
+                )
+            }
+        }
     }
 
     override fun ping(): ShizukuOperationResult<String> {
@@ -1171,6 +1230,116 @@ internal class ShizukuServiceBridge(
         }
     }
 
+    fun startMirrorWithPipe(
+        displayId: Int,
+        writeFd: android.os.ParcelFileDescriptor,
+        config: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig,
+    ): ShizukuOperationResult<Boolean> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "startMirrorWithPipe", displayId)?.let { failure ->
+            return failure
+        }
+        return invokeServiceOperation(actionName = "startMirrorWithPipe", displayId = displayId) { service ->
+            val ok = service.startMirrorWithPipe(
+                displayId,
+                writeFd,
+                config.width,
+                config.height,
+                config.fps,
+                config.bitrateBps,
+                config.autoOffTimeoutMs,
+            )
+            if (!ok) {
+                ShizukuServiceHandshakeEvaluator.checkHandshakeCompatibility(
+                    handshake = handshakeProvider(),
+                    requiredCapability = ShizukuServiceContract.CAP_MIRROR_PIPE,
+                    status = ShizukuStatus.READY,
+                )?.let { return@invokeServiceOperation it }
+            }
+            ShizukuOperationResult.Success(ok)
+        }
+    }
+
+    fun stopMirror(displayId: Int, reason: String = "manual"): ShizukuOperationResult<Boolean> {
+        val status = refreshStatusProvider()
+        if (status != ShizukuStatus.READY) {
+            return ShizukuOperationResult.Success(false)
+        }
+        val service = serviceProvider() ?: return ShizukuOperationResult.Success(false)
+        return runCatching {
+            ShizukuOperationResult.Success(service.stopMirror(displayId, reason))
+        }.getOrElse { err ->
+            ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "stopMirror IPC 失败: ${err.message ?: err.javaClass.simpleName}",
+                status = status,
+            )
+        }
+    }
+
+    fun requestMirrorKeyFrame(displayId: Int): ShizukuOperationResult<Boolean> {
+        val service = serviceProvider() ?: return ShizukuOperationResult.Success(false)
+        return runCatching {
+            ShizukuOperationResult.Success(service.requestMirrorKeyFrame(displayId))
+        }.getOrElse { err ->
+            ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "requestMirrorKeyFrame IPC 失败: ${err.message ?: err.javaClass.simpleName}",
+                status = refreshStatusProvider(),
+            )
+        }
+    }
+
+    fun getMirrorSnapshot(displayId: Int): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "getMirrorSnapshot", displayId)?.let { failure ->
+            return failure
+        }
+        return invokeServiceOperation(actionName = "getMirrorSnapshot", displayId = displayId) { service ->
+            ShizukuOperationResult.Success(service.getMirrorSnapshot(displayId) ?: "{}")
+        }
+    }
+
+    fun attachMirrorOverlaySurface(
+        displayId: Int,
+        overlaySurface: android.view.Surface,
+        width: Int,
+        height: Int,
+    ): ShizukuOperationResult<Boolean> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "attachMirrorOverlaySurface", displayId)?.let { failure ->
+            return failure
+        }
+        return invokeServiceOperation(actionName = "attachMirrorOverlaySurface", displayId = displayId) { service ->
+            val ok = service.attachMirrorOverlaySurface(displayId, overlaySurface, width, height)
+            if (!ok) {
+                ShizukuServiceHandshakeEvaluator.checkHandshakeCompatibility(
+                    handshake = handshakeProvider(),
+                    requiredCapability = ShizukuServiceContract.CAP_MIRROR_OVERLAY,
+                    status = ShizukuStatus.READY,
+                )?.let { return@invokeServiceOperation it }
+            }
+            ShizukuOperationResult.Success(ok)
+        }
+    }
+
+    fun detachMirrorOverlaySurface(displayId: Int): ShizukuOperationResult<Boolean> {
+        val status = refreshStatusProvider()
+        if (status != ShizukuStatus.READY) {
+            return ShizukuOperationResult.Success(false)
+        }
+        val service = serviceProvider() ?: return ShizukuOperationResult.Success(false)
+        return runCatching {
+            ShizukuOperationResult.Success(service.detachMirrorOverlaySurface(displayId))
+        }.getOrElse { err ->
+            ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "detachMirrorOverlaySurface IPC 失败: ${err.message ?: err.javaClass.simpleName}",
+                status = status,
+            )
+        }
+    }
+
     override fun wakeUpDevice(
         reason: String,
         method: String,
@@ -1560,9 +1729,14 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
     const val USER_SERVICE_BIND_TIMEOUT_MS = 10_000L
-    private const val USER_SERVICE_VERSION = 13
+    // 工作区未提交改动已将版本从 13 升至 15（方法 29..34）；本次新增握手方法 35..36 与 onTransact 守卫，递增至 16。
+    internal const val USER_SERVICE_VERSION = ShizukuServiceContract.USER_SERVICE_VERSION
     private const val USER_SERVICE_TAG = "muse_shizuku_service"
     private const val USER_SERVICE_PROCESS_SUFFIX = "shizuku"
+
+    private val handshakeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "MuseShizukuHandshake").apply { isDaemon = true }
+    }
 
     private val lock = Any()
     private val _state = MutableStateFlow(ShizukuRuntimeSnapshot())
@@ -1641,6 +1815,8 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 }
             }
         },
+        handshakeProvider = { _state.value.handshake },
+        onHandshakeResult = { result -> applyHandshakeResult(userService, result) },
     )
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
@@ -1667,6 +1843,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 lastErrorCode = ErrorCodes.ERR_SHIZUKU_INACTIVE,
                 lastErrorMessage = ShizukuStatusResolver.buildInactiveMessage(nextStatus, "Shizuku Binder"),
                 updatedAtMs = System.currentTimeMillis(),
+                handshake = null,
             )
         }
         bindCoordinator.signalStateChanged()
@@ -1705,9 +1882,13 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                     lastErrorCode = if (stub != null) null else ErrorCodes.ERR_SHIZUKU_INACTIVE,
                     lastErrorMessage = if (stub != null) null else "UserService 连接返回空 Binder，绝不回退主屏",
                     updatedAtMs = System.currentTimeMillis(),
+                    handshake = null,
                 )
             }
             bindCoordinator.signalStateChanged()
+            if (stub != null) {
+                scheduleHandshakeAsync(stub)
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -1720,6 +1901,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                     lastErrorCode = ErrorCodes.ERR_SHIZUKU_INACTIVE,
                     lastErrorMessage = "Shizuku UserService 已断开连接，已禁止虚拟屏操作且绝不静默回退主屏",
                     updatedAtMs = System.currentTimeMillis(),
+                    handshake = null,
                 )
             }
             bindCoordinator.signalStateChanged()
@@ -1742,7 +1924,56 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 }
             }
         }
-        refreshStatus(appCtx)
+        val status = refreshStatus(appCtx)
+        val bound = userService
+        if (status == ShizukuStatus.READY && bound != null) {
+            scheduleHandshakeAsync(bound)
+        }
+    }
+
+    private fun scheduleHandshakeAsync(bound: IMuseShizukuService) {
+        runCatching {
+            handshakeExecutor.execute {
+                if (userService !== bound) return@execute
+                val result = ShizukuServiceHandshakeEvaluator.performHandshake(
+                    service = bound,
+                    expectedVersion = USER_SERVICE_VERSION,
+                )
+                applyHandshakeResult(bound, result)
+            }
+        }
+    }
+
+    private fun applyHandshakeResult(
+        bound: IMuseShizukuService?,
+        result: UserServiceHandshakeResult,
+    ) {
+        synchronized(lock) {
+            if (bound != null && userService !== bound) return
+            val prev = _state.value
+            val isHandshakeError = prev.lastErrorCode == ShizukuStatusResolver.CODE_VERSION_MISMATCH ||
+                prev.lastErrorCode == ShizukuStatusResolver.CODE_LEGACY_SERVICE
+            val nextErrorCode = when (result.status) {
+                UserServiceHandshakeStatus.MATCHED -> if (isHandshakeError) null else prev.lastErrorCode
+                UserServiceHandshakeStatus.VERSION_MISMATCH,
+                UserServiceHandshakeStatus.LEGACY_NO_VERSION,
+                UserServiceHandshakeStatus.FAILED,
+                -> result.errorCode
+            }
+            val nextErrorMsg = when (result.status) {
+                UserServiceHandshakeStatus.MATCHED -> if (isHandshakeError) null else prev.lastErrorMessage
+                UserServiceHandshakeStatus.VERSION_MISMATCH,
+                UserServiceHandshakeStatus.LEGACY_NO_VERSION,
+                UserServiceHandshakeStatus.FAILED,
+                -> result.message
+            }
+            _state.value = prev.copy(
+                lastErrorCode = nextErrorCode,
+                lastErrorMessage = nextErrorMsg,
+                updatedAtMs = System.currentTimeMillis(),
+                handshake = result,
+            )
+        }
     }
 
     fun isShizukuInstalled(context: Context): Boolean {
@@ -1838,6 +2069,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
                 lastErrorCode = nextErrorCode,
                 lastErrorMessage = nextErrorMsg,
                 updatedAtMs = System.currentTimeMillis(),
+                handshake = if (nextStatus == ShizukuStatus.READY && userService != null) prev.handshake else null,
             )
         }
         if (nextStatus != ShizukuStatus.READY) {
@@ -1971,6 +2203,7 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             _state.value = _state.value.copy(
                 userServiceBindState = UserServiceBindState.UNBOUND,
                 updatedAtMs = System.currentTimeMillis(),
+                handshake = null,
             )
         }
         bindCoordinator.signalStateChanged()
@@ -1978,6 +2211,8 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
             notifyUserServiceLost("shizuku_user_service_unbound")
         }
     }
+
+    override fun handshake(): ShizukuOperationResult<UserServiceHandshakeResult> = serviceBridge.handshake()
 
     override fun ping(): ShizukuOperationResult<String> = serviceBridge.ping()
 
@@ -2134,6 +2369,33 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         force: Boolean,
     ): ShizukuOperationResult<DeviceWakeResult> =
         serviceBridge.wakeUpDevice(reason, method, force)
+
+    fun startMirrorWithPipe(
+        displayId: Int,
+        writeFd: android.os.ParcelFileDescriptor,
+        config: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig,
+    ): ShizukuOperationResult<Boolean> =
+        serviceBridge.startMirrorWithPipe(displayId, writeFd, config)
+
+    fun stopMirror(displayId: Int, reason: String = "manual"): ShizukuOperationResult<Boolean> =
+        serviceBridge.stopMirror(displayId, reason)
+
+    fun requestMirrorKeyFrame(displayId: Int): ShizukuOperationResult<Boolean> =
+        serviceBridge.requestMirrorKeyFrame(displayId)
+
+    fun getMirrorSnapshot(displayId: Int): ShizukuOperationResult<String> =
+        serviceBridge.getMirrorSnapshot(displayId)
+
+    fun attachMirrorOverlaySurface(
+        displayId: Int,
+        overlaySurface: android.view.Surface,
+        width: Int,
+        height: Int,
+    ): ShizukuOperationResult<Boolean> =
+        serviceBridge.attachMirrorOverlaySurface(displayId, overlaySurface, width, height)
+
+    fun detachMirrorOverlaySurface(displayId: Int): ShizukuOperationResult<Boolean> =
+        serviceBridge.detachMirrorOverlaySurface(displayId)
 
     override fun queryAppOps(
         packageName: String?,

@@ -11,6 +11,9 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.core.content.ContextCompat
 import io.github.wonceylan.wishghost.config.PairingConfig
+import io.github.wonceylan.wishghost.config.RelayFailoverConfig
+import io.github.wonceylan.wishghost.config.RelayFailoverPolicy
+import io.github.wonceylan.wishghost.config.RelayFailoverState
 import io.github.wonceylan.wishghost.service.ConnectionState
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
 import io.github.wonceylan.wishghost.service.FollowModePolicy
@@ -46,6 +49,9 @@ class RelayWebSocketClient(
     private val hasActiveWorkProvider: () -> Boolean = {
         ExecutorRuntimeState.hasActiveTaskOrVirtualDisplay()
     },
+    private val isAutoFailoverEnabledProvider: () -> Boolean = { false },
+    private val onConnectedFailoverReset: (((RelayFailoverState, RelayFailoverConfig) -> RelayFailoverState) -> Unit)? = null,
+    private val onConnectionFailure: ((reason: String, hasNetwork: Boolean) -> Boolean)? = null,
 ) : RelayTransportHook {
 
     private val appContext = context.applicationContext
@@ -68,7 +74,9 @@ class RelayWebSocketClient(
     private var hibernationJob: Job? = null
 
     private var reconnectAttempt: Int = 0
+    private var connectionGeneration: Long = 0L
     private var isStopped: Boolean = true
+    @Volatile
     private var isHibernating: Boolean = false
     private var deferredScreenOffHibernation: Boolean = false
     private var inFlightDispatchCount: Int = 0
@@ -103,6 +111,7 @@ class RelayWebSocketClient(
     override fun start(config: PairingConfig) {
         synchronized(lock) {
             activeConfig = config
+            connectionGeneration++
             if (ExecutorRuntimeState.isPaused.value) {
                 isStopped = true
                 closeActiveSocketLocked("user_paused")
@@ -126,6 +135,7 @@ class RelayWebSocketClient(
     override fun stop(reason: String) {
         synchronized(lock) {
             val alreadyStopped = isStopped
+            connectionGeneration++
             isStopped = true
             isHibernating = false
             deferredScreenOffHibernation = false
@@ -151,6 +161,8 @@ class RelayWebSocketClient(
     }
 
     override fun currentState(): ConnectionState = state
+
+    fun isHibernatingNow(): Boolean = isHibernating
 
     override fun isConnected(): Boolean = synchronized(lock) {
         !isStopped &&
@@ -253,11 +265,13 @@ class RelayWebSocketClient(
     ) : WebSocketListener() {
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            var openedActive = false
             synchronized(lock) {
                 if (webSocket !== activeSocket || isStopped || ExecutorRuntimeState.isPaused.value) {
                     webSocket.close(1000, "stale_or_paused")
                     return
                 }
+                openedActive = true
                 reconnectAttempt = 0
                 reconnectJob?.cancel()
                 reconnectJob = null
@@ -270,6 +284,9 @@ class RelayWebSocketClient(
                 if (!isScreenInteractive && hibernationJob?.isActive != true && !deferredScreenOffHibernation) {
                     scheduleScreenOffHibernationLocked()
                 }
+            }
+            if (openedActive && isAutoFailoverEnabledProvider()) {
+                onConnectedFailoverReset?.invoke(RelayFailoverPolicy::onConnected)
             }
         }
 
@@ -319,6 +336,10 @@ class RelayWebSocketClient(
     }
 
     private fun handleDisconnect(socket: WebSocket, reason: String) {
+        var shouldEvaluateFailover = false
+        var capturedGeneration = 0L
+        var hasNetwork = false
+
         synchronized(lock) {
             if (socket !== activeSocket) return
             activeSocket = null
@@ -336,8 +357,42 @@ class RelayWebSocketClient(
                 updateStateLocked(ConnectionState.HIBERNATING_SCREEN_OFF, "息屏休眠中，亮屏后自动重连")
                 return
             }
+            if (ExecutorRuntimeState.followModeState.value != FollowModeState.STANDBY) {
+                return
+            }
 
-            scheduleReconnectLocked(reason)
+            // 自动故障切换开关关闭时零开销跳过：不查询网络状态、不退出锁评估切换，直接进入原重连退避
+            val failureCallback = onConnectionFailure
+            if (failureCallback != null && isAutoFailoverEnabledProvider()) {
+                shouldEvaluateFailover = true
+                capturedGeneration = connectionGeneration
+                currentNetworkKind = queryActiveNetworkKind()
+                hasNetwork = currentNetworkKind != NetworkKind.NONE
+            } else {
+                scheduleReconnectLocked(reason)
+                return
+            }
+        }
+
+        if (shouldEvaluateFailover) {
+            val switchedToBackup = runCatching {
+                onConnectionFailure?.invoke(reason, hasNetwork) ?: false
+            }.getOrDefault(false)
+            if (switchedToBackup) {
+                return
+            }
+            synchronized(lock) {
+                if (connectionGeneration != capturedGeneration ||
+                    isStopped ||
+                    ExecutorRuntimeState.isPaused.value ||
+                    isHibernating ||
+                    activeSocket != null ||
+                    ExecutorRuntimeState.followModeState.value != FollowModeState.STANDBY
+                ) {
+                    return
+                }
+                scheduleReconnectLocked(reason)
+            }
         }
     }
 
@@ -461,6 +516,7 @@ class RelayWebSocketClient(
     }
 
     private fun enterScreenOffHibernationLocked(detail: String) {
+        connectionGeneration++
         deferredScreenOffHibernation = false
         isHibernating = true
         reconnectJob?.cancel()

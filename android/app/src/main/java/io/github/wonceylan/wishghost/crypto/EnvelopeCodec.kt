@@ -88,7 +88,8 @@ object EnvelopeCodec {
             msgType != CryptoConstants.MSG_TYPE_RESPONSE &&
             msgType != CryptoConstants.MSG_TYPE_EVENT_UI_CHANGED &&
             msgType != CryptoConstants.MSG_TYPE_EVENT_NOTIFICATION &&
-            msgType != CryptoConstants.MSG_TYPE_EVENT_HANDOFF
+            msgType != CryptoConstants.MSG_TYPE_EVENT_HANDOFF &&
+            msgType != CryptoConstants.MSG_TYPE_EVENT_MIRROR_CHUNK
         ) {
             throw ProtocolCryptoException(ErrorCodes.ERR_INVALID_PARAMS, "非法 msg_type: $msgType")
         }

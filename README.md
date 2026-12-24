@@ -118,7 +118,7 @@ The brain stays outside, the keys stay on the phone, the work happens on the sec
 
 ![Safety boundary](docs/assets/safety-boundary.en.svg)
 
-The agent's brain can live anywhere. The phone dials out to your blind relay, which sees ciphertext only. Every dangerous decision is made on the phone: four local tiers — allow, confirm, hand off to you, hard refusal — plus 5 dangerous-permission switches, all off by default, flippable only by hand on the device, never remotely. 333 unit tests and CI guard this line on every change.
+The agent's brain can live anywhere. The phone dials out to your blind relay, which sees ciphertext only. Every dangerous decision is made on the phone: four local tiers — allow, confirm, hand off to you, hard refusal — plus 5 dangerous-permission switches, all off by default, flippable only by hand on the device, never remotely. 462 unit tests and CI guard this line on every change.
 
 | Tier | Meaning | Example |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ Payments, banking and wallets sit under the "payments & passwords/codes" switch:
 
 - **Mind the switches**: a flipped dangerous-permission switch stays on. Its state is visible on the permissions page; flip it back when done.
 - **Honest failures**: if the UI tree, fallback channel and OCR all fail, WishGhost reports an error instead of guessing from a black frame.
-- **Known limits**: screen-off wake-up `device.wake` is not yet verified on MIUI / HyperOS hardware; default-quality screenshots can exceed the response envelope — lower the quality if that happens.
+- **Known limits**: screen-off wake-up `device.wake` is not yet verified on MIUI / HyperOS hardware.
 
 ## 🔍 Capabilities, in detail
 
@@ -204,9 +204,9 @@ Developer options & SIM, privilege entry points, account & security, factory res
 
 Through Shizuku, WishGhost reads Android AppOps records to show which apps touched location, contacts, clipboard or microphone in the background, plus rough battery cost. Honest limit: AppOps keeps only the last access time per permission, not a full timeline — good for spotting background snooping, not for forensic replay.
 
-### Tree compression and a known limit
+### Tree compression and screenshot envelope sizing
 
-UI trees are gzip-compressed and pruned to visible, clickable, text-bearing nodes by default, keeping responses small. Known limit: default-quality screenshot responses can exceed the envelope cap; lowering screenshot quality works around it. The issue is on record.
+UI trees are gzip-compressed and pruned to visible, clickable, text-bearing nodes by default, keeping responses small. Screenshot responses are automatically sized to stay within the blind-relay envelope cap.
 
 ### Optional Dhizuku enhancement
 
@@ -214,7 +214,7 @@ With Dhizuku present, WishGhost can silently overwrite-install, freeze/hide apps
 
 ### Engineering guards
 
-333 unit tests cover policy decisions, tree-reading fallback, wake-up and lifecycle. CI runs tests, build and secret scanning on every change.
+462 unit tests cover policy decisions, QR pairing, dual-relay failover, privacy audit, tree-reading fallback, wake-up and lifecycle. CI runs tests, build and secret scanning on every change.
 
 </details>
 

@@ -47,11 +47,18 @@ internal object ShellDisplayHelperProtocol {
     const val PROTO_PREFIX = "WG_VD_PROTO:"
     const val READY_PREFIX = "${PROTO_PREFIX}READY:"
     const val FRAME_PREFIX = "${PROTO_PREFIX}FRAME:"
+    const val MIRROR_STATUS_PREFIX = "${PROTO_PREFIX}MIRROR_STATUS:"
     const val ERROR_PREFIX = "${PROTO_PREFIX}ERROR:"
     const val LINE_EMPTY = "${PROTO_PREFIX}EMPTY"
     const val LINE_RELEASED = "${PROTO_PREFIX}RELEASED"
+    const val LINE_MIRROR_OK = "${PROTO_PREFIX}MIRROR_OK"
     const val CMD_CAPTURE = "CAPTURE"
     const val CMD_RELEASE = "RELEASE"
+    const val CMD_MIRROR_START_FILE = "MIRROR_START_FILE"
+    const val CMD_MIRROR_START_PIPE = "MIRROR_START_PIPE"
+    const val CMD_MIRROR_STOP = "MIRROR_STOP"
+    const val CMD_MIRROR_KEYFRAME = "MIRROR_KEYFRAME"
+    const val CMD_MIRROR_STATUS = "MIRROR_STATUS"
     const val APP_PROCESS_BIN = "/system/bin/app_process"
     val HELPER_CLASS_NAME: String = ShellDisplayHelperMain::class.java.name
 
@@ -115,9 +122,41 @@ internal object ShellDisplayHelperProtocol {
         val downgradeMethod: String = "unknown",
     )
 
+    @Serializable
+    data class ShellHelperMirrorStatusPayload(
+        @SerialName("display_id") val displayId: Int,
+        val state: String,
+        @SerialName("encoded_frames") val encodedFrames: Long = 0L,
+        @SerialName("encoded_bytes") val encodedBytes: Long = 0L,
+        @SerialName("key_frames") val keyFrames: Long = 0L,
+        @SerialName("output_path") val outputPath: String? = null,
+        @SerialName("stop_reason") val stopReason: String? = null,
+        @SerialName("last_error") val lastError: String? = null,
+    )
+
+    data class MirrorStartFileCommand(
+        val outputPath: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+        val autoOffTimeoutMs: Long,
+    )
+
+    data class MirrorStartPipeCommand(
+        val socketName: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrateBps: Int,
+        val autoOffTimeoutMs: Long,
+    )
+
     sealed class ProtocolMessage {
         data class Ready(val payload: ShellHelperReadyPayload) : ProtocolMessage()
         data class Frame(val bytes: ByteArray) : ProtocolMessage()
+        data class MirrorStatus(val payload: ShellHelperMirrorStatusPayload) : ProtocolMessage()
+        data object MirrorOk : ProtocolMessage()
         data object Empty : ProtocolMessage()
         data object Released : ProtocolMessage()
         data class Error(val message: String) : ProtocolMessage()
@@ -339,6 +378,60 @@ internal object ShellDisplayHelperProtocol {
     fun encodeError(message: String): String =
         ERROR_PREFIX + sanitizeSingleLine(message)
 
+    fun encodeMirrorStatus(payload: ShellHelperMirrorStatusPayload): String =
+        MIRROR_STATUS_PREFIX + json.encodeToString(payload)
+
+    fun formatMirrorStartFileCommand(cmd: MirrorStartFileCommand): String {
+        val pathB64 = Base64.getEncoder().encodeToString(cmd.outputPath.toByteArray(Charsets.UTF_8))
+        return "$CMD_MIRROR_START_FILE $pathB64 ${cmd.width} ${cmd.height} ${cmd.fps} ${cmd.bitrateBps} ${cmd.autoOffTimeoutMs}"
+    }
+
+    fun parseMirrorStartFileCommand(trimmedLine: String): MirrorStartFileCommand? {
+        val parts = trimmedLine.split(Regex("\\s+"))
+        if (parts.firstOrNull() != CMD_MIRROR_START_FILE || parts.size < 2) return null
+        val path = runCatching {
+            String(Base64.getDecoder().decode(parts[1]), Charsets.UTF_8)
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val width = parts.getOrNull(2)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_WIDTH
+        val height = parts.getOrNull(3)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_HEIGHT
+        val fps = parts.getOrNull(4)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_FPS
+        val bitrate = parts.getOrNull(5)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_BITRATE_BPS
+        val autoOffMs = parts.getOrNull(6)?.toLongOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_AUTO_OFF_TIMEOUT_MS
+        return MirrorStartFileCommand(
+            outputPath = path,
+            width = width,
+            height = height,
+            fps = fps,
+            bitrateBps = bitrate,
+            autoOffTimeoutMs = autoOffMs,
+        )
+    }
+
+    fun formatMirrorStartPipeCommand(cmd: MirrorStartPipeCommand): String {
+        val safeName = sanitizeSingleLine(cmd.socketName).replace(' ', '_')
+        return "$CMD_MIRROR_START_PIPE $safeName ${cmd.width} ${cmd.height} ${cmd.fps} ${cmd.bitrateBps} ${cmd.autoOffTimeoutMs}"
+    }
+
+    fun parseMirrorStartPipeCommand(trimmedLine: String): MirrorStartPipeCommand? {
+        val parts = trimmedLine.split(Regex("\\s+"))
+        if (parts.firstOrNull() != CMD_MIRROR_START_PIPE || parts.size < 2) return null
+        val socketName = parts[1].trim().takeIf { it.startsWith("wg-mirror-") && it.length in 16..80 }
+            ?: return null
+        val width = parts.getOrNull(2)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_WIDTH
+        val height = parts.getOrNull(3)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_HEIGHT
+        val fps = parts.getOrNull(4)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_FPS
+        val bitrate = parts.getOrNull(5)?.toIntOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_BITRATE_BPS
+        val autoOffMs = parts.getOrNull(6)?.toLongOrNull() ?: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig.DEFAULT_AUTO_OFF_TIMEOUT_MS
+        return MirrorStartPipeCommand(
+            socketName = socketName,
+            width = width,
+            height = height,
+            fps = fps,
+            bitrateBps = bitrate,
+            autoOffTimeoutMs = autoOffMs,
+        )
+    }
+
     fun parseProtocolLine(line: String?): ProtocolMessage? {
         if (line == null || !line.startsWith(PROTO_PREFIX)) return null
         return when {
@@ -358,6 +451,15 @@ internal object ShellDisplayHelperProtocol {
                     ProtocolMessage.Error("frame_decode_failed:${err.javaClass.simpleName}:${err.message ?: "unknown"}")
                 }
             }
+            line.startsWith(MIRROR_STATUS_PREFIX) -> {
+                val payloadJson = line.removePrefix(MIRROR_STATUS_PREFIX)
+                runCatching {
+                    ProtocolMessage.MirrorStatus(json.decodeFromString<ShellHelperMirrorStatusPayload>(payloadJson))
+                }.getOrElse { err ->
+                    ProtocolMessage.Error("mirror_status_decode_failed:${err.javaClass.simpleName}:${err.message ?: "unknown"}")
+                }
+            }
+            line == LINE_MIRROR_OK -> ProtocolMessage.MirrorOk
             line == LINE_EMPTY -> ProtocolMessage.Empty
             line == LINE_RELEASED -> ProtocolMessage.Released
             line.startsWith(ERROR_PREFIX) -> ProtocolMessage.Error(line.removePrefix(ERROR_PREFIX))
@@ -439,6 +541,44 @@ internal object ShellIdentityDiagnostics {
     }
 }
 
+internal interface MirrorHelperRelayServer {
+    fun acceptAndCopyTo(outputStream: java.io.OutputStream, isClosed: () -> Boolean)
+    fun close()
+}
+
+private class AndroidLocalSocketRelayServer(
+    socketName: String,
+) : MirrorHelperRelayServer {
+    private val serverSocket = android.net.LocalServerSocket(socketName)
+    private val clientRef = java.util.concurrent.atomic.AtomicReference<android.net.LocalSocket?>(null)
+
+    override fun acceptAndCopyTo(outputStream: java.io.OutputStream, isClosed: () -> Boolean) {
+        val client = serverSocket.accept()
+        runCatching { serverSocket.close() }
+        val peerUid = runCatching { client.peerCredentials?.uid }.getOrNull()
+        if (peerUid != ShellDisplayHelperProtocol.SHELL_UID) {
+            runCatching { client.close() }
+            throw SecurityException("mirror_socket_unexpected_peer_uid:$peerUid")
+        }
+        clientRef.set(client)
+        val buf = ByteArray(16 * 1024)
+        client.inputStream.use { inp ->
+            while (!isClosed()) {
+                val n = inp.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                outputStream.write(buf, 0, n)
+                outputStream.flush()
+            }
+        }
+    }
+
+    override fun close() {
+        runCatching { clientRef.get()?.close() }
+        runCatching { serverSocket.close() }
+    }
+}
+
 internal class ShellHelperVirtualDisplayHandle(
     override val displayId: Int,
     override val imePolicyOutcome: HiddenApiSupport.DisplayImePolicyOutcome?,
@@ -448,10 +588,19 @@ internal class ShellHelperVirtualDisplayHandle(
     private val writer: BufferedWriter,
     private val reader: BufferedReader,
     private val stderrBuffer: StringBuilder,
+    private val relayServerFactory: (String) -> MirrorHelperRelayServer = { name ->
+        AndroidLocalSocketRelayServer(name)
+    },
 ) : VirtualDisplayHandle {
 
     private val released = AtomicBoolean(false)
     private val ioLock = Any()
+
+    @Volatile
+    private var lastStartError: String? = null
+
+    internal val lastMirrorStartError: String?
+        get() = lastStartError
 
     override fun captureFrame(maxWidth: Int, quality: Int): ByteArray? {
         synchronized(ioLock) {
@@ -471,7 +620,10 @@ internal class ShellHelperVirtualDisplayHandle(
                             return null
                         }
                         is ShellDisplayHelperProtocol.ProtocolMessage.Released -> return null
-                        is ShellDisplayHelperProtocol.ProtocolMessage.Ready -> continue
+                        is ShellDisplayHelperProtocol.ProtocolMessage.Ready,
+                        is ShellDisplayHelperProtocol.ProtocolMessage.MirrorOk,
+                        is ShellDisplayHelperProtocol.ProtocolMessage.MirrorStatus,
+                        -> continue
                         null -> continue
                     }
                 }
@@ -485,9 +637,291 @@ internal class ShellHelperVirtualDisplayHandle(
         return null
     }
 
+    override fun startMirrorToFile(
+        outputFile: File,
+        config: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig,
+    ): Boolean {
+        synchronized(ioLock) {
+            if (released.get() || !process.isAlive) {
+                val reason = "helper_process_not_alive(released=${released.get()})"
+                lastStartError = reason
+                runCatching {
+                    android.util.Log.e(TAG, "helper startMirrorToFile rejected (displayId=$displayId): $reason")
+                }
+                return false
+            }
+            lastStartError = null
+            return try {
+                val cmd = ShellDisplayHelperProtocol.formatMirrorStartFileCommand(
+                    ShellDisplayHelperProtocol.MirrorStartFileCommand(
+                        outputPath = outputFile.absolutePath,
+                        width = config.width,
+                        height = config.height,
+                        fps = config.fps,
+                        bitrateBps = config.bitrateBps,
+                        autoOffTimeoutMs = config.autoOffTimeoutMs,
+                    ),
+                )
+                writer.write("$cmd\n")
+                writer.flush()
+                when (val reply = readNextNonReadyMessage()) {
+                    is ShellDisplayHelperProtocol.ProtocolMessage.MirrorOk -> {
+                        lastStartError = null
+                        true
+                    }
+                    is ShellDisplayHelperProtocol.ProtocolMessage.Error -> {
+                        lastStartError = reply.message
+                        runCatching {
+                            android.util.Log.e(TAG, "helper startMirrorToFile error (displayId=$displayId): ${reply.message}")
+                        }
+                        false
+                    }
+                    else -> {
+                        val err = "helper_mirror_start_unexpected_reply:${reply?.javaClass?.simpleName ?: "eof"}"
+                        lastStartError = err
+                        runCatching {
+                            android.util.Log.e(TAG, "helper startMirrorToFile failed (displayId=$displayId): $err")
+                        }
+                        false
+                    }
+                }
+            } catch (t: Throwable) {
+                val err = "helper_mirror_start_ipc_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                lastStartError = err
+                runCatching {
+                    android.util.Log.e(TAG, "helper startMirrorToFile IPC failed (displayId=$displayId)", t)
+                }
+                false
+            }
+        }
+    }
+
+    @Volatile
+    private var activeMirrorRelayStopper: (() -> Unit)? = null
+
+    override fun startMirrorWithPipe(
+        outputStream: java.io.OutputStream,
+        config: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig,
+        onBrokenPipe: (Throwable) -> Unit,
+    ): Boolean {
+        synchronized(ioLock) {
+            if (released.get() || !process.isAlive) {
+                val reason = "helper_process_not_alive(released=${released.get()})"
+                lastStartError = reason
+                runCatching {
+                    android.util.Log.e(TAG, "helper startMirrorWithPipe rejected (displayId=$displayId): $reason")
+                }
+                runCatching { outputStream.close() }
+                return false
+            }
+            lastStartError = null
+            activeMirrorRelayStopper?.invoke()
+            activeMirrorRelayStopper = null
+
+            // 单次随机会话抽象 LocalServerSocket：只接受 1 个 uid=2000 降权 helper 连接，
+            // 原始二进制搬运（零 Base64、零解析、不走 stdout 行协议避免与 CAPTURE 队头阻塞）。
+            val socketName = "wg-mirror-" + java.util.UUID.randomUUID().toString().replace("-", "")
+            val relayServer = try {
+                relayServerFactory(socketName)
+            } catch (t: Throwable) {
+                val err = "mirror_local_socket_create_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                lastStartError = err
+                runCatching { outputStream.close() }
+                runCatching { android.util.Log.e(TAG, "create mirror LocalServerSocket failed (displayId=$displayId)", t) }
+                return false
+            }
+            val closedFlag = AtomicBoolean(false)
+            val stopper = {
+                if (closedFlag.compareAndSet(false, true)) {
+                    runCatching { relayServer.close() }
+                    runCatching { outputStream.close() }
+                }
+            }
+            activeMirrorRelayStopper = stopper
+
+            val cmd = ShellDisplayHelperProtocol.formatMirrorStartPipeCommand(
+                ShellDisplayHelperProtocol.MirrorStartPipeCommand(
+                    socketName = socketName,
+                    width = config.width,
+                    height = config.height,
+                    fps = config.fps,
+                    bitrateBps = config.bitrateBps,
+                    autoOffTimeoutMs = config.autoOffTimeoutMs,
+                ),
+            )
+
+            val relayThread = Thread({
+                try {
+                    relayServer.acceptAndCopyTo(outputStream) { closedFlag.get() }
+                } catch (t: Throwable) {
+                    if (!closedFlag.get()) {
+                        runCatching {
+                            android.util.Log.e(TAG, "helper mirror pipe relay failed (displayId=$displayId)", t)
+                        }
+                        onBrokenPipe(t)
+                    }
+                } finally {
+                    stopper()
+                }
+            }, "wg-mirror-helper-relay-$displayId").apply {
+                isDaemon = true
+                start()
+            }
+
+            return try {
+                writer.write("$cmd\n")
+                writer.flush()
+                when (val reply = readNextNonReadyMessage()) {
+                    is ShellDisplayHelperProtocol.ProtocolMessage.MirrorOk -> {
+                        lastStartError = null
+                        true
+                    }
+                    is ShellDisplayHelperProtocol.ProtocolMessage.Error -> {
+                        lastStartError = reply.message
+                        runCatching {
+                            android.util.Log.e(TAG, "helper startMirrorWithPipe error (displayId=$displayId): ${reply.message}")
+                        }
+                        stopper()
+                        relayThread.join(200L)
+                        false
+                    }
+                    else -> {
+                        val err = "helper_mirror_pipe_unexpected_reply:${reply?.javaClass?.simpleName ?: "eof"}"
+                        lastStartError = err
+                        runCatching {
+                            android.util.Log.e(TAG, "helper startMirrorWithPipe failed (displayId=$displayId): $err")
+                        }
+                        stopper()
+                        relayThread.join(200L)
+                        false
+                    }
+                }
+            } catch (t: Throwable) {
+                val err = "helper_mirror_pipe_ipc_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}"
+                lastStartError = err
+                runCatching {
+                    android.util.Log.e(TAG, "helper startMirrorWithPipe IPC failed (displayId=$displayId)", t)
+                }
+                stopper()
+                relayThread.join(200L)
+                false
+            }
+        }
+    }
+
+    override fun stopMirror(reason: String) {
+        synchronized(ioLock) {
+            activeMirrorRelayStopper?.invoke()
+            activeMirrorRelayStopper = null
+            if (released.get() || !process.isAlive) return
+            runCatching {
+                val safeReason = ShellDisplayHelperProtocol.sanitizeSingleLine(reason).replace(' ', '_')
+                writer.write("${ShellDisplayHelperProtocol.CMD_MIRROR_STOP} $safeReason\n")
+                writer.flush()
+                readNextNonReadyMessage()
+            }
+        }
+    }
+
+    override fun requestMirrorKeyFrame(): Boolean {
+        synchronized(ioLock) {
+            if (released.get() || !process.isAlive) return false
+            return runCatching {
+                writer.write("${ShellDisplayHelperProtocol.CMD_MIRROR_KEYFRAME}\n")
+                writer.flush()
+                readNextNonReadyMessage() is ShellDisplayHelperProtocol.ProtocolMessage.MirrorOk
+            }.getOrDefault(false)
+        }
+    }
+
+    override fun attachMirrorOverlaySurface(
+        overlaySurface: android.view.Surface,
+        width: Int,
+        height: Int,
+    ): Boolean {
+        // 降权子进程与 UserService 间通过 stdio/LocalSocket 通信，Binder Surface 不可跨 Unix Socket 传递；
+        // 返回 false 后由 App 侧自动无缝回退为「本地 Pipe + 本地硬件 MediaCodec H.264 解码直显」路径。
+        lastStartError = "overlay_direct_surface_unsupported_in_shell_helper"
+        runCatching { overlaySurface.release() }
+        return false
+    }
+
+    override fun detachMirrorOverlaySurface(reason: String) {
+        // ShellHelper 模式未持有跨进程 Surface，无操作
+    }
+
+    override fun mirrorSnapshot(): io.github.wonceylan.wishghost.mirror.MirrorSessionSnapshot? {
+        synchronized(ioLock) {
+            val fallbackError = lastStartError?.takeIf { it.isNotBlank() }
+            if (released.get() || !process.isAlive) {
+                return fallbackError?.let { err ->
+                    io.github.wonceylan.wishghost.mirror.MirrorSessionSnapshot(
+                        displayId = displayId,
+                        state = io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR,
+                        lastError = err,
+                    )
+                }
+            }
+            val remoteSnap = try {
+                writer.write("${ShellDisplayHelperProtocol.CMD_MIRROR_STATUS}\n")
+                writer.flush()
+                val msg = readNextNonReadyMessage() as? ShellDisplayHelperProtocol.ProtocolMessage.MirrorStatus
+                if (msg != null) {
+                    val p = msg.payload
+                    val parsedState = runCatching {
+                        io.github.wonceylan.wishghost.mirror.MirrorSessionState.valueOf(p.state)
+                    }.getOrDefault(io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF)
+                    val mergedError = p.lastError?.takeIf { it.isNotBlank() } ?: fallbackError
+                    val effectiveState = if (parsedState == io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF &&
+                        !mergedError.isNullOrBlank()
+                    ) {
+                        io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR
+                    } else {
+                        parsedState
+                    }
+                    io.github.wonceylan.wishghost.mirror.MirrorSessionSnapshot(
+                        displayId = p.displayId,
+                        state = effectiveState,
+                        encodedFrameCount = p.encodedFrames,
+                        encodedBytes = p.encodedBytes,
+                        keyFrameCount = p.keyFrames,
+                        outputPath = p.outputPath,
+                        stopReason = p.stopReason,
+                        lastError = mergedError,
+                    )
+                } else {
+                    null
+                }
+            } catch (t: Throwable) {
+                runCatching {
+                    android.util.Log.e(TAG, "helper mirrorSnapshot IPC failed (displayId=$displayId)", t)
+                }
+                null
+            }
+            return remoteSnap ?: fallbackError?.let { err ->
+                io.github.wonceylan.wishghost.mirror.MirrorSessionSnapshot(
+                    displayId = displayId,
+                    state = io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR,
+                    lastError = err,
+                )
+            }
+        }
+    }
+
+    private fun readNextNonReadyMessage(): ShellDisplayHelperProtocol.ProtocolMessage? {
+        while (true) {
+            val line = reader.readLine() ?: return null
+            val msg = ShellDisplayHelperProtocol.parseProtocolLine(line) ?: continue
+            if (msg is ShellDisplayHelperProtocol.ProtocolMessage.Ready) continue
+            return msg
+        }
+    }
+
     override fun release() {
         if (!released.compareAndSet(false, true)) return
         synchronized(ioLock) {
+            activeMirrorRelayStopper?.invoke()
+            activeMirrorRelayStopper = null
             runCatching {
                 writer.write("${ShellDisplayHelperProtocol.CMD_RELEASE}\n")
                 writer.flush()
@@ -869,6 +1303,8 @@ object ShellDisplayHelperMain {
                 virtualDisplay = virtualDisplay,
                 imageReader = imageReader,
                 imePolicyOutcome = imeOutcome,
+                sourceWidth = parsed.width,
+                sourceHeight = parsed.height,
             )
             handle = createdHandle
             imageReader.setOnImageAvailableListener({ reader ->
@@ -927,6 +1363,113 @@ object ShellDisplayHelperMain {
                                 ),
                             )
                         }
+                    }
+                    trimmed.startsWith(ShellDisplayHelperProtocol.CMD_MIRROR_START_PIPE) -> {
+                        val cmd = ShellDisplayHelperProtocol.parseMirrorStartPipeCommand(trimmed)
+                        if (cmd == null) {
+                            emit(ShellDisplayHelperProtocol.encodeError("mirror_pipe_bad_args"))
+                        } else {
+                            var localSocket: android.net.LocalSocket? = null
+                            try {
+                                val sock = android.net.LocalSocket()
+                                sock.connect(
+                                    android.net.LocalSocketAddress(
+                                        cmd.socketName,
+                                        android.net.LocalSocketAddress.Namespace.ABSTRACT,
+                                    ),
+                                )
+                                localSocket = sock
+                                val cfg = io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig(
+                                    width = cmd.width,
+                                    height = cmd.height,
+                                    fps = cmd.fps,
+                                    bitrateBps = cmd.bitrateBps,
+                                    autoOffTimeoutMs = cmd.autoOffTimeoutMs,
+                                )
+                                val ok = createdHandle.startMirrorWithPipe(
+                                    outputStream = sock.outputStream,
+                                    config = cfg,
+                                    onBrokenPipe = {
+                                        runCatching { sock.close() }
+                                    },
+                                )
+                                if (ok) {
+                                    emit(ShellDisplayHelperProtocol.LINE_MIRROR_OK)
+                                } else {
+                                    runCatching { sock.close() }
+                                    val err = createdHandle.mirrorSnapshot()?.lastError ?: "mirror_pipe_start_failed"
+                                    emit(ShellDisplayHelperProtocol.encodeError(err))
+                                }
+                            } catch (t: Throwable) {
+                                runCatching { localSocket?.close() }
+                                emit(
+                                    ShellDisplayHelperProtocol.encodeError(
+                                        "mirror_pipe_start_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    trimmed.startsWith(ShellDisplayHelperProtocol.CMD_MIRROR_START_FILE) -> {
+                        val cmd = ShellDisplayHelperProtocol.parseMirrorStartFileCommand(trimmed)
+                        if (cmd == null) {
+                            emit(ShellDisplayHelperProtocol.encodeError("mirror_start_bad_args"))
+                        } else {
+                            try {
+                                val cfg = io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig(
+                                    width = cmd.width,
+                                    height = cmd.height,
+                                    fps = cmd.fps,
+                                    bitrateBps = cmd.bitrateBps,
+                                    autoOffTimeoutMs = cmd.autoOffTimeoutMs,
+                                )
+                                val ok = createdHandle.startMirrorToFile(File(cmd.outputPath), cfg)
+                                if (ok) {
+                                    emit(ShellDisplayHelperProtocol.LINE_MIRROR_OK)
+                                } else {
+                                    val err = createdHandle.mirrorSnapshot()?.lastError ?: "mirror_start_failed"
+                                    emit(ShellDisplayHelperProtocol.encodeError(err))
+                                }
+                            } catch (t: Throwable) {
+                                emit(
+                                    ShellDisplayHelperProtocol.encodeError(
+                                        "mirror_start_failed:${t.javaClass.simpleName}:${t.message ?: "unknown"}",
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                    trimmed.startsWith(ShellDisplayHelperProtocol.CMD_MIRROR_STOP) -> {
+                        val reason = trimmed.removePrefix(ShellDisplayHelperProtocol.CMD_MIRROR_STOP)
+                            .trim()
+                            .ifEmpty { "manual" }
+                        runCatching { createdHandle.stopMirror(reason) }
+                        emit(ShellDisplayHelperProtocol.LINE_MIRROR_OK)
+                    }
+                    trimmed == ShellDisplayHelperProtocol.CMD_MIRROR_KEYFRAME -> {
+                        val ok = runCatching { createdHandle.requestMirrorKeyFrame() }.getOrDefault(false)
+                        if (ok) {
+                            emit(ShellDisplayHelperProtocol.LINE_MIRROR_OK)
+                        } else {
+                            emit(ShellDisplayHelperProtocol.encodeError("mirror_keyframe_unavailable"))
+                        }
+                    }
+                    trimmed == ShellDisplayHelperProtocol.CMD_MIRROR_STATUS -> {
+                        val snap = createdHandle.mirrorSnapshot()
+                        emit(
+                            ShellDisplayHelperProtocol.encodeMirrorStatus(
+                                ShellDisplayHelperProtocol.ShellHelperMirrorStatusPayload(
+                                    displayId = snap?.displayId ?: displayId,
+                                    state = (snap?.state ?: io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF).name,
+                                    encodedFrames = snap?.encodedFrameCount ?: 0L,
+                                    encodedBytes = snap?.encodedBytes ?: 0L,
+                                    keyFrames = snap?.keyFrameCount ?: 0L,
+                                    outputPath = snap?.outputPath,
+                                    stopReason = snap?.stopReason,
+                                    lastError = snap?.lastError,
+                                ),
+                            ),
+                        )
                     }
                     else -> {
                         emit(ShellDisplayHelperProtocol.encodeError("unknown_cmd:$trimmed"))

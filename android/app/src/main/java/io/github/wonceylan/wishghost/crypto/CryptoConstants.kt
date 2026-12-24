@@ -15,6 +15,7 @@ object CryptoConstants {
     const val MSG_TYPE_EVENT_UI_CHANGED = "event.ui_changed"
     const val MSG_TYPE_EVENT_NOTIFICATION = "event.notification"
     const val MSG_TYPE_EVENT_HANDOFF = "event.handoff"
+    const val MSG_TYPE_EVENT_MIRROR_CHUNK = "event.mirror_chunk"
 
     const val MAX_CLOCK_SKEW_SECONDS = 15L
     const val MAX_TTL_SECONDS = 300L

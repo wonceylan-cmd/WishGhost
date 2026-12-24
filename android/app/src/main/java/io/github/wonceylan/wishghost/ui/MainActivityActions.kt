@@ -51,6 +51,16 @@ import io.github.wonceylan.wishghost.guard.LowRiskConfirmWhitelistPolicy
 import io.github.wonceylan.wishghost.guard.LowRiskWhitelistMutationResult
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
 import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
+import io.github.wonceylan.wishghost.pairing.PairingDiagnosticsSnapshot
+import io.github.wonceylan.wishghost.pairing.PairingFailureCategory
+import io.github.wonceylan.wishghost.pairing.PairingFailureDiagnostics
+import io.github.wonceylan.wishghost.pairing.PairingFlowContract
+import io.github.wonceylan.wishghost.pairing.PairingQrProtocol
+import io.github.wonceylan.wishghost.pairing.PairingQrScanActivity
+import io.github.wonceylan.wishghost.pairing.PairingSelfCheckReport
+import io.github.wonceylan.wishghost.pairing.PairingSelfChecker
+import io.github.wonceylan.wishghost.pairing.PairingUiStyle
+import io.github.wonceylan.wishghost.pairing.PhoneQrOfferActivity
 import io.github.wonceylan.wishghost.service.ConnectionState
 import io.github.wonceylan.wishghost.service.ExecutorForegroundService
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
@@ -191,6 +201,7 @@ internal fun MainActivity.importPairingConfig() {
                     summary = "已导入配对配置（device_id=${parsed.config.deviceId}，caPinned=${parsed.config.tlsCaPem != null}）",
                 )
                 runCatching { ExecutorForegroundService.reloadConfig(this) }
+                runPairingSelfCheck(trigger = "legacy_json")
             }.onFailure { err ->
                 pairingFeedbackView.setTextColor(Palette.ERR_TEXT)
                 pairingFeedbackView.text = "加密存储失败：${err.message ?: err.javaClass.simpleName}"
@@ -202,6 +213,7 @@ internal fun MainActivity.importPairingConfig() {
 
 internal fun MainActivity.clearPairingConfig() {
     configStore.clear()
+    ExecutorRuntimeState.syncRelayProfilesFromBundle(null)
     ExecutorRuntimeState.relayTransportHook?.stop("config_cleared")
     runCatching { ExecutorForegroundService.reloadConfig(this) }
     pairingFeedbackView.setTextColor(Palette.TEXT_BODY)
@@ -238,21 +250,7 @@ internal fun MainActivity.openNotificationListenerSettings() {
 }
 
 internal fun MainActivity.onAddNotificationWhitelistClicked() {
-    val pkg = notificationWhitelistInput.text?.toString()?.trim().orEmpty()
-    if (pkg.isEmpty()) {
-        showToast("请输入要添加的应用包名")
-        return
-    }
-    when (val res = notificationWhitelistStore.addPackage(pkg)) {
-        is WhitelistMutationResult.Updated -> {
-            notificationWhitelistInput.setText("")
-            showToast("已加入通知白名单（当前共 ${res.whitelist.size} 项）")
-            refreshNotificationWhitelistSection()
-        }
-        is WhitelistMutationResult.Rejected -> {
-            showToast(res.reason)
-        }
-    }
+    showNotificationAppPickerDialog()
 }
 
 internal fun MainActivity.onRemoveNotificationWhitelistClicked() {
@@ -281,57 +279,29 @@ internal fun MainActivity.onResetNotificationWhitelistClicked() {
 }
 
 internal fun MainActivity.onAddLowRiskWhitelistClicked() {
-    val pkg = lowRiskWhitelistInput.text?.toString()?.trim().orEmpty()
-    if (pkg.isEmpty()) {
-        showToast("请输入要添加的低风险应用包名")
-        return
-    }
-    when (val res = lowRiskWhitelistStore.addPackage(pkg)) {
-        is LowRiskWhitelistMutationResult.Updated -> {
-            lowRiskWhitelistInput.setText("")
-            auditStore.append(
-                taskId = "local-ui",
-                action = "confirm.whitelist.add",
-                resultCode = ErrorCodes.OK,
-                localRequiresApproval = false,
-                summary = "用户在控制台添加敏感确认低风险白名单包：$pkg（共 ${res.whitelist.size} 项）",
-            )
-            showToast("已加入低风险免弹窗白名单（当前共 ${res.whitelist.size} 项）")
-            refreshLowRiskWhitelistSection()
-            refreshAuditSection()
-        }
-        is LowRiskWhitelistMutationResult.Rejected -> {
-            auditStore.append(
-                taskId = "local-ui",
-                action = "confirm.whitelist.add",
-                resultCode = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
-                localRequiresApproval = false,
-                summary = "拒绝添加低风险白名单包（$pkg）：${res.reason}",
-            )
-            showToast(res.reason)
-            refreshAuditSection()
-        }
-    }
+    showLowRiskAppPickerDialog()
 }
 
 internal fun MainActivity.onRemoveLowRiskWhitelistClicked() {
-    val pkg = lowRiskWhitelistInput.text?.toString()?.trim().orEmpty()
-    if (pkg.isEmpty()) {
-        showToast("请输入要移除的应用包名")
-        return
-    }
-    when (val res = lowRiskWhitelistStore.removePackage(pkg)) {
+    showLowRiskRemovePickerDialog()
+}
+
+internal fun MainActivity.onRemoveSingleLowRiskWhitelistItem(
+    packageName: String,
+    displayLabel: String,
+) {
+    when (val res = lowRiskWhitelistStore.removePackage(packageName)) {
         is LowRiskWhitelistMutationResult.Updated -> {
-            lowRiskWhitelistInput.setText("")
             auditStore.append(
                 taskId = "local-ui",
                 action = "confirm.whitelist.remove",
                 resultCode = ErrorCodes.OK,
                 localRequiresApproval = false,
-                summary = "用户在控制台移除敏感确认低风险白名单包：$pkg（剩余 ${res.whitelist.size} 项）",
+                summary = "用户在控制台名单中点击移除低风险免弹窗白名单包：$packageName（剩余 ${res.whitelist.size} 项）",
             )
-            showToast("已更新低风险免弹窗白名单（当前共 ${res.whitelist.size} 项）")
+            showToast("已从低风险免弹窗白名单移除 $displayLabel（剩余 ${res.whitelist.size} 项）")
             refreshLowRiskWhitelistSection()
+            refreshStatusViewsOnly()
             refreshAuditSection()
         }
         is LowRiskWhitelistMutationResult.Rejected -> {
@@ -342,7 +312,6 @@ internal fun MainActivity.onRemoveLowRiskWhitelistClicked() {
 
 internal fun MainActivity.onResetLowRiskWhitelistClicked() {
     val defaults = lowRiskWhitelistStore.resetToDefault()
-    lowRiskWhitelistInput.setText("")
     auditStore.append(
         taskId = "local-ui",
         action = "confirm.whitelist.reset",
@@ -352,6 +321,7 @@ internal fun MainActivity.onResetLowRiskWhitelistClicked() {
     )
     showToast("已恢复默认低风险白名单（共 ${defaults.size} 项）")
     refreshLowRiskWhitelistSection()
+    refreshStatusViewsOnly()
     refreshAuditSection()
 }
 
@@ -575,11 +545,16 @@ internal fun MainActivity.onShizukuBindTestClicked() {
             showToast(bindRes.message)
         }
         is ShizukuOperationResult.Success -> {
+            val handshakeMsg = when (val hsRes = ShizukuManager.handshake()) {
+                is ShizukuOperationResult.Success ->
+                    "v${hsRes.value.serviceVersion}（能力 ${hsRes.value.capabilities.size} 项）"
+                is ShizukuOperationResult.Failure -> "${hsRes.code}: ${hsRes.message}"
+            }
             val pingMsg = when (val pingRes = ShizukuManager.ping()) {
                 is ShizukuOperationResult.Success -> "ping=${pingRes.value}"
                 is ShizukuOperationResult.Failure -> "${pingRes.code}: ${pingRes.message}"
             }
-            showToast("已触发 UserService 绑定（$pingMsg）")
+            showToast("已触发 UserService 绑定（握手=$handshakeMsg；$pingMsg）")
         }
     }
     refreshAllUi()
@@ -649,4 +624,195 @@ internal fun MainActivity.onHandoffResumeClicked() {
     val res = coordinator.resumeHandoff("ui")
     showToast(res.message)
     refreshStatusViewsOnly()
+}
+
+internal fun MainActivity.openPhoneQrOfferPage() {
+    qrPairingLauncher.launch(Intent(this, PhoneQrOfferActivity::class.java))
+}
+
+internal fun MainActivity.openQrScanPage() {
+    qrPairingLauncher.launch(Intent(this, PairingQrScanActivity::class.java))
+}
+
+internal fun MainActivity.openPrivacyAuditReportPage() {
+    startActivity(Intent(this, PrivacyAuditReportActivity::class.java))
+}
+
+internal fun MainActivity.onQrPairingActivityResult(resultCode: Int, data: Intent?) {
+    when (resultCode) {
+        PairingFlowContract.RESULT_PAIRED -> {
+            selectTab(ConsoleTab.PAIRING)
+            refreshAllUi()
+            val brainFp = data?.getStringExtra(PairingFlowContract.EXTRA_BRAIN_SIGN_FP).orEmpty()
+            val deviceId = data?.getStringExtra(PairingFlowContract.EXTRA_DEVICE_ID).orEmpty()
+            pairingFeedbackView.setTextColor(Palette.OK_TEXT)
+            pairingFeedbackView.text = buildString {
+                append("扫码配对已通过 Keystore AES-256-GCM 加密保存")
+                if (deviceId.isNotBlank()) append("（device_id=$deviceId")
+                if (brainFp.isNotBlank()) append("，大脑指纹=$brainFp")
+                if (deviceId.isNotBlank() || brainFp.isNotBlank()) append("）")
+            }
+            showToast("扫码配对导入成功，正在自动自检中继连通与签名...")
+            runPairingSelfCheck(trigger = "qr_pairing")
+        }
+        PairingFlowContract.RESULT_OPEN_LEGACY_JSON -> {
+            selectTab(ConsoleTab.PAIRING)
+            refreshAllUi()
+            if (isContentScrollInitialized()) {
+                contentScroll.post {
+                    contentScroll.fullScroll(View.FOCUS_DOWN)
+                    pairingJsonInput.requestFocus()
+                }
+            }
+            showToast("已切换到旧 JSON 手动导入兜底入口")
+        }
+        else -> {
+            refreshAllUi()
+        }
+    }
+}
+
+internal fun MainActivity.runPairingSelfCheck(trigger: String) {
+    if (!isQrSelfCheckInitialized()) return
+    val saved = configStore.load()
+    if (saved == null) {
+        lastSelfCheckReport = null
+        qrSelfCheckContainer.background = createPillDrawable(Palette.WARN_BG, Palette.WARN_BORDER, 12)
+        qrSelfCheckTitleView.setTextColor(Palette.WARN_TEXT)
+        qrSelfCheckTitleView.text = "配对自检：尚未导入配对配置"
+        qrSelfCheckDetailView.setTextColor(Palette.TEXT_BODY)
+        qrSelfCheckDetailView.text = "请先点击上方「1. 展示手机二维码」与「2. 扫描大脑回程码」，或使用下方旧 JSON 兜底导入。"
+        refreshPairingSelfCheckNotifHint()
+        return
+    }
+
+    selfCheckJob?.cancel()
+    qrSelfCheckContainer.background = createPillDrawable(Palette.BRAND_SOFT, Palette.BRAND_BORDER, 12)
+    qrSelfCheckTitleView.setTextColor(Palette.BRAND_DARK)
+    qrSelfCheckTitleView.text = "配对自检进行中（中继连通 + 签名验通）..."
+    qrSelfCheckDetailView.setTextColor(Palette.TEXT_BODY)
+    qrSelfCheckDetailView.text = "正在校验本机 Keystore 签名、大脑公钥 E2EE 闭环与中继 WSS 连通性..."
+    qrSelfCheckNotifBtn.visibility = View.GONE
+
+    selfCheckJob = uiScope.launch {
+        val report = PairingSelfChecker.run(
+            context = this@runPairingSelfCheck,
+            config = saved,
+            phoneKeys = phoneKeys,
+            isPaused = configStore.isPaused(),
+            auditStore = auditStore,
+        )
+        lastSelfCheckReport = report
+        renderPairingSelfCheckReport(report, trigger)
+        refreshStatusViewsOnly()
+        refreshAuditSection()
+    }
+}
+
+internal fun MainActivity.renderPairingSelfCheckReport(
+    report: PairingSelfCheckReport,
+    trigger: String,
+) {
+    if (!isQrSelfCheckInitialized()) return
+    val triggerLabel = when (trigger) {
+        "qr_pairing" -> "扫码配对后自动自检"
+        "legacy_json" -> "旧 JSON 导入后自动自检"
+        else -> "手动自检"
+    }
+    when {
+        report.allCorePassed && report.notificationGranted -> {
+            qrSelfCheckContainer.background = createPillDrawable(Palette.OK_BG, Palette.OK_BORDER, 12)
+            qrSelfCheckTitleView.setTextColor(Palette.OK_TEXT)
+            qrSelfCheckTitleView.text = "$triggerLabel：全部通过 ✓"
+        }
+        report.allCorePassed -> {
+            qrSelfCheckContainer.background = createPillDrawable(Palette.WARN_BG, Palette.WARN_BORDER, 12)
+            qrSelfCheckTitleView.setTextColor(Palette.WARN_TEXT)
+            qrSelfCheckTitleView.text = "$triggerLabel：核心通过（建议开启通知权限）"
+        }
+        else -> {
+            qrSelfCheckContainer.background = createPillDrawable(Palette.ERR_BG, Palette.ERR_BORDER, 12)
+            qrSelfCheckTitleView.setTextColor(Palette.ERR_TEXT)
+            val failTitle = report.primaryFailureCategory
+                ?.let { PairingFailureDiagnostics.present(it).titleZh }
+                ?: "未通过"
+            qrSelfCheckTitleView.text = "$triggerLabel：$failTitle"
+        }
+    }
+
+    val nextHint = report.primaryFailureCategory?.let { cat ->
+        PairingFailureDiagnostics.present(cat).nextActionZh
+    }
+    qrSelfCheckDetailView.setTextColor(Palette.TEXT_BODY)
+    qrSelfCheckDetailView.text = buildString {
+        appendLine("• 中继连通：${report.relayStatusZh}")
+        appendLine("• 签名验通：${report.signStatusZh}")
+        append("• 通知权限：${report.notificationStatusZh}")
+        if (!nextHint.isNullOrBlank()) {
+            append("\n建议：$nextHint")
+        }
+    }
+    qrSelfCheckNotifBtn.visibility = if (report.notificationGranted) View.GONE else View.VISIBLE
+}
+
+internal fun MainActivity.refreshPairingSelfCheckNotifHint() {
+    if (!isQrSelfCheckInitialized()) return
+    val granted = PairingUiStyle.isNotificationPermissionGranted(this)
+    qrSelfCheckNotifBtn.visibility = if (granted) View.GONE else View.VISIBLE
+}
+
+internal fun MainActivity.requestNotificationPermissionForPairing() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+    ) {
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        return
+    }
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+    }
+    runCatching { startActivity(intent) }.onFailure {
+        showToast("请在系统设置中开启 WishGhost 通知权限")
+    }
+}
+
+internal fun MainActivity.copyPairingDiagnosticsFromMain() {
+    val saved = runCatching { configStore.load() }.getOrNull()
+    val report = lastSelfCheckReport
+    val notifGranted = PairingUiStyle.isNotificationPermissionGranted(this)
+    val phoneSignFp = report?.phoneSignFingerprint ?: cachedSignPubB64?.let { PublicKeyCodec.shortFingerprint(it) }
+    val phoneEcdhFp = report?.phoneEcdhFingerprint ?: cachedEcdhPubB64?.let { PublicKeyCodec.shortFingerprint(it) }
+    val brainSignFp = report?.brainSignFingerprint ?: saved?.let { PublicKeyCodec.shortFingerprint(it.brainSignPubKey) }
+    val sessionPrefix = pairingSessionStore.getActiveSessionNonce()
+        ?.let { PairingQrProtocol.bytesToHex(it).take(8) }
+
+    val category = report?.primaryFailureCategory ?: if (!notifGranted) {
+        PairingFailureCategory.NOTIFICATION_PERMISSION_OFF
+    } else {
+        null
+    }
+    val techCode = when {
+        report != null && !report.relayPassed -> report.relayReasonCode
+        report != null && !report.signPassed -> report.signReasonCode
+        else -> ""
+    }
+    val snapshot = PairingDiagnosticsSnapshot(
+        appVersion = PairingUiStyle.getAppVersionName(this),
+        category = category,
+        summaryZh = report?.summaryZh() ?: "主控制台配对页导出诊断",
+        technicalCode = techCode,
+        phoneSignFingerprint = phoneSignFp,
+        phoneEcdhFingerprint = phoneEcdhFp,
+        brainSignFingerprint = brainSignFp,
+        activeSessionPrefix = sessionPrefix,
+        relayUrl = report?.relayUrl ?: saved?.relayUrl,
+        connectionState = ExecutorRuntimeState.connectionState.value.name,
+        notificationPermissionGranted = notifGranted,
+    )
+    val text = PairingFailureDiagnostics.buildRedactedDiagnosticsText(snapshot)
+    copyTextToClipboard(
+        label = "wishghost_pairing_diagnostics",
+        content = text,
+        toastMessage = "已复制脱敏诊断报告（不含令牌/私钥/完整公钥）",
+    )
 }

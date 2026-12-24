@@ -1,5 +1,7 @@
 package io.github.wonceylan.wishghost.guard
 
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchPolicy
+
 sealed class PolicyDecision {
     abstract val action: String
     abstract val localRequiresApproval: Boolean
@@ -81,6 +83,7 @@ object ActionPolicy {
         "app.foreground",
         "appops.query",
         "battery.stats",
+        "privacy.audit_report",
     )
 
     val phase2OperationWhitelist: Set<String> = setOf(
@@ -159,6 +162,16 @@ object ActionPolicy {
                 action = normalized,
                 errorCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
                 message = "执行器已开启一键停用，拒绝执行任何动作",
+                localRequiresApproval = true,
+            )
+        }
+
+        // 围观镜像开关硬约束：仅允许用户本人在应用内手动拨动或修改设置，禁止任何远程/MCP 动作开启、控制或修改
+        if (MirrorSwitchPolicy.isRemoteMirrorControlAction(normalized)) {
+            return PolicyDecision.Reject(
+                action = normalized,
+                errorCode = ErrorCodes.ERR_UNSUPPORTED_ACTION,
+                message = "围观镜像仅限用户本人在应用内手动开启或设置，禁止远程开启、控制或修改：$normalized",
                 localRequiresApproval = true,
             )
         }

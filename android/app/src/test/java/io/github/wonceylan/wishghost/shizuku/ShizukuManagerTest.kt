@@ -232,6 +232,27 @@ class ShizukuManagerTest {
                 """{"display_id":$displayId,"ok":false,"error_code":"ERR_ACTION_FAILED","diagnostic":"stub"}"""
             override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
                 """{"ok":true,"woken":true,"method":"stub"}"""
+            override fun startMirrorWithPipe(
+                displayId: Int,
+                writeFd: android.os.ParcelFileDescriptor?,
+                width: Int,
+                height: Int,
+                fps: Int,
+                bitrateBps: Int,
+                autoOffTimeoutMs: Long,
+            ): Boolean = false
+            override fun stopMirror(displayId: Int, reason: String?): Boolean = false
+            override fun requestMirrorKeyFrame(displayId: Int): Boolean = false
+            override fun getMirrorSnapshot(displayId: Int): String = "{}"
+            override fun attachMirrorOverlaySurface(
+                displayId: Int,
+                overlaySurface: android.view.Surface?,
+                width: Int,
+                height: Int,
+            ): Boolean = false
+            override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
+            override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
+            override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun launchAppOnDisplayWithOptions(
                 packageName: String?,
@@ -583,6 +604,27 @@ class ShizukuManagerTest {
                 """{"display_id":$displayId,"ok":false,"error_code":"ERR_ACTION_FAILED","diagnostic":"stub"}"""
             override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
                 """{"ok":true,"woken":true,"method":"stub"}"""
+            override fun startMirrorWithPipe(
+                displayId: Int,
+                writeFd: android.os.ParcelFileDescriptor?,
+                width: Int,
+                height: Int,
+                fps: Int,
+                bitrateBps: Int,
+                autoOffTimeoutMs: Long,
+            ): Boolean = false
+            override fun stopMirror(displayId: Int, reason: String?): Boolean = false
+            override fun requestMirrorKeyFrame(displayId: Int): Boolean = false
+            override fun getMirrorSnapshot(displayId: Int): String = "{}"
+            override fun attachMirrorOverlaySurface(
+                displayId: Int,
+                overlaySurface: android.view.Surface?,
+                width: Int,
+                height: Int,
+            ): Boolean = false
+            override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
+            override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
+            override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun injectTap(displayId: Int, x: Float, y: Float): Boolean = true
             override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean = true

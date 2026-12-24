@@ -146,6 +146,98 @@ internal fun VirtualDisplayActionHandlers.handleKey(params: JsonObject): ActionE
     }
 }
 
+/**
+ * 默认质量截图信封体积预算与自适应降级策略（纯 JVM 可测）。
+ *
+ * 膨胀计算：
+ * - 内层 `image_base64` 对原始 JPEG 做 Base64 编码（4/3）；
+ * - 外层信封对 AES-256-GCM 密文再次 Base64 编码（4/3）；
+ * - 叠加内外层 JSON 元数据与 GCM Tag 后，单张截图原始 JPEG 安全上限约 140 KiB
+ *   （留足余量低于 [io.github.wonceylan.wishghost.crypto.CryptoConstants.MAX_ENVELOPE_BYTES] = 262_144 B）。
+ *
+ * 选型理由（自适应降质量/缩小宽度 vs 分片）：
+ * - 不破坏现有 MCP / brain-client 单包 `data.image_base64` 契约；
+ * - 简单画面保持高清（默认 720px / q70），复杂高熵画面自动逐步降质量/分辨率保证一次装进单信封。
+ */
+internal object CaptureEnvelopeBudget {
+    // 基于 H264Chunker 统一双重 Base64 公式计算，并额外预留 4 KiB 头部/字段余量
+    val MAX_SAFE_RAW_JPEG_BYTES: Int =
+        (io.github.wonceylan.wishghost.mirror.H264Chunker.computeSafeMaxRawChunkBytes() - 4096)
+            .coerceAtLeast(64 * 1024)
+
+    data class CaptureAttemptSpec(
+        val maxWidth: Int,
+        val quality: Int,
+    )
+
+    data class AdaptiveCaptureResult(
+        val bytes: ByteArray,
+        val actualMaxWidth: Int,
+        val actualQuality: Int,
+        val steppedDown: Boolean,
+        val attempts: Int,
+    )
+
+    fun buildAttemptPlan(initialMaxWidth: Int, initialQuality: Int): List<CaptureAttemptSpec> {
+        val candidates = ArrayList<CaptureAttemptSpec>(6)
+        candidates += CaptureAttemptSpec(initialMaxWidth, initialQuality)
+        val fallbackSteps = listOf(
+            CaptureAttemptSpec(initialMaxWidth, 55),
+            CaptureAttemptSpec(initialMaxWidth, 40),
+            CaptureAttemptSpec(minOf(initialMaxWidth, 640), 35),
+            CaptureAttemptSpec(minOf(initialMaxWidth, 540), 30),
+            CaptureAttemptSpec(minOf(initialMaxWidth, 480), 25),
+        )
+        for (step in fallbackSteps) {
+            if (step.maxWidth <= 0 || step.quality <= 0) continue
+            val isRedundant = candidates.any {
+                it.maxWidth == step.maxWidth && it.quality <= step.quality
+            }
+            if (!isRedundant) {
+                candidates += step
+            }
+        }
+        return candidates
+    }
+
+    fun captureWithinEnvelopeBudget(
+        initialMaxWidth: Int,
+        initialQuality: Int,
+        fetcher: (maxWidth: Int, quality: Int) -> ShizukuOperationResult<ByteArray>,
+    ): ShizukuOperationResult<AdaptiveCaptureResult> {
+        val plan = buildAttemptPlan(initialMaxWidth, initialQuality)
+        var lastOversizedBytes = 0
+        var lastSpec = plan.first()
+        for ((idx, spec) in plan.withIndex()) {
+            lastSpec = spec
+            when (val res = fetcher(spec.maxWidth, spec.quality)) {
+                is ShizukuOperationResult.Failure -> return res
+                is ShizukuOperationResult.Success -> {
+                    val bytes = res.value
+                    if (bytes.isEmpty() || bytes.size <= MAX_SAFE_RAW_JPEG_BYTES) {
+                        return ShizukuOperationResult.Success(
+                            AdaptiveCaptureResult(
+                                bytes = bytes,
+                                actualMaxWidth = spec.maxWidth,
+                                actualQuality = spec.quality,
+                                steppedDown = idx > 0,
+                                attempts = idx + 1,
+                            ),
+                        )
+                    }
+                    lastOversizedBytes = bytes.size
+                }
+            }
+        }
+        val estimatedEnv = io.github.wonceylan.wishghost.mirror.H264Chunker.estimateEnvelopeBytes(lastOversizedBytes)
+        return ShizukuOperationResult.Failure(
+            code = ErrorCodes.ERR_ACTION_FAILED,
+            message = "截图经自适应压缩仍超出信封上限（raw=${lastOversizedBytes}B, est_env=${estimatedEnv}B, max_raw=${MAX_SAFE_RAW_JPEG_BYTES}B, last=${lastSpec.maxWidth}px/q${lastSpec.quality}）",
+            status = io.github.wonceylan.wishghost.shizuku.ShizukuStatus.READY,
+        )
+    }
+}
+
 internal fun VirtualDisplayActionHandlers.handleCapture(params: JsonObject): ActionExecutionOutcome {
     val action = "display.capture"
     val displayId = parseRequiredVirtualDisplayId(action, params)
@@ -169,10 +261,17 @@ internal fun VirtualDisplayActionHandlers.handleCapture(params: JsonObject): Act
 
     checkDisplayWindowGuard(action, displayId)?.let { return it }
 
-    return when (val result = shizukuOps.captureFrame(displayId, maxWidth, quality)) {
+    return when (
+        val result = CaptureEnvelopeBudget.captureWithinEnvelopeBudget(
+            initialMaxWidth = maxWidth,
+            initialQuality = quality,
+            fetcher = { w, q -> shizukuOps.captureFrame(displayId, w, q) },
+        )
+    ) {
         is ShizukuOperationResult.Failure -> shizukuFailureOutcome(action, result)
         is ShizukuOperationResult.Success -> {
-            val bytes = result.value
+            val adaptive = result.value
+            val bytes = adaptive.bytes
             if (bytes.isEmpty()) {
                 ActionExecutionOutcome(
                     ok = false,
@@ -210,12 +309,17 @@ internal fun VirtualDisplayActionHandlers.handleCapture(params: JsonObject): Act
                             put("mime_type", CAPTURE_MIME_TYPE)
                             put("encoding", "base64")
                             put("byte_count", bytes.size)
-                            put("max_width", maxWidth)
-                            put("quality", quality)
+                            put("max_width", adaptive.actualMaxWidth)
+                            put("quality", adaptive.actualQuality)
+                            if (adaptive.steppedDown) {
+                                put("requested_max_width", maxWidth)
+                                put("requested_quality", quality)
+                                put("compressed_to_fit_envelope", true)
+                            }
                             put("image_base64", encoded)
                         },
                         // 截图审计摘要严格只记录字节数，绝不写入图像内容或 Base64
-                        auditSummary = "display.capture 成功：display_id=$displayId, bytes=${bytes.size}",
+                        auditSummary = "display.capture 成功：display_id=$displayId, bytes=${bytes.size}${if (adaptive.steppedDown) ", adjusted=${adaptive.actualMaxWidth}px/q${adaptive.actualQuality}" else ""}",
                     )
                 }
             }

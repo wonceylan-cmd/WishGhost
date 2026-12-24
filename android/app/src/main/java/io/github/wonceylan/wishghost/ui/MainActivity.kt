@@ -19,6 +19,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -53,6 +54,10 @@ import io.github.wonceylan.wishghost.guard.LowRiskWhitelistMutationResult
 import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
 import io.github.wonceylan.wishghost.guard.SharedPrefsDangerousPermissionSwitchStore
 import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchPolicy
+import io.github.wonceylan.wishghost.mirror.SharedPrefsMirrorSwitchStore
+import io.github.wonceylan.wishghost.pairing.PairingSelfCheckReport
+import io.github.wonceylan.wishghost.pairing.SharedPrefsPairingSessionStore
 import io.github.wonceylan.wishghost.service.ConnectionState
 import io.github.wonceylan.wishghost.service.ExecutorForegroundService
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
@@ -145,8 +150,12 @@ class MainActivity : ComponentActivity() {
     internal lateinit var notificationWhitelistStore: SharedPrefsNotificationWhitelistStore
     internal lateinit var lowRiskWhitelistStore: SharedPrefsLowRiskWhitelistStore
     internal lateinit var dangerousPermissionSwitchStore: SharedPrefsDangerousPermissionSwitchStore
+    internal lateinit var mirrorSwitchStore: SharedPrefsMirrorSwitchStore
+    internal lateinit var pairingSessionStore: SharedPrefsPairingSessionStore
     internal val dangerousPermissionSwitchRows =
         mutableMapOf<DangerousPermissionCategory, DangerousPermissionSwitchRowViews>()
+    internal var mirrorSwitchCardViews: MirrorSwitchCardViews? = null
+    internal var relayProfileCardViews: RelayProfileCardViews? = null
 
     internal lateinit var contentScroll: ScrollView
     internal val tabButtons = mutableMapOf<ConsoleTab, TextView>()
@@ -190,8 +199,8 @@ class MainActivity : ComponentActivity() {
     internal lateinit var notificationWhitelistListView: TextView
     internal lateinit var notificationWhitelistInput: EditText
     internal lateinit var lowRiskWhitelistSummaryView: TextView
-    internal lateinit var lowRiskWhitelistListView: TextView
-    internal lateinit var lowRiskWhitelistInput: EditText
+    internal lateinit var lowRiskWhitelistListContainer: LinearLayout
+    internal var lowRiskWhitelistRenderSeq: Int = 0
 
     internal lateinit var phoneKeyStorageView: TextView
     internal lateinit var phoneSignPubKeyView: TextView
@@ -199,6 +208,12 @@ class MainActivity : ComponentActivity() {
 
     internal lateinit var pairingJsonInput: EditText
     internal lateinit var pairingFeedbackView: TextView
+    internal lateinit var qrSelfCheckContainer: LinearLayout
+    internal lateinit var qrSelfCheckTitleView: TextView
+    internal lateinit var qrSelfCheckDetailView: TextView
+    internal lateinit var qrSelfCheckNotifBtn: Button
+    internal var lastSelfCheckReport: PairingSelfCheckReport? = null
+    internal var selfCheckJob: Job? = null
     internal lateinit var auditListContainer: LinearLayout
     internal lateinit var auditSummaryView: TextView
 
@@ -211,6 +226,11 @@ class MainActivity : ComponentActivity() {
     internal var suppressSensitiveConfirmListener = false
     internal var suppressUninstallProtectListener = false
     internal var suppressDangerousSwitchListeners = false
+    internal var suppressMirrorSwitchListener = false
+    internal var suppressAutoFailoverListener = false
+    private val hostActivityToken: String by lazy {
+        "${javaClass.name}@${System.identityHashCode(this)}"
+    }
 
     internal val prettyJson = Json { prettyPrint = true }
 
@@ -223,6 +243,13 @@ class MainActivity : ComponentActivity() {
         } else {
             showToast("未授予通知权限，无法显示常驻状态栏通知")
         }
+        refreshPairingSelfCheckNotifHint()
+    }
+
+    internal val qrPairingLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        onQrPairingActivityResult(result.resultCode, result.data)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -230,6 +257,7 @@ class MainActivity : ComponentActivity() {
         configStore = EncryptedPairingConfigStore(this)
         auditStore = SqliteAuditLogStore(this)
         phoneKeys = AndroidKeystorePhoneKeyProvider(this)
+        pairingSessionStore = SharedPrefsPairingSessionStore(this)
         notificationWhitelistStore = SharedPrefsNotificationWhitelistStore(this)
         lowRiskWhitelistStore = SharedPrefsLowRiskWhitelistStore(this)
         dangerousPermissionSwitchStore = SharedPrefsDangerousPermissionSwitchStore(
@@ -247,11 +275,35 @@ class MainActivity : ComponentActivity() {
             },
             bindToGlobalCache = true,
         )
+        mirrorSwitchStore = SharedPrefsMirrorSwitchStore(
+            context = this,
+            onExternalChange = { next ->
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) {
+                        ExecutorRuntimeState.setMirrorState(
+                            MirrorSwitchPolicy.mergePersistedIntoRuntime(
+                                ExecutorRuntimeState.mirrorState.value,
+                                next,
+                            ),
+                        )
+                        refreshMirrorSwitchCard()
+                    }
+                }
+            },
+        )
+        ExecutorRuntimeState.setMirrorState(
+            MirrorSwitchPolicy.mergePersistedIntoRuntime(
+                ExecutorRuntimeState.mirrorState.value,
+                mirrorSwitchStore.loadSnapshot(),
+            ),
+        )
         ExecutorRuntimeState.hydrateFromStorage(
             paused = configStore.isPaused(),
             followSleeping = configStore.isFollowSleeping(),
             lastMuseSeenMs = configStore.getLastMuseSeenMs(),
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
+            relayBundle = configStore.loadBundle(),
+            autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
         )
         ShizukuManager.initialize(this)
         DhizukuManager.initialize(this)
@@ -269,14 +321,32 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val onMainDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            (display?.displayId ?: Display.DEFAULT_DISPLAY) == Display.DEFAULT_DISPLAY
+        } else {
+            true
+        }
+        ExecutorRuntimeState.onHostActivityResumed(hostActivityToken, onMainDisplay)
         ExecutorRuntimeState.hydrateFromStorage(
             paused = configStore.isPaused(),
             followSleeping = configStore.isFollowSleeping(),
             lastMuseSeenMs = configStore.getLastMuseSeenMs(),
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
+            relayBundle = configStore.loadBundle(),
+            autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
         )
         ensureConnectionServiceStartedOnOpen()
         dangerousPermissionSwitchStore.reloadFromStorage()
+        mirrorSwitchStore.reloadFromStorage()
+        ExecutorRuntimeState.setMirrorState(
+            MirrorSwitchPolicy.mergePersistedIntoRuntime(
+                ExecutorRuntimeState.mirrorState.value,
+                mirrorSwitchStore.loadSnapshot(),
+            ),
+        )
+        if (mirrorSwitchStore.isEnabled() && ExecutorRuntimeState.isForegroundServiceRunning.value) {
+            runCatching { ExecutorForegroundService.sendMirrorSync(this) }
+        }
         ShizukuManager.refreshStatus(this)
         DhizukuManager.refreshStatus(this)
         syncDhizukuUninstallProtectionAsync()
@@ -301,16 +371,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        ExecutorRuntimeState.onHostActivityPausedOrStopped(hostActivityToken)
+        super.onPause()
+    }
+
     override fun onStop() {
+        ExecutorRuntimeState.onHostActivityPausedOrStopped(hostActivityToken)
         stateObserverJob?.cancel()
         stateObserverJob = null
         super.onStop()
     }
 
     override fun onDestroy() {
+        ExecutorRuntimeState.onHostActivityPausedOrStopped(hostActivityToken)
         uiScope.cancel()
         if (::dangerousPermissionSwitchStore.isInitialized) {
             dangerousPermissionSwitchStore.dispose()
+        }
+        if (::mirrorSwitchStore.isInitialized) {
+            mirrorSwitchStore.dispose()
         }
         auditStore.close()
         super.onDestroy()
@@ -330,6 +410,10 @@ class MainActivity : ComponentActivity() {
                 ShizukuManager.state,
                 DhizukuManager.state,
                 ExecutorRuntimeState.activeHandoff,
+                ExecutorRuntimeState.mirrorState,
+                ExecutorRuntimeState.activeRelayProfileIndex,
+                ExecutorRuntimeState.activeRelayProfileName,
+                ExecutorRuntimeState.autoFailoverEnabled,
             ) { values ->
                 values
             }.collect {
@@ -375,4 +459,5 @@ class MainActivity : ComponentActivity() {
     internal fun isDhizukuPermStatusViewInitialized(): Boolean = ::dhizukuPermStatusView.isInitialized
     internal fun isDhizukuAuthBtnInitialized(): Boolean = ::dhizukuAuthBtn.isInitialized
     internal fun isUninstallProtectSwitchInitialized(): Boolean = ::uninstallProtectSwitch.isInitialized
+    internal fun isQrSelfCheckInitialized(): Boolean = ::qrSelfCheckContainer.isInitialized
 }

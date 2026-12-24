@@ -62,6 +62,9 @@ internal class MuseShizukuServiceCore(
     internal val sessionLock = Any()
     internal val sessions = LinkedHashMap<Int, VirtualDisplayHandle>()
     internal val retentionStates = LinkedHashMap<Int, DisplayTaskRetentionState>()
+    internal val lastMirrorStartErrors = LinkedHashMap<Int, String>()
+    internal val unknownTransactions = ArrayList<UnknownTransactionRecord>()
+    internal var unknownTransactionCount: Int = 0
     internal val json = Json {
         encodeDefaults = true
         explicitNulls = false
@@ -72,6 +75,7 @@ internal class MuseShizukuServiceCore(
             val copy = sessions.values.toList()
             sessions.clear()
             retentionStates.clear()
+            lastMirrorStartErrors.clear()
             copy
         }
         for (handle in toRelease) {
@@ -89,8 +93,32 @@ internal class MuseShizukuServiceCore(
     fun ping(): String {
         HiddenApiSupport.ensureExempted()
         val count = synchronized(sessionLock) { sessions.size }
-        return "pong:uid=${backend.processUid()},pkg=${backend.fakePackageName()},displays=$count"
+        return "pong:ver=${ShizukuServiceContract.USER_SERVICE_VERSION},uid=${backend.processUid()},pkg=${backend.fakePackageName()},displays=$count"
     }
+
+    fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
+
+    fun getCapabilities(): List<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES
+
+    fun recordUnknownTransaction(
+        code: Int,
+        message: String,
+        recordedAtMs: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(sessionLock) {
+            unknownTransactionCount++
+            unknownTransactions.add(UnknownTransactionRecord(code = code, message = message, recordedAtMs = recordedAtMs))
+            while (unknownTransactions.size > MAX_UNKNOWN_TRANSACTION_RECORDS) {
+                unknownTransactions.removeAt(0)
+            }
+        }
+    }
+
+    fun lastUnknownTransactionRecord(): UnknownTransactionRecord? =
+        synchronized(sessionLock) { unknownTransactions.lastOrNull() }
+
+    fun getUnknownTransactionCount(): Int =
+        synchronized(sessionLock) { unknownTransactionCount }
 
     fun createVirtualDisplay(name: String?, width: Int, height: Int, densityDpi: Int): Int {
         return createVirtualDisplayWithReportInternal(name, width, height, densityDpi).displayId
@@ -160,6 +188,7 @@ internal class MuseShizukuServiceCore(
         synchronized(sessionLock) {
             sessions[handle.displayId] = handle
             retentionStates[handle.displayId] = DisplayTaskRetentionState()
+            lastMirrorStartErrors.remove(handle.displayId)
         }
         val imeOutcome = handle.imePolicyOutcome
         return VirtualDisplayCreateResult(
@@ -557,6 +586,144 @@ internal class MuseShizukuServiceCore(
         }
     }
 
+    internal fun recordMirrorStartFailure(displayId: Int, reason: String) {
+        synchronized(sessionLock) {
+            lastMirrorStartErrors[displayId] = reason
+        }
+    }
+
+    fun startMirrorWithPipe(
+        displayId: Int,
+        outputStream: java.io.OutputStream?,
+        config: io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig,
+    ): Boolean {
+        if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
+            runCatching { outputStream?.close() }
+            throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止对主屏或无效 displayId=$displayId 开启镜像")
+        }
+        if (outputStream == null) {
+            val reason = "writeFd_null: 管道写端为空(displayId=$displayId)"
+            runCatching { android.util.Log.e(LOG_TAG, "startMirrorWithPipe rejected: $reason") }
+            recordMirrorStartFailure(displayId, reason)
+            return false
+        }
+        config.validate()
+        val (handle, activeIds) = synchronized(sessionLock) {
+            sessions[displayId] to sessions.keys.sorted()
+        }
+        if (handle == null) {
+            val reason = "virtual_display_session_missing: displayId=$displayId 不在活跃会话中(active=$activeIds)"
+            runCatching { android.util.Log.e(LOG_TAG, "startMirrorWithPipe rejected: $reason") }
+            recordMirrorStartFailure(displayId, reason)
+            runCatching { outputStream.close() }
+            return false
+        }
+        val ok = handle.startMirrorWithPipe(outputStream, config)
+        if (ok) {
+            synchronized(sessionLock) {
+                lastMirrorStartErrors.remove(displayId)
+            }
+        } else {
+            val handleErr = runCatching { handle.mirrorSnapshot()?.lastError }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: "mirror_handle_start_returned_false"
+            runCatching {
+                android.util.Log.e(LOG_TAG, "startMirrorWithPipe failed on handle (displayId=$displayId): $handleErr")
+            }
+            recordMirrorStartFailure(displayId, handleErr)
+        }
+        return ok
+    }
+
+    fun stopMirror(displayId: Int, reason: String = "manual"): Boolean {
+        if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) return false
+        val handle = synchronized(sessionLock) { sessions[displayId] } ?: return false
+        handle.stopMirror(reason)
+        return true
+    }
+
+    fun requestMirrorKeyFrame(displayId: Int): Boolean {
+        if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) return false
+        val handle = synchronized(sessionLock) { sessions[displayId] } ?: return false
+        return handle.requestMirrorKeyFrame()
+    }
+
+    fun attachMirrorOverlaySurface(
+        displayId: Int,
+        overlaySurface: android.view.Surface?,
+        width: Int,
+        height: Int,
+    ): Boolean {
+        if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
+            runCatching { overlaySurface?.release() }
+            throw IllegalArgumentException("${ErrorCodes.ERR_INVALID_PARAMS}: 禁止对主屏或无效 displayId=$displayId 挂载悬浮窗直显")
+        }
+        if (overlaySurface == null || width <= 0 || height <= 0) {
+            runCatching { overlaySurface?.release() }
+            val reason = "overlay_surface_invalid(displayId=$displayId, size=${width}x$height)"
+            recordMirrorStartFailure(displayId, reason)
+            return false
+        }
+        val (handle, activeIds) = synchronized(sessionLock) {
+            sessions[displayId] to sessions.keys.sorted()
+        }
+        if (handle == null) {
+            runCatching { overlaySurface.release() }
+            val reason = "virtual_display_session_missing: displayId=$displayId 不在活跃会话中(active=$activeIds)"
+            recordMirrorStartFailure(displayId, reason)
+            return false
+        }
+        val ok = runCatching {
+            handle.attachMirrorOverlaySurface(overlaySurface, width, height)
+        }.getOrElse { err ->
+            runCatching { overlaySurface.release() }
+            recordMirrorStartFailure(displayId, "${err.javaClass.simpleName}: ${err.message ?: "unknown"}")
+            false
+        }
+        if (ok) {
+            synchronized(sessionLock) { lastMirrorStartErrors.remove(displayId) }
+        } else {
+            val handleErr = runCatching { handle.mirrorSnapshot()?.lastError }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: "overlay_surface_attach_failed"
+            recordMirrorStartFailure(displayId, handleErr)
+        }
+        return ok
+    }
+
+    fun detachMirrorOverlaySurface(displayId: Int, reason: String = "overlay_detached"): Boolean {
+        if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) return false
+        val handle = synchronized(sessionLock) { sessions[displayId] } ?: return false
+        handle.detachMirrorOverlaySurface(reason)
+        return true
+    }
+
+    fun getMirrorSnapshotJson(displayId: Int): String {
+        val (handle, recordedError) = synchronized(sessionLock) {
+            sessions[displayId] to lastMirrorStartErrors[displayId]
+        }
+        val snap = handle?.mirrorSnapshot()
+        val effectiveError = snap?.lastError?.takeIf { it.isNotBlank() } ?: recordedError
+        val effectiveState = when {
+            snap != null && (snap.state != io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF || effectiveError.isNullOrBlank()) -> snap.state
+            !effectiveError.isNullOrBlank() -> io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR
+            else -> io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF
+        }
+        val payload = ShellDisplayHelperProtocol.ShellHelperMirrorStatusPayload(
+            displayId = snap?.displayId ?: displayId,
+            state = effectiveState.name,
+            encodedFrames = snap?.encodedFrameCount ?: 0L,
+            encodedBytes = snap?.encodedBytes ?: 0L,
+            keyFrames = snap?.keyFrameCount ?: 0L,
+            outputPath = snap?.outputPath,
+            stopReason = snap?.stopReason,
+            lastError = effectiveError,
+        )
+        return json.encodeToString(payload)
+    }
+
     fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String {
         return json.encodeToString(
             wakeUpDeviceInternal(
@@ -742,6 +909,7 @@ internal class MuseShizukuServiceCore(
     )
 
     companion object {
+        private const val LOG_TAG = "MuseShizukuCore"
         internal const val MOTION_ACTION_DOWN = 0
         internal const val MOTION_ACTION_UP = 1
         internal const val MOTION_ACTION_MOVE = 2
@@ -754,6 +922,7 @@ internal class MuseShizukuServiceCore(
         internal const val TARGET_SWIPE_STEP_MS = 12L
         internal const val MAX_SWIPE_STEP_MS = 16L
         internal const val MAX_SWIPE_DURATION_MS = 60_000L
+        internal const val MAX_UNKNOWN_TRANSACTION_RECORDS = 20
         internal const val DEFAULT_CAPTURE_QUALITY = 80
         internal const val UNSPECIFIED_TASK_ID = -1
         internal const val MIGRATE_POLICY_AUTO = "auto"

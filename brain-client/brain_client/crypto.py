@@ -36,10 +36,12 @@ MSG_TYPE_RESPONSE = "task.response"
 MSG_TYPE_EVENT_UI_CHANGED = "event.ui_changed"
 MSG_TYPE_EVENT_NOTIFICATION = "event.notification"
 MSG_TYPE_EVENT_HANDOFF = "event.handoff"
+MSG_TYPE_EVENT_MIRROR_CHUNK = "event.mirror_chunk"
 ALLOWED_EVENT_MSG_TYPES: tuple[str, ...] = (
     MSG_TYPE_EVENT_UI_CHANGED,
     MSG_TYPE_EVENT_NOTIFICATION,
     MSG_TYPE_EVENT_HANDOFF,
+    MSG_TYPE_EVENT_MIRROR_CHUNK,
 )
 
 MAX_CLOCK_SKEW_SECONDS = 15
@@ -424,6 +426,7 @@ def build_envelope(
         MSG_TYPE_EVENT_UI_CHANGED,
         MSG_TYPE_EVENT_NOTIFICATION,
         MSG_TYPE_EVENT_HANDOFF,
+        MSG_TYPE_EVENT_MIRROR_CHUNK,
     ):
         raise ProtocolError(f"非法 msg_type: {msg_type!r}", code=ERR_INVALID_PARAMS)
     if not is_valid_safe_id(task_id, 8, 64):

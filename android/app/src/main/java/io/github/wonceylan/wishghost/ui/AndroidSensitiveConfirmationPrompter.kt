@@ -57,15 +57,20 @@ class AndroidSensitiveConfirmationPrompter(
             return SensitiveConfirmationOutcome.UNAVAILABLE
         }
 
-        val a11yService = ExecutorRuntimeState.currentAccessibilityService()
-        if (a11yService != null) {
-            val overlayOutcome = showAccessibilityOverlayCard(a11yService, request)
-            if (overlayOutcome != null) {
-                return overlayOutcome
+        ExecutorRuntimeState.beginSensitiveConfirmation()
+        return try {
+            val a11yService = ExecutorRuntimeState.currentAccessibilityService()
+            if (a11yService != null) {
+                val overlayOutcome = showAccessibilityOverlayCard(a11yService, request)
+                if (overlayOutcome != null) {
+                    return overlayOutcome
+                }
             }
-        }
 
-        return showFallbackDialogActivity(ctx, request)
+            showFallbackDialogActivity(ctx, request)
+        } finally {
+            ExecutorRuntimeState.endSensitiveConfirmation()
+        }
     }
 
     private fun showAccessibilityOverlayCard(

@@ -1,11 +1,17 @@
 package io.github.wonceylan.wishghost.service
 
 import io.github.wonceylan.wishghost.config.PairingConfig
+import io.github.wonceylan.wishghost.config.RelayFailoverPolicy
+import io.github.wonceylan.wishghost.config.RelayProfileBundle
+import io.github.wonceylan.wishghost.config.RelayProfileNaming
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchState
+import io.github.wonceylan.wishghost.mirror.RuntimeForegroundActivities
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 手机端连接状态机（对齐 protocol.md 第 6 节）。
@@ -206,6 +212,32 @@ object ExecutorRuntimeState {
     private val _activeHandoff = MutableStateFlow<ActiveHandoffState?>(null)
     val activeHandoff: StateFlow<ActiveHandoffState?> = _activeHandoff.asStateFlow()
 
+    private val _mirrorState = MutableStateFlow(MirrorSwitchState())
+    val mirrorState: StateFlow<MirrorSwitchState> = _mirrorState.asStateFlow()
+
+    private val _activeRelayProfileIndex = MutableStateFlow(0)
+    val activeRelayProfileIndex: StateFlow<Int> = _activeRelayProfileIndex.asStateFlow()
+
+    private val _activeRelayProfileName = MutableStateFlow<String?>(null)
+    val activeRelayProfileName: StateFlow<String?> = _activeRelayProfileName.asStateFlow()
+
+    private val _activeRelayProfileHost = MutableStateFlow<String?>(null)
+    val activeRelayProfileHost: StateFlow<String?> = _activeRelayProfileHost.asStateFlow()
+
+    private val _relayProfileCount = MutableStateFlow(0)
+    val relayProfileCount: StateFlow<Int> = _relayProfileCount.asStateFlow()
+
+    private val _autoFailoverEnabled = MutableStateFlow(false)
+    val autoFailoverEnabled: StateFlow<Boolean> = _autoFailoverEnabled.asStateFlow()
+
+    private val hostForegroundActivities = RuntimeForegroundActivities<String>()
+    private val _isHostInForeground = MutableStateFlow(false)
+    val isHostInForeground: StateFlow<Boolean> = _isHostInForeground.asStateFlow()
+
+    private val activeSensitiveConfirmationCount = AtomicInteger(0)
+    private val _isSensitiveConfirmationActive = MutableStateFlow(false)
+    val isSensitiveConfirmationActive: StateFlow<Boolean> = _isSensitiveConfirmationActive.asStateFlow()
+
     @Volatile
     var foregroundPackage: String? = null
         private set
@@ -244,6 +276,8 @@ object ExecutorRuntimeState {
         followSleeping: Boolean,
         lastMuseSeenMs: Long,
         sensitiveConfirmEnabled: Boolean = true,
+        relayBundle: RelayProfileBundle? = null,
+        autoFailoverEnabled: Boolean? = null,
     ) {
         _sensitiveConfirmEnabled.value = sensitiveConfirmEnabled
         if (lastMuseSeenMs > _lastMuseSeenMs.value) {
@@ -257,6 +291,61 @@ object ExecutorRuntimeState {
                 FollowModeState.STANDBY
             }
         }
+        if (relayBundle != null || autoFailoverEnabled != null) {
+            if (relayBundle != null) {
+                syncRelayProfilesFromBundle(relayBundle, autoFailoverEnabled)
+            } else if (autoFailoverEnabled != null) {
+                _autoFailoverEnabled.value = autoFailoverEnabled
+            }
+        }
+    }
+
+    fun updateActiveRelayProfile(
+        index: Int,
+        name: String?,
+        hostSummary: String? = null,
+        profileCount: Int = if (name != null) maxOf(1, index + 1) else 0,
+        secretTokens: Collection<String> = emptyList(),
+    ) {
+        val redacted = RelayFailoverPolicy.sanitizeReasonForLog(name, secretTokens)
+        val safeName = RelayProfileNaming.sanitizeName(redacted)
+        val safeHost = RelayFailoverPolicy.sanitizeReasonForLog(hostSummary, secretTokens)
+            ?.take(64)
+            ?.takeIf { it.isNotEmpty() }
+        _activeRelayProfileIndex.value = index.coerceAtLeast(0)
+        _activeRelayProfileName.value = safeName
+        _activeRelayProfileHost.value = safeHost
+        _relayProfileCount.value = profileCount.coerceAtLeast(0)
+    }
+
+    fun syncRelayProfilesFromBundle(
+        bundle: RelayProfileBundle?,
+        autoFailoverEnabled: Boolean? = null,
+    ) {
+        if (bundle == null) {
+            _activeRelayProfileIndex.value = 0
+            _activeRelayProfileName.value = null
+            _activeRelayProfileHost.value = null
+            _relayProfileCount.value = 0
+        } else {
+            val active = bundle.activeProfile()
+            val secrets = bundle.profiles.map { it.deviceToken }
+            val fallbackName = "中继 ${bundle.activeIndex + 1}"
+            val safeName = RelayProfileNaming.sanitizeName(
+                RelayFailoverPolicy.sanitizeReasonForLog(active.name, secrets),
+            ) ?: fallbackName
+            _activeRelayProfileIndex.value = bundle.activeIndex
+            _activeRelayProfileName.value = safeName
+            _activeRelayProfileHost.value = active.hostSummary()
+            _relayProfileCount.value = bundle.profiles.size
+        }
+        if (autoFailoverEnabled != null) {
+            _autoFailoverEnabled.value = autoFailoverEnabled
+        }
+    }
+
+    fun setAutoFailoverEnabled(enabled: Boolean) {
+        _autoFailoverEnabled.value = enabled
     }
 
     fun setSensitiveConfirmEnabled(enabled: Boolean) {
@@ -326,6 +415,28 @@ object ExecutorRuntimeState {
 
     fun setActiveHandoff(state: ActiveHandoffState?) {
         _activeHandoff.value = state
+    }
+
+    fun setMirrorState(state: MirrorSwitchState) {
+        _mirrorState.value = state
+    }
+
+    fun onHostActivityResumed(activityToken: String, onMainDisplay: Boolean = true) {
+        _isHostInForeground.value = hostForegroundActivities.resume(activityToken, onMainDisplay)
+    }
+
+    fun onHostActivityPausedOrStopped(activityToken: String) {
+        _isHostInForeground.value = hostForegroundActivities.remove(activityToken)
+    }
+
+    fun beginSensitiveConfirmation() {
+        val count = activeSensitiveConfirmationCount.incrementAndGet()
+        _isSensitiveConfirmationActive.value = count > 0
+    }
+
+    fun endSensitiveConfirmation() {
+        val count = activeSensitiveConfirmationCount.updateAndGet { prev -> (prev - 1).coerceAtLeast(0) }
+        _isSensitiveConfirmationActive.value = count > 0
     }
 
     fun hasActiveVirtualDisplay(): Boolean = _activeVirtualDisplayIds.value.isNotEmpty()

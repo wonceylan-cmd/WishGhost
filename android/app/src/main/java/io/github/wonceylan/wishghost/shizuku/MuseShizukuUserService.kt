@@ -1,6 +1,9 @@
 package io.github.wonceylan.wishghost.shizuku
 
 import android.content.Context
+import android.os.ParcelFileDescriptor
+import io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig
+import io.github.wonceylan.wishghost.mirror.PipeWriterMirrorSink
 import kotlin.system.exitProcess
 
 /**
@@ -36,6 +39,31 @@ class MuseShizukuUserService private constructor(
     }
 
     override fun ping(): String = core.ping()
+
+    override fun getServiceVersion(): Int = core.getServiceVersion()
+
+    override fun getCapabilities(): Array<String> = core.getCapabilities().toTypedArray()
+
+    override fun onTransact(code: Int, data: android.os.Parcel, reply: android.os.Parcel?, flags: Int): Boolean {
+        val handled = super.onTransact(code, data, reply, flags)
+        if (!handled && !UserServiceTransactionGuard.isSystemTransactionCode(code)) {
+            writeUnknownTransactionError(code, reply)
+            return true
+        }
+        return handled
+    }
+
+    private fun writeUnknownTransactionError(code: Int, reply: android.os.Parcel?) {
+        val err = UserServiceTransactionGuard.handleUnknownCode(
+            code = code,
+            serviceVersion = core.getServiceVersion(),
+            onRecord = { unknownCode, msg ->
+                core.recordUnknownTransaction(unknownCode, msg)
+                runCatching { android.util.Log.e(LOG_TAG, msg) }
+            },
+        )
+        reply?.writeException(err)
+    }
 
     override fun createVirtualDisplay(name: String?, width: Int, height: Int, densityDpi: Int): Int =
         core.createVirtualDisplay(name, width, height, densityDpi)
@@ -124,6 +152,51 @@ class MuseShizukuUserService private constructor(
     override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
         core.wakeUpDevice(reason, method, force)
 
+    override fun startMirrorWithPipe(
+        displayId: Int,
+        writeFd: ParcelFileDescriptor?,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        autoOffTimeoutMs: Long,
+    ): Boolean {
+        if (writeFd == null) {
+            val reason = "writeFd_null: Binder 未传递有效管道写端(displayId=$displayId, ${width}x$height@${fps}fps)"
+            runCatching { android.util.Log.e(LOG_TAG, "startMirrorWithPipe rejected: $reason") }
+            core.recordMirrorStartFailure(displayId, reason)
+            return false
+        }
+        val safeConfig = MirrorEncoderConfig(
+            width = width,
+            height = height,
+            fps = fps,
+            bitrateBps = bitrateBps,
+            autoOffTimeoutMs = autoOffTimeoutMs,
+        )
+        val outStream = ParcelFileDescriptor.AutoCloseOutputStream(writeFd)
+        return core.startMirrorWithPipe(displayId, outStream, safeConfig)
+    }
+
+    override fun stopMirror(displayId: Int, reason: String?): Boolean =
+        core.stopMirror(displayId, reason ?: "manual")
+
+    override fun requestMirrorKeyFrame(displayId: Int): Boolean =
+        core.requestMirrorKeyFrame(displayId)
+
+    override fun getMirrorSnapshot(displayId: Int): String =
+        core.getMirrorSnapshotJson(displayId)
+
+    override fun attachMirrorOverlaySurface(
+        displayId: Int,
+        overlaySurface: android.view.Surface?,
+        width: Int,
+        height: Int,
+    ): Boolean = core.attachMirrorOverlaySurface(displayId, overlaySurface, width, height)
+
+    override fun detachMirrorOverlaySurface(displayId: Int): Boolean =
+        core.detachMirrorOverlaySurface(displayId)
+
     override fun queryAppOps(packageName: String?, hours: Int): String =
         core.queryAppOps(packageName, hours)
 
@@ -181,6 +254,7 @@ class MuseShizukuUserService private constructor(
     )
 
     companion object {
+        private const val LOG_TAG = "MuseShizukuUserSvc"
         const val DEFAULT_VIRTUAL_DISPLAY_NAME = "muse-vd"
     }
 }

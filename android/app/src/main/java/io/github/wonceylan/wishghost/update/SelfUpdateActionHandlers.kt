@@ -8,6 +8,8 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
 import io.github.wonceylan.wishghost.config.PairingConfig
+import io.github.wonceylan.wishghost.config.RelayProfile
+import io.github.wonceylan.wishghost.config.RelayProfileBundle
 import io.github.wonceylan.wishghost.executor.ActionExecutionOutcome
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
@@ -125,9 +127,34 @@ object SelfUpdateValidator {
         }.getOrNull()
     }
 
+    /**
+     * 提取双中继配置包内全部档位（主用 + 备用）允许的下载域名集合；
+     * 若未配置 bundle，则回退提取单配置 [fallbackConfig] 的 relay_url 域名。
+     */
+    fun extractAllowedHosts(
+        bundle: RelayProfileBundle?,
+        fallbackConfig: PairingConfig? = null,
+    ): Set<String> {
+        val hosts = LinkedHashSet<String>()
+        bundle?.profiles?.forEach { profile ->
+            extractHost(profile.relayUrl)?.let { hosts.add(it) }
+        }
+        if (hosts.isEmpty()) {
+            extractHost(fallbackConfig?.relayUrl)?.let { hosts.add(it) }
+        }
+        return hosts
+    }
+
     fun validateDownloadUrl(rawUrl: String?, allowedHost: String?): ValidationOutcome<String> {
-        val normalizedAllowedHost = allowedHost?.trim()?.lowercase(Locale.US).orEmpty()
-        if (normalizedAllowedHost.isEmpty()) {
+        val hosts = listOfNotNull(allowedHost?.trim()?.takeIf { it.isNotEmpty() })
+        return validateDownloadUrl(rawUrl = rawUrl, allowedHosts = hosts)
+    }
+
+    fun validateDownloadUrl(rawUrl: String?, allowedHosts: Collection<String>): ValidationOutcome<String> {
+        val normalizedAllowedHosts = allowedHosts
+            .mapNotNull { it.trim().lowercase(Locale.US).takeIf { h -> h.isNotEmpty() } }
+            .toCollection(LinkedHashSet())
+        if (normalizedAllowedHosts.isEmpty()) {
             return ValidationOutcome.Invalid(
                 code = ErrorCodes.ERR_ACTION_FAILED,
                 message = "未配置有效的更新下载域名（请先完成 relay_url 配对）",
@@ -179,10 +206,11 @@ object SelfUpdateValidator {
         }
 
         val host = uri.host?.trim()?.lowercase(Locale.US).orEmpty()
-        if (host != normalizedAllowedHost) {
+        if (host !in normalizedAllowedHosts) {
+            val allowedDisplay = normalizedAllowedHosts.joinToString(" / ")
             return ValidationOutcome.Invalid(
                 code = ErrorCodes.ERR_INVALID_PARAMS,
-                message = "update.install 仅允许域名 $normalizedAllowedHost（当前：$host）",
+                message = "update.install 仅允许域名 $allowedDisplay（当前：$host）",
             )
         }
 
@@ -338,6 +366,7 @@ class SelfUpdateActionHandlers(
     private val silentInstaller: SilentPackageInstaller? = null,
     private val isPausedProvider: () -> Boolean = { ExecutorRuntimeState.isPaused.value },
     private val allowedHostProvider: () -> String? = { null },
+    private val allowedHostsProvider: (() -> Set<String>)? = null,
 ) : SelfUpdateActionExecutor {
 
     override fun executeSelfUpdate(action: String, params: JsonObject): ActionExecutionOutcome {
@@ -359,10 +388,13 @@ class SelfUpdateActionHandlers(
             )
         }
 
+        val resolvedAllowedHosts = allowedHostsProvider?.invoke()
+            ?: allowedHostProvider()?.trim()?.takeIf { it.isNotEmpty() }?.let { setOf(it) }
+            ?: emptySet()
         val url = when (
             val v = SelfUpdateValidator.validateDownloadUrl(
                 rawUrl = params.strictStringParam("url"),
-                allowedHost = allowedHostProvider(),
+                allowedHosts = resolvedAllowedHosts,
             )
         ) {
             is ValidationOutcome.Invalid -> return invalidOutcome(action, v.code, v.message)
@@ -558,16 +590,23 @@ class SelfUpdateActionHandlers(
         fun createAndroid(
             context: Context,
             configProvider: () -> PairingConfig?,
+            bundleProvider: () -> RelayProfileBundle? = { null },
             isPausedProvider: () -> Boolean = { ExecutorRuntimeState.isPaused.value },
         ): SelfUpdateActionHandlers {
             val appCtx = context.applicationContext
             return SelfUpdateActionHandlers(
-                downloader = OkHttpApkDownloader(appCtx, configProvider),
+                downloader = OkHttpApkDownloader(appCtx, configProvider, bundleProvider),
                 packageInspector = AndroidApkPackageInspector(appCtx),
                 installerSubmitter = AndroidPackageInstallerSubmitter(appCtx),
                 silentInstaller = io.github.wonceylan.wishghost.dhizuku.DhizukuManager,
                 isPausedProvider = isPausedProvider,
                 allowedHostProvider = { SelfUpdateValidator.extractHost(configProvider()?.relayUrl) },
+                allowedHostsProvider = {
+                    SelfUpdateValidator.extractAllowedHosts(
+                        bundle = bundleProvider(),
+                        fallbackConfig = configProvider(),
+                    )
+                },
             )
         }
     }
@@ -576,14 +615,23 @@ class SelfUpdateActionHandlers(
 class OkHttpApkDownloader(
     context: Context,
     private val configProvider: () -> PairingConfig?,
+    private val bundleProvider: () -> RelayProfileBundle? = { null },
 ) : ApkDownloader {
 
     private val cacheRoot = File(context.applicationContext.cacheDir, CACHE_SUBDIR)
 
     override fun downloadAndVerifySha256(url: String, expectedSha256Hex: String): ApkDownloadResult {
+        val currentBundle = bundleProvider()
         val currentConfig = configProvider()
-        val allowedHost = SelfUpdateValidator.extractHost(currentConfig?.relayUrl)
-        val request = when (val reqResult = buildDownloadRequest(url, currentConfig?.deviceToken, allowedHost)) {
+        val allowedHosts = SelfUpdateValidator.extractAllowedHosts(currentBundle, currentConfig)
+        val matched = resolveDownloadTarget(url, currentBundle, currentConfig)
+        val request = when (
+            val reqResult = buildDownloadRequest(
+                url = url,
+                deviceToken = matched?.deviceToken,
+                allowedHosts = allowedHosts,
+            )
+        ) {
             is ValidationOutcome.Invalid -> return ApkDownloadResult.Failure(reqResult.message)
             is ValidationOutcome.Valid -> reqResult.value
         }
@@ -598,16 +646,17 @@ class OkHttpApkDownloader(
         val finalFile = File(cacheRoot, "update-$stamp.apk")
 
         val client = try {
-            buildHttpClient(currentConfig)
+            buildHttpClient(matched)
         } catch (e: Exception) {
             return ApkDownloadResult.Failure("初始化安全下载客户端失败：${e.message ?: e.javaClass.simpleName}")
         }
 
-        val deviceToken = currentConfig?.deviceToken?.trim()
+        val deviceToken = matched?.deviceToken?.trim()
         return try {
             client.newCall(request).execute().use { response ->
                 val finalReqUrl = response.request.url
-                if (!finalReqUrl.isHttps || allowedHost == null || !finalReqUrl.host.equals(allowedHost, ignoreCase = true)) {
+                val finalHost = finalReqUrl.host.lowercase(Locale.US)
+                if (!finalReqUrl.isHttps || finalHost !in allowedHosts) {
                     return ApkDownloadResult.Failure("下载请求域名或协议校验失败")
                 }
                 if (!response.isSuccessful) {
@@ -664,7 +713,7 @@ class OkHttpApkDownloader(
         }
     }
 
-    private fun buildHttpClient(config: PairingConfig?): OkHttpClient {
+    private fun buildHttpClient(target: DownloadTargetCredentials?): OkHttpClient {
         val builder = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
@@ -675,8 +724,8 @@ class OkHttpApkDownloader(
             .retryOnConnectionFailure(false)
             .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.RESTRICTED_TLS))
 
-        val pem = config?.tlsCaPem?.takeIf { it.isNotBlank() }
-        val configuredHost = SelfUpdateValidator.extractHost(config?.relayUrl)
+        val pem = target?.tlsCaPem?.takeIf { it.isNotBlank() }
+        val configuredHost = target?.host?.takeIf { it.isNotBlank() }
 
         if (pem != null && configuredHost != null) {
             val tls = TlsConfigFactory.buildCustomCaTls(pem)
@@ -695,26 +744,84 @@ class OkHttpApkDownloader(
         }
     }
 
+    internal data class DownloadTargetCredentials(
+        val host: String,
+        val deviceToken: String,
+        val tlsCaPem: String?,
+    )
+
     companion object {
         private const val CACHE_SUBDIR = "self_update"
+
+        /**
+         * 按下载 URL 的域名匹配对应中继档位凭据（优先活跃档，其次备用档），
+         * 确保向备用中继域名下载更新时自动使用该档位对应的 device_token 与自签 CA 钉扎证书。
+         */
+        internal fun resolveDownloadTarget(
+            url: String,
+            bundle: RelayProfileBundle?,
+            fallbackConfig: PairingConfig? = null,
+        ): DownloadTargetCredentials? {
+            val targetHost = SelfUpdateValidator.extractHost(url)
+            if (bundle != null && bundle.profiles.isNotEmpty()) {
+                val ordered: List<RelayProfile> = buildList {
+                    add(bundle.activeProfile())
+                    bundle.profiles.forEachIndexed { idx, p ->
+                        if (idx != bundle.activeIndex) add(p)
+                    }
+                }
+                val matched = if (targetHost != null) {
+                    ordered.firstOrNull { SelfUpdateValidator.extractHost(it.relayUrl) == targetHost }
+                } else {
+                    null
+                }
+                val selected = matched ?: bundle.activeProfile()
+                val host = SelfUpdateValidator.extractHost(selected.relayUrl).orEmpty()
+                return DownloadTargetCredentials(
+                    host = host,
+                    deviceToken = selected.deviceToken,
+                    tlsCaPem = selected.tlsCaPem,
+                )
+            }
+            val cfg = fallbackConfig ?: return null
+            val host = SelfUpdateValidator.extractHost(cfg.relayUrl).orEmpty()
+            return DownloadTargetCredentials(
+                host = host,
+                deviceToken = cfg.deviceToken,
+                tlsCaPem = cfg.tlsCaPem,
+            )
+        }
 
         internal fun buildDownloadRequest(
             url: String,
             deviceToken: String?,
             allowedHost: String?,
         ): ValidationOutcome<Request> {
-            val expectedHost = allowedHost?.trim()?.lowercase(Locale.US).orEmpty()
-            if (expectedHost.isEmpty()) {
+            val hosts = listOfNotNull(allowedHost?.trim()?.takeIf { it.isNotEmpty() })
+            return buildDownloadRequest(url = url, deviceToken = deviceToken, allowedHosts = hosts)
+        }
+
+        internal fun buildDownloadRequest(
+            url: String,
+            deviceToken: String?,
+            allowedHosts: Collection<String>,
+        ): ValidationOutcome<Request> {
+            val expectedHosts = allowedHosts
+                .mapNotNull { it.trim().lowercase(Locale.US).takeIf { h -> h.isNotEmpty() } }
+                .toCollection(LinkedHashSet())
+            if (expectedHosts.isEmpty()) {
                 return ValidationOutcome.Invalid(
                     code = ErrorCodes.ERR_ACTION_FAILED,
                     message = "未配置有效的更新下载域名（relay_url 缺失或非法）",
                 )
             }
             val httpUrl = url.toHttpUrlOrNull()
-            if (httpUrl == null || !httpUrl.isHttps || !httpUrl.host.equals(expectedHost, ignoreCase = true)) {
+            val urlHost = httpUrl?.host?.lowercase(Locale.US)
+            if (httpUrl == null || !httpUrl.isHttps || urlHost == null || urlHost !in expectedHosts) {
+                val allowedDisplay = expectedHosts.joinToString(" / ") { "https://$it" }
                 return ValidationOutcome.Invalid(
                     code = ErrorCodes.ERR_INVALID_PARAMS,
-                    message = "下载地址校验失败：仅允许 https://$expectedHost",
+                    message = "下载地址校验失败：仅允许 $allowedDisplay",
                 )
             }
             val token = deviceToken?.trim().orEmpty()

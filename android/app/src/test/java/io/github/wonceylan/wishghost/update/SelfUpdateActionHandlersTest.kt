@@ -1,5 +1,7 @@
 package io.github.wonceylan.wishghost.update
 
+import io.github.wonceylan.wishghost.config.RelayProfile
+import io.github.wonceylan.wishghost.config.RelayProfileBundle
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -585,6 +587,99 @@ class SelfUpdateActionHandlersTest {
             assertEquals(ErrorCodes.ERR_ACTION_FAILED, bothFail.code)
             assertTrue(bothFail.message.contains("回退系统安装弹窗失败"))
             assertFalse(cachedFile.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `dual relay profile whitelist allows both primary and backup relay domains and matches credentials`() {
+        val cfProfile = RelayProfile(
+            name = "Cloudflare",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
+            deviceToken = "cf_token_0123456789abcdef",
+            tlsCaPem = null,
+        )
+        val bageProfile = RelayProfile(
+            name = "BageVM",
+            relayUrl = "wss://bage-relay.example.com:9443/v1/ws",
+            deviceToken = "bage_token_fedcba9876543210",
+            tlsCaPem = "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----",
+        )
+        val bundle = RelayProfileBundle(
+            brainSignPubKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE" + "A".repeat(80),
+            deviceId = "phone-dual",
+            profiles = listOf(cfProfile, bageProfile),
+            activeIndex = 0,
+        )
+
+        val allowedHosts = SelfUpdateValidator.extractAllowedHosts(bundle)
+        assertEquals(setOf("cf-relay.example.com", "bage-relay.example.com"), allowedHosts)
+
+        assertTrue(
+            SelfUpdateValidator.validateDownloadUrl(
+                "https://cf-relay.example.com/updates/wishghost.apk",
+                allowedHosts,
+            ) is ValidationOutcome.Valid,
+        )
+        assertTrue(
+            SelfUpdateValidator.validateDownloadUrl(
+                "https://bage-relay.example.com:9443/updates/wishghost.apk",
+                allowedHosts,
+            ) is ValidationOutcome.Valid,
+        )
+        assertTrue(
+            SelfUpdateValidator.validateDownloadUrl(
+                "https://evil.example.com/updates/wishghost.apk",
+                allowedHosts,
+            ) is ValidationOutcome.Invalid,
+        )
+
+        // 活跃档是 Cloudflare 时，向备用档 BageVM 下载应自动匹配 BageVM 的 token 与 CA
+        val bageTarget = OkHttpApkDownloader.resolveDownloadTarget(
+            url = "https://bage-relay.example.com:9443/updates/wishghost.apk",
+            bundle = bundle,
+        )
+        assertEquals("bage-relay.example.com", bageTarget?.host)
+        assertEquals("bage_token_fedcba9876543210", bageTarget?.deviceToken)
+        assertTrue(bageTarget?.tlsCaPem?.contains("BEGIN CERTIFICATE") == true)
+
+        val bageReq = OkHttpApkDownloader.buildDownloadRequest(
+            url = "https://bage-relay.example.com:9443/updates/wishghost.apk",
+            deviceToken = bageTarget?.deviceToken,
+            allowedHosts = allowedHosts,
+        )
+        assertTrue(bageReq is ValidationOutcome.Valid)
+        assertEquals(
+            "Bearer bage_token_fedcba9876543210",
+            (bageReq as ValidationOutcome.Valid).value.header("Authorization"),
+        )
+
+        // SelfUpdateActionHandlers 使用 allowedHostsProvider 时同时放行双中继域名
+        val tempDir = Files.createTempDirectory("self-update-dual-relay-test").toFile()
+        try {
+            val cachedFile = File(tempDir, "dual-update.apk")
+            val downloader = FakeApkDownloader(tempDir) { _, sha ->
+                cachedFile.writeBytes("valid-signed-apk".toByteArray())
+                ApkDownloadResult.Success(cachedFile, cachedFile.length(), sha)
+            }
+            val handler = SelfUpdateActionHandlers(
+                downloader = downloader,
+                packageInspector = FakeApkPackageInspector(),
+                installerSubmitter = FakePackageInstallerSubmitter(),
+                isPausedProvider = { false },
+                allowedHostsProvider = { allowedHosts },
+            )
+            val okBackup = handler.executeSelfUpdate(
+                "update.install",
+                buildJsonObject {
+                    put("url", "https://bage-relay.example.com:9443/updates/wishghost.apk")
+                    put("sha256", validSha256())
+                    put("version_name", "0.6.4")
+                },
+            )
+            assertTrue("Backup relay host must be accepted", okBackup.ok)
+            assertEquals(ErrorCodes.OK, okBackup.code)
         } finally {
             tempDir.deleteRecursively()
         }

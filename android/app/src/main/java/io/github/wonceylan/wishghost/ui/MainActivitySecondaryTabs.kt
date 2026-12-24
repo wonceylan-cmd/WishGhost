@@ -211,6 +211,9 @@ internal fun MainActivity.buildPermissionsTab(): LinearLayout {
     // 1.8 危险权限手动开关（默认全关，拨开即生效）
     container.addView(buildDangerousPermissionSwitchesCard())
 
+    // 1.9 围观镜像开关（默认关，仅限本地拨动，仅镜像虚拟副屏，默认 30 分钟自动关）
+    container.addView(buildMirrorSwitchCard())
+
     // 2. 通知监听白名单
     val notifWhitelistCard = createCard("通知监听白名单（默认含 Gemini）")
     notificationWhitelistSummaryView = createInfoLine().apply {
@@ -262,46 +265,70 @@ internal fun MainActivity.buildPermissionsTab(): LinearLayout {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
         setTextColor(Palette.TEXT_MUTED)
     }
-    lowRiskWhitelistListView = createMonospaceInfoLine()
-    lowRiskWhitelistInput = createStyledInput(
-        hintText = "输入低风险应用包名（黑名单永不豁免）",
-        singleLine = true,
-    )
+    lowRiskWhitelistListContainer = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 10)
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(6)
+            bottomMargin = dp(4)
+        }
+    }
     val lowRiskBtnRow = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(8), 0, 0)
+        setPadding(0, dp(6), 0, 0)
     }
-    val addLowRiskBtn = createPrimaryButton("添加") {
+    val addLowRiskBtn = createPrimaryButton("添加应用") {
         onAddLowRiskWhitelistClicked()
     }.apply {
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f).apply {
             marginEnd = dp(6)
         }
     }
-    val removeLowRiskBtn = createSecondaryButton("移除") {
+    val removeLowRiskBtn = createSecondaryButton("点选移除") {
         onRemoveLowRiskWhitelistClicked()
     }.apply {
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply {
             marginEnd = dp(6)
         }
     }
     val resetLowRiskBtn = createSecondaryButton("恢复默认") {
         onResetLowRiskWhitelistClicked()
     }.apply {
-        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f)
     }
     lowRiskBtnRow.addView(addLowRiskBtn)
     lowRiskBtnRow.addView(removeLowRiskBtn)
     lowRiskBtnRow.addView(resetLowRiskBtn)
+
+    val lowRiskManualFallbackLink = TextView(this).apply {
+        text = "高级：手动输入包名 ›"
+        gravity = Gravity.END
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(Palette.BRAND)
+        setPadding(dp(4), dp(8), dp(4), dp(2))
+        isClickable = true
+        isFocusable = true
+        setOnClickListener {
+            showManualLowRiskPackageDialog(allowRemove = true)
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        )
+    }
     val clearSessionsBtn = createDangerOutlineButton("清除当前全部会话级免弹授权") {
         onClearSensitiveSessionsClicked()
     }
 
     lowRiskCard.addView(lowRiskWhitelistSummaryView)
-    lowRiskCard.addView(lowRiskWhitelistListView)
-    lowRiskCard.addView(lowRiskWhitelistInput)
+    lowRiskCard.addView(lowRiskWhitelistListContainer)
     lowRiskCard.addView(lowRiskBtnRow)
+    lowRiskCard.addView(lowRiskManualFallbackLink)
     lowRiskCard.addView(clearSessionsBtn)
     container.addView(lowRiskCard)
 
@@ -312,6 +339,103 @@ internal fun MainActivity.buildPairingTab(): LinearLayout {
     val container = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
     }
+
+    // 0. 中继配置卡片（双档切换 + 自动故障切换开关 + 单档扫码添加备用引导）
+    container.addView(buildRelayProfileCard())
+
+    // 1. 扫码配对主入口与自动自检卡片（推荐：WG1P 一发 + WG1R 一扫 + 双端指纹人工确认）
+    val qrCard = createCard("一键扫码配对（推荐 · 密文回程 + 指纹确认）")
+    qrCard.addView(
+        TextView(this).apply {
+            text = "1. 先展示手机公钥二维码（WG1P）给大脑端识别；\n" +
+                "2. 再扫描大脑端生成的密文回程码（WG1R）并人工核对 12 位大脑指纹；\n" +
+                "3. 相机权限仅在扫码页按需申请，绝不常驻或后台开启。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Palette.TEXT_BODY)
+            setPadding(0, 0, 0, dp(6))
+        },
+    )
+
+    val qrEntryRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    val showOfferQrBtn = createPrimaryButton("1. 展示手机二维码") {
+        openPhoneQrOfferPage()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+            marginEnd = dp(8)
+        }
+    }
+    val scanReturnQrBtn = createPrimaryButton("2. 扫描大脑回程码", fillColor = Palette.OK_TEXT) {
+        openQrScanPage()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+        }
+    }
+    qrEntryRow.addView(showOfferQrBtn)
+    qrEntryRow.addView(scanReturnQrBtn)
+    qrCard.addView(qrEntryRow)
+
+    qrSelfCheckContainer = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        val p = dp(12)
+        setPadding(p, p, p, p)
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(12)
+        }
+    }
+    qrSelfCheckTitleView = TextView(this).apply {
+        text = "配对自检：配对完成后自动校验「中继连通 + 签名验通」"
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        setTypeface(null, Typeface.BOLD)
+        setTextColor(Palette.TEXT_PRIMARY)
+    }
+    qrSelfCheckDetailView = TextView(this).apply {
+        text = "点击下方「自检中继与签名」可随时复测当前已导入配对。"
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(Palette.TEXT_MUTED)
+        setPadding(0, dp(4), 0, 0)
+    }
+    qrSelfCheckNotifBtn = createSecondaryButton("开启通知权限（推荐保活）") {
+        requestNotificationPermissionForPairing()
+    }.apply {
+        visibility = View.GONE
+    }
+    qrSelfCheckContainer.addView(qrSelfCheckTitleView)
+    qrSelfCheckContainer.addView(qrSelfCheckDetailView)
+    qrSelfCheckContainer.addView(qrSelfCheckNotifBtn)
+    qrCard.addView(qrSelfCheckContainer)
+
+    val selfCheckBtnRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+    }
+    val runSelfCheckBtn = createSecondaryButton("自检中继与签名") {
+        runPairingSelfCheck(trigger = "manual")
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+            marginEnd = dp(8)
+        }
+    }
+    val copyDiagBtn = createSecondaryButton("复制脱敏诊断") {
+        copyPairingDiagnosticsFromMain()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+        }
+    }
+    selfCheckBtnRow.addView(runSelfCheckBtn)
+    selfCheckBtnRow.addView(copyDiagBtn)
+    qrCard.addView(selfCheckBtnRow)
+    container.addView(qrCard)
 
     // 1. 本机公钥卡片
     val keyCard = createCard("本机公钥（Android Keystore）")
@@ -353,8 +477,8 @@ internal fun MainActivity.buildPairingTab(): LinearLayout {
     keyCard.addView(pemRow)
     container.addView(keyCard)
 
-    // 2. 配对配置导入卡片
-    val pairingCard = createCard("配对配置导入（保存后自动建立 WSS 连接）")
+    // 2. 配对配置导入卡片（旧 JSON 兜底入口，保持完全兼容）
+    val pairingCard = createCard("旧 JSON 手动导入（兜底入口 · 保存后自动连接）")
     pairingJsonInput = createStyledInput(
         hintText = """粘贴配对 JSON（支持可选 brain_ecdh_pubkey、sender_id/brain_id、tls_ca_pem）：
 {"relay_url":"wss://relay.example.com:8443/v1/ws","device_id":"YOUR_DEVICE_ID","device_token":"<token>","brain_sign_pubkey":"<P256_SPKI_B64>"}""",
@@ -401,6 +525,24 @@ internal fun MainActivity.buildAuditTab(): LinearLayout {
     val container = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
     }
+
+    // 隐私审计报告入口卡片
+    val privacyAuditCard = createCard(PrivacyAuditReportUiSpec.ENTRY_CARD_TITLE)
+    privacyAuditCard.addView(
+        TextView(this).apply {
+            text = PrivacyAuditReportUiSpec.ENTRY_CARD_DESC
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(Palette.TEXT_BODY)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(4))
+        },
+    )
+    privacyAuditCard.addView(
+        createPrimaryButton(PrivacyAuditReportUiSpec.ENTRY_BUTTON_LABEL) {
+            openPrivacyAuditReportPage()
+        },
+    )
+    container.addView(privacyAuditCard)
 
     val auditCard = createCard("本地哈希链审计日志（最近 20 条）")
     auditSummaryView = TextView(this).apply {

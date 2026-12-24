@@ -15,6 +15,7 @@ const (
 	msgTypeResponse          = "task.response"
 	msgTypeEventUIChanged    = "event.ui_changed"
 	msgTypeEventNotification = "event.notification"
+	msgTypeEventMirrorChunk  = "event.mirror_chunk"
 	maxEnvelopeTTL           = 300
 )
 

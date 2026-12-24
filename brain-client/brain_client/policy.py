@@ -14,6 +14,7 @@ PHASE1_READONLY_ACTIONS: frozenset[str] = frozenset(
         "device.status",
         "app.foreground",
         "battery.stats",
+        "privacy.audit_report",
     }
 )
 

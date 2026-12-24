@@ -76,6 +76,24 @@ object PairingConfigParser {
 
     fun toJson(config: PairingConfig): String = json.encodeToString(config)
 
+    fun validateConfig(config: PairingConfig): List<String> {
+        val errors = mutableListOf<String>()
+        validateRelayUrl(config.relayUrl.trim(), errors)
+        validateDeviceToken(config.deviceToken.trim(), errors)
+        validateNodeId("device_id", config.deviceId.trim(), errors)
+        validateNodeId("brain_id", config.brainId.trim(), errors)
+        validateP256SpkiBase64("brain_sign_pubkey", config.brainSignPubKey.trim(), errors)
+        val ecdh = config.brainEcdhPubKey?.trim()?.takeIf { it.isNotEmpty() }
+        if (ecdh != null) {
+            validateP256SpkiBase64("brain_ecdh_pubkey", ecdh, errors)
+        }
+        val caPem = config.tlsCaPem?.trim()?.takeIf { it.isNotEmpty() }
+        if (caPem != null) {
+            validateTlsCaPem(caPem, errors)
+        }
+        return errors
+    }
+
     fun parseAndValidate(rawJson: String): PairingParseResult {
         val trimmed = rawJson.trim()
         if (trimmed.isEmpty()) {

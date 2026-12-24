@@ -237,6 +237,27 @@ class ShellDisplayHelperProtocolTest {
             override fun getActiveDisplayIds(): IntArray = IntArray(0)
             override fun dumpDisplayTreeViaUiAutomation(displayId: Int, maxNodes: Int, timeoutMs: Int): String = ""
             override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String = ""
+            override fun startMirrorWithPipe(
+                displayId: Int,
+                writeFd: android.os.ParcelFileDescriptor?,
+                width: Int,
+                height: Int,
+                fps: Int,
+                bitrateBps: Int,
+                autoOffTimeoutMs: Long,
+            ): Boolean = false
+            override fun stopMirror(displayId: Int, reason: String?): Boolean = false
+            override fun requestMirrorKeyFrame(displayId: Int): Boolean = false
+            override fun getMirrorSnapshot(displayId: Int): String = "{}"
+            override fun attachMirrorOverlaySurface(
+                displayId: Int,
+                overlaySurface: android.view.Surface?,
+                width: Int,
+                height: Int,
+            ): Boolean = false
+            override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
+            override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
+            override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
         }
 
         val bridge = ShizukuServiceBridge(
@@ -257,5 +278,121 @@ class ShellDisplayHelperProtocolTest {
         assertTrue(failure.message.contains("shizukuUid=0"))
         assertTrue(failure.message.contains("packageName=root"))
         assertTrue(failure.message.contains("packagesForUid0=null"))
+    }
+
+    @Test
+    fun `ShellHelperVirtualDisplayHandle preserves helper error reason on start failure and snapshot fallback`() {
+        var alive = true
+        val fakeProcess = object : java.lang.Process() {
+            override fun getOutputStream(): java.io.OutputStream = java.io.ByteArrayOutputStream()
+            override fun getInputStream(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun getErrorStream(): java.io.InputStream = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun waitFor(): Int = 0
+            override fun exitValue(): Int = 0
+            override fun destroy() {
+                alive = false
+            }
+
+            override fun isAlive(): Boolean = alive
+        }
+        val helperError = "IllegalStateException: 创建截图路 EGLSurface 失败: 0x3003 (attempts=25)"
+        val statusWithoutErr = ShellDisplayHelperProtocol.encodeMirrorStatus(
+            ShellDisplayHelperProtocol.ShellHelperMirrorStatusPayload(
+                displayId = 2,
+                state = io.github.wonceylan.wishghost.mirror.MirrorSessionState.OFF.name,
+                lastError = null,
+            ),
+        )
+        val stdoutLines = listOf(
+            ShellDisplayHelperProtocol.encodeError(helperError),
+            statusWithoutErr,
+        ).joinToString("\n") + "\n"
+
+        val capturedStdin = java.io.StringWriter()
+        val handle = ShellHelperVirtualDisplayHandle(
+            displayId = 2,
+            imePolicyOutcome = null,
+            downgradeMethod = "su -g 2000 2000",
+            helperUid = 2000,
+            process = fakeProcess,
+            writer = java.io.BufferedWriter(capturedStdin),
+            reader = java.io.BufferedReader(java.io.StringReader(stdoutLines)),
+            stderrBuffer = StringBuilder(),
+            relayServerFactory = {
+                object : MirrorHelperRelayServer {
+                    override fun acceptAndCopyTo(outputStream: java.io.OutputStream, isClosed: () -> Boolean) {
+                        // 等待被关闭
+                    }
+
+                    override fun close() = Unit
+                }
+            },
+        )
+
+        val started = handle.startMirrorWithPipe(
+            outputStream = java.io.ByteArrayOutputStream(),
+            config = io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig(),
+        )
+        assertFalse(started)
+        assertEquals(helperError, handle.lastMirrorStartError)
+
+        // 子进程 MIRROR_STATUS 未返回 last_error 时，父进程兜底返回 lastStartError
+        val snap = handle.mirrorSnapshot()
+        assertNotNull(snap)
+        assertEquals(io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR, snap!!.state)
+        assertEquals(helperError, snap.lastError)
+
+        // 子进程已退出时，mirrorSnapshot 依然兜底返回 lastStartError
+        alive = false
+        val deadSnap = handle.mirrorSnapshot()
+        assertNotNull(deadSnap)
+        assertEquals(io.github.wonceylan.wishghost.mirror.MirrorSessionState.ERROR, deadSnap!!.state)
+        assertEquals(helperError, deadSnap.lastError)
+    }
+
+    @Test
+    fun `MuseShizukuServiceCore records mirror start failure reason for missing session and null writeFd`() {
+        val dummyBackend = object : VirtualDisplayBackend {
+            override fun processUid(): Int = 2000
+            override fun fakePackageName(): String = "com.android.shell"
+            override fun createVirtualDisplay(name: String, width: Int, height: Int, densityDpi: Int, flags: Int): VirtualDisplayHandle {
+                throw UnsupportedOperationException()
+            }
+
+            override fun displayExists(displayId: Int): Boolean = false
+            override fun getDisplay0ForegroundPackage(): String? = null
+            override fun getDisplayForegroundWindow(displayId: Int): HiddenApiSupport.DisplayForegroundWindow? = null
+            override fun listDisplayTasks(displayId: Int): List<HiddenApiSupport.DisplayTaskRecord> = emptyList()
+            override fun moveTaskToFront(taskId: Int, displayId: Int): Boolean = false
+            override fun launchApp(packageName: String, activityName: String?, displayId: Int): Int = 0
+            override fun injectMotionEvent(displayId: Int, action: Int, downTimeMs: Long, eventTimeMs: Long, x: Float, y: Float): Boolean = false
+            override fun injectKeyEvent(displayId: Int, action: Int, downTimeMs: Long, eventTimeMs: Long, keyCode: Int): Boolean = false
+            override fun queryAppOps(packageName: String?, hours: Int): String = "{}"
+            override fun shutdown() = Unit
+        }
+        val core = MuseShizukuServiceCore(dummyBackend)
+
+        assertFalse(
+            core.startMirrorWithPipe(
+                displayId = 9,
+                outputStream = null,
+                config = io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig(),
+            ),
+        )
+        val nullFdSnap = core.getMirrorSnapshotJson(9)
+        assertTrue("writeFd null 原因应写入 snapshot: $nullFdSnap", nullFdSnap.contains("writeFd_null"))
+
+        assertFalse(
+            core.startMirrorWithPipe(
+                displayId = 9,
+                outputStream = java.io.ByteArrayOutputStream(),
+                config = io.github.wonceylan.wishghost.mirror.MirrorEncoderConfig(),
+            ),
+        )
+        val missingSessionSnap = core.getMirrorSnapshotJson(9)
+        assertTrue(
+            "sessions 缺失原因应写入 snapshot: $missingSessionSnap",
+            missingSessionSnap.contains("virtual_display_session_missing"),
+        )
     }
 }

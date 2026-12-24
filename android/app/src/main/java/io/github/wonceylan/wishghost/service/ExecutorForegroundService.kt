@@ -18,6 +18,8 @@ import androidx.core.app.ServiceCompat
 import io.github.wonceylan.wishghost.R
 import io.github.wonceylan.wishghost.audit.SqliteAuditLogStore
 import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
+import io.github.wonceylan.wishghost.config.RelayProfileSwitchResult
+import io.github.wonceylan.wishghost.config.RelaySwitchNotificationSpec
 import io.github.wonceylan.wishghost.crypto.AndroidKeystorePhoneKeyProvider
 import io.github.wonceylan.wishghost.crypto.SharedPrefsEventSeqStore
 import io.github.wonceylan.wishghost.crypto.SharedPrefsReplayStore
@@ -35,10 +37,24 @@ import io.github.wonceylan.wishghost.guard.SensitiveConfirmationGate
 import io.github.wonceylan.wishghost.guard.DangerousPermissionSwitches
 import io.github.wonceylan.wishghost.guard.SharedPrefsDangerousPermissionSwitchStore
 import io.github.wonceylan.wishghost.guard.SharedPrefsLowRiskWhitelistStore
+import io.github.wonceylan.wishghost.mirror.AndroidDirectOverlaySurfaceBridge
+import io.github.wonceylan.wishghost.mirror.HybridMirrorSessionBackend
+import io.github.wonceylan.wishghost.mirror.LocalH264OverlayDecoder
+import io.github.wonceylan.wishghost.mirror.MirrorFloatingWindowManager
+import io.github.wonceylan.wishghost.mirror.MirrorOverlayRenderMode
+import io.github.wonceylan.wishghost.mirror.MirrorRuntimePhase
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchCoordinator
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchPolicy
+import io.github.wonceylan.wishghost.mirror.MirrorSwitchState
+import io.github.wonceylan.wishghost.mirror.NoOpMirrorSinkFactory
+import io.github.wonceylan.wishghost.mirror.RelayMirrorSinkFactory
+import io.github.wonceylan.wishghost.mirror.SharedPrefsMirrorSwitchStore
+import io.github.wonceylan.wishghost.mirror.ShizukuMirrorSessionBackend
 import io.github.wonceylan.wishghost.ocr.MlKitChineseOcrEngine
 import io.github.wonceylan.wishghost.program.FileGuardedProgramStore
 import io.github.wonceylan.wishghost.shizuku.DestroyAllStatus
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
+import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
 import java.io.File
 import io.github.wonceylan.wishghost.shizuku.ShizukuStatus
 import io.github.wonceylan.wishghost.shizuku.UserServiceBindState
@@ -75,11 +91,17 @@ class ExecutorForegroundService : Service() {
     private lateinit var replayStore: SharedPrefsReplayStore
     private lateinit var eventSeqStore: SharedPrefsEventSeqStore
     private lateinit var taskEngine: TaskExecutionEngine
+    private lateinit var relayFailoverCoordinator: RelayFailoverCoordinator
     private lateinit var relayClient: RelayWebSocketClient
     private lateinit var uiChangeReporter: UiChangeEventReporter
     private lateinit var notificationWhitelistStore: SharedPrefsNotificationWhitelistStore
     private lateinit var lowRiskWhitelistStore: SharedPrefsLowRiskWhitelistStore
     private lateinit var dangerousPermissionSwitchStore: SharedPrefsDangerousPermissionSwitchStore
+    private lateinit var mirrorSwitchStore: SharedPrefsMirrorSwitchStore
+    private lateinit var mirrorBackend: ShizukuMirrorSessionBackend
+    private lateinit var mirrorFloatingWindowManager: MirrorFloatingWindowManager
+    private lateinit var hybridMirrorBackend: HybridMirrorSessionBackend<android.view.Surface>
+    private lateinit var mirrorSwitchCoordinator: MirrorSwitchCoordinator
     private var dangerousSwitchAuditLoggerRef: ((String, String, Boolean, String) -> Unit)? = null
     private lateinit var sensitiveConfirmGate: SensitiveConfirmationGate
     private lateinit var notificationEventReporter: NotificationEventReporter
@@ -94,6 +116,9 @@ class ExecutorForegroundService : Service() {
     private var shizukuObserverJob: Job? = null
     private var pauseDestroyJob: Job? = null
     private var stopServiceJob: Job? = null
+    private var mirrorTickJob: Job? = null
+    private var mirrorVisibilityObserverJob: Job? = null
+    private val mirrorTickLock = Any()
 
     private val shizukuUserServiceLostListener: (String) -> Unit = { reason ->
         cleanupOnShizukuUserServiceLost(reason)
@@ -151,6 +176,178 @@ class ExecutorForegroundService : Service() {
             bindToGlobalCache = true,
         )
         DangerousPermissionSwitches.auditLogger = dangerousSwitchAuditLogger
+
+        // 围观镜像开关协调器（支持手机主屏悬浮窗本地直渲染 + 可选盲中继 H.264 加密推流）
+        // 默认关零开销：未开启时不创建悬浮窗、编码器、解码器、EGL、管道、Sink 或后台线程。
+        mirrorSwitchStore = SharedPrefsMirrorSwitchStore(this)
+        mirrorBackend = ShizukuMirrorSessionBackend(
+            onUnexpectedStop = { displayId, reason ->
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    val stillTracked = ExecutorRuntimeState.activeVirtualDisplayIds.value.contains(displayId)
+                    if (!stillTracked) {
+                        // 虚拟副屏已销毁触发的管道 EOF：保持开关并进入等待重建，不误关用户开关
+                        mirrorSwitchCoordinator.onVirtualDisplayDestroyed(displayId)
+                    } else {
+                        mirrorSwitchCoordinator.disable(
+                            reason = "mirror_pipe_closed:$reason",
+                            source = MirrorSwitchPolicy.SOURCE_LIFECYCLE,
+                        )
+                    }
+                }
+            },
+        )
+        mirrorFloatingWindowManager = MirrorFloatingWindowManager(
+            context = this,
+            onSurfaceReady = { surfaceHandle ->
+                serviceScope.launch(Dispatchers.IO) {
+                    if (::hybridMirrorBackend.isInitialized) {
+                        hybridMirrorBackend.onOverlaySurfaceAvailable(surfaceHandle)
+                    }
+                }
+            },
+            onSurfaceDestroyed = {
+                serviceScope.launch(Dispatchers.IO) {
+                    if (::hybridMirrorBackend.isInitialized) {
+                        hybridMirrorBackend.onOverlaySurfaceDestroyed("overlay_surface_destroyed")
+                    }
+                }
+            },
+            onCloseRequested = {
+                serviceScope.launch(Dispatchers.IO) {
+                    if (!::mirrorSwitchCoordinator.isInitialized) return@launch
+                    // 停止按钮语义：直接关闭围观镜像开关（敏感确认进行中 coordinator 内部硬拦截）
+                    mirrorSwitchCoordinator.disable(
+                        reason = MirrorSwitchPolicy.STOP_REASON_OVERLAY_CLOSE,
+                        source = MirrorSwitchPolicy.SOURCE_LOCAL_OVERLAY,
+                    )
+                }
+            },
+            onPauseToggleRequested = {
+                serviceScope.launch(Dispatchers.IO) {
+                    if (!::mirrorSwitchCoordinator.isInitialized) return@launch
+                    // 暂停按钮语义：暂停/恢复镜像显示与推流，绝不销毁虚拟副屏；敏感确认进行中硬拦截
+                    mirrorSwitchCoordinator.togglePause(
+                        source = MirrorSwitchPolicy.SOURCE_LOCAL_OVERLAY,
+                    )
+                }
+            },
+            backendLastErrorProvider = {
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.currentState().lastError
+                } else {
+                    null
+                }
+            },
+        )
+        mirrorFloatingWindowManager.onHostForegroundChanged(ExecutorRuntimeState.isHostInForeground.value)
+        mirrorFloatingWindowManager.onSensitiveConfirmationChanged(ExecutorRuntimeState.isSensitiveConfirmationActive.value)
+        val relaySinkFactory = RelayMirrorSinkFactory(
+            pairingConfigProvider = { configStore.load() },
+            phoneKeys = phoneKeys,
+            eventSeqStore = eventSeqStore,
+            isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            envelopeSender = { rawEnvelopeJson ->
+                if (::relayClient.isInitialized) relayClient.sendEnvelope(rawEnvelopeJson) else false
+            },
+            canSendProvider = {
+                ::relayClient.isInitialized && relayClient.isConnected()
+            },
+            onRequestKeyFrame = { displayId ->
+                mirrorBackend.requestKeyFrame(displayId)
+            },
+        )
+        hybridMirrorBackend = HybridMirrorSessionBackend(
+            pipeBackend = mirrorBackend,
+            directOverlayBridge = AndroidDirectOverlaySurfaceBridge(),
+            overlayEnabledProvider = { mirrorSwitchStore.loadSnapshot().overlayEnabled },
+            relayPushEnabledProvider = { mirrorSwitchStore.loadSnapshot().relayPushEnabled },
+            overlayPermissionGrantedProvider = { mirrorFloatingWindowManager.hasOverlayPermission() },
+            overlaySurfaceProvider = { mirrorFloatingWindowManager.currentSurfaceHandle() },
+            localDecoderSinkFactory = { displayId, config, surfaceHandle, onFirstFrame, onErr ->
+                LocalH264OverlayDecoder(
+                    displayId = displayId,
+                    width = config.width,
+                    height = config.height,
+                    outputSurface = surfaceHandle.surface,
+                    onFirstFrameRendered = onFirstFrame,
+                    onError = onErr,
+                )
+            },
+            relaySinkFactory = relaySinkFactory,
+            onOverlayRenderModeChanged = { displayId, mode, err ->
+                mirrorFloatingWindowManager.onRenderModeChanged(displayId, mode, err)
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.updateOverlayStatus(
+                        permissionGranted = mirrorFloatingWindowManager.hasOverlayPermission(),
+                        renderMode = mode,
+                        error = err,
+                        displayId = displayId,
+                    )
+                }
+            },
+            onOverlayFirstFrame = { displayId ->
+                mirrorFloatingWindowManager.onFirstFrameRendered(
+                    displayId = displayId,
+                    mode = MirrorOverlayRenderMode.LOCAL_PIPE_HW_DECODE,
+                )
+            },
+            onRequestPipeKeyFrame = { displayId ->
+                mirrorBackend.requestKeyFrame(displayId)
+            },
+        )
+        mirrorSwitchCoordinator = MirrorSwitchCoordinator(
+            store = mirrorSwitchStore,
+            backend = hybridMirrorBackend,
+            sinkFactory = NoOpMirrorSinkFactory,
+            activeVirtualDisplayProvider = {
+                val localId = ExecutorRuntimeState.activeVirtualDisplayIds.value.firstOrNull { it > 0 }
+                if (localId != null) {
+                    localId
+                } else if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+                    when (val res = runCatching { ShizukuManager.getActiveDisplayIds() }.getOrNull()) {
+                        is ShizukuOperationResult.Success -> res.value.firstOrNull { it > 0 }
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+            },
+            auditLogger = { action, resultCode, localRequiresApproval, summary ->
+                runCatching {
+                    auditStore.append(
+                        taskId = "mirror-switch",
+                        action = action,
+                        resultCode = resultCode,
+                        localRequiresApproval = localRequiresApproval,
+                        summary = summary,
+                    )
+                }
+            },
+            onStateChanged = { nextState ->
+                val withPerm = nextState.copy(
+                    overlayPermissionGranted = mirrorFloatingWindowManager.hasOverlayPermission(),
+                )
+                ExecutorRuntimeState.setMirrorState(withPerm)
+                mirrorFloatingWindowManager.syncState(
+                    switchEnabled = withPerm.enabled,
+                    overlayChannelEnabled = withPerm.overlayEnabled,
+                    activeDisplayId = withPerm.activeDisplayId,
+                    lastError = withPerm.lastError,
+                    isPaused = withPerm.runtimePhase == MirrorRuntimePhase.PAUSED,
+                )
+                updateMirrorNotificationAndTimer(withPerm)
+            },
+            sensitiveConfirmationActiveProvider = {
+                ExecutorRuntimeState.isSensitiveConfirmationActive.value
+            },
+        )
+        if (mirrorSwitchCoordinator.currentState().enabled &&
+            mirrorSwitchCoordinator.currentState().runtimePhase == MirrorRuntimePhase.WAITING_FOR_DISPLAY
+        ) {
+            serviceScope.launch(Dispatchers.IO) {
+                mirrorSwitchCoordinator.retryIfNeeded()
+            }
+        }
         sensitiveConfirmGate = SensitiveConfirmationGate(
             isEnabledProvider = {
                 ExecutorRuntimeState.sensitiveConfirmEnabled.value && configStore.isSensitiveConfirmEnabled()
@@ -173,11 +370,51 @@ class ExecutorForegroundService : Service() {
             },
             lowRiskWhitelistProvider = { lowRiskWhitelistStore.getWhitelist() },
             sessionGrantManager = SensitiveConfirmationGate.defaultSessionGrantManager,
+            onConfirmationActiveChanged = { active ->
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.onSensitiveConfirmationChanged(active)
+                }
+            },
+        )
+
+        relayFailoverCoordinator = RelayFailoverCoordinator(
+            storage = configStore,
+            isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            isHibernatingProvider = {
+                ::relayClient.isInitialized && relayClient.isHibernatingNow()
+            },
+            onSwitchNotification = { spec -> postRelaySwitchNotification(spec) },
+            auditLogger = { action, resultCode, summary ->
+                runCatching {
+                    auditStore.append(
+                        taskId = "relay-failover",
+                        action = action,
+                        resultCode = resultCode,
+                        localRequiresApproval = false,
+                        summary = summary,
+                    )
+                }
+            },
+            onReconnectWithConfig = { nextConfig ->
+                if (!ExecutorRuntimeState.isPaused.value && !configStore.isPaused() &&
+                    ::relayClient.isInitialized
+                ) {
+                    relayClient.start(nextConfig)
+                }
+            },
+            autoFailoverFastCheckProvider = { ExecutorRuntimeState.autoFailoverEnabled.value },
         )
 
         relayClient = RelayWebSocketClient(
             context = this,
             scope = serviceScope,
+            isAutoFailoverEnabledProvider = { ExecutorRuntimeState.autoFailoverEnabled.value },
+            onConnectedFailoverReset = { transform ->
+                relayFailoverCoordinator.onConnected(transform)
+            },
+            onConnectionFailure = { reason, hasNetwork ->
+                relayFailoverCoordinator.onConnectionFailure(reason, hasNetwork)
+            },
         )
 
         passwordHandoffCoordinator = PasswordHandoffCoordinator(
@@ -214,9 +451,21 @@ class ExecutorForegroundService : Service() {
         virtualDisplayHandlers = VirtualDisplayActionHandlers(
             onVirtualDisplayCreated = { displayId ->
                 keepAliveController.onVirtualDisplayCreated(displayId)
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.onVirtualDisplayCreated(displayId)
+                }
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.onVirtualDisplayCreated(displayId)
+                }
             },
             onVirtualDisplayDestroyed = { displayId ->
                 keepAliveController.onVirtualDisplayDestroyed(displayId)
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.onVirtualDisplayDestroyed(displayId)
+                }
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.onVirtualDisplayDestroyed(displayId)
+                }
             },
             sensitiveConfirmGate = sensitiveConfirmGate,
             passwordHandoffCoordinator = passwordHandoffCoordinator,
@@ -261,6 +510,7 @@ class ExecutorForegroundService : Service() {
             selfUpdateExecutor = SelfUpdateActionHandlers.createAndroid(
                 context = this,
                 configProvider = { configStore.load() },
+                bundleProvider = { configStore.loadBundle() },
                 isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
             ),
             tokenRotateExecutor = TokenRotationActionHandlers(
@@ -318,6 +568,8 @@ class ExecutorForegroundService : Service() {
             followSleeping = configStore.isFollowSleeping(),
             lastMuseSeenMs = configStore.getLastMuseSeenMs(),
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
+            relayBundle = configStore.loadBundle(),
+            autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
         )
 
         ensureNotificationChannel()
@@ -336,6 +588,15 @@ class ExecutorForegroundService : Service() {
                 ExecutorRuntimeState.setPaused(true)
                 passwordHandoffCoordinator.cancelForPause()
                 updateHandoffNotification(null)
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.close(MirrorSwitchPolicy.STOP_REASON_USER_PAUSED)
+                }
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.disable(
+                        reason = MirrorSwitchPolicy.STOP_REASON_USER_PAUSED,
+                        source = MirrorSwitchPolicy.SOURCE_LIFECYCLE,
+                    )
+                }
                 uiChangeReporter.onPaused()
                 notificationEventReporter.onPaused()
                 relayClient.stop("user_paused")
@@ -425,14 +686,116 @@ class ExecutorForegroundService : Service() {
                 ensureBackgroundWatchers()
                 syncTransportWithConfig()
             }
+            ACTION_SWITCH_RELAY_PROFILE -> {
+                isStoppingForFollowSleep = false
+                val targetIndex = intent.getIntExtra(EXTRA_RELAY_PROFILE_INDEX, -1)
+                val paused = configStore.isPaused()
+                ExecutorRuntimeState.setPaused(paused)
+                if (!paused) {
+                    configStore.setFollowSleeping(false)
+                    ExecutorRuntimeState.markFollowStandby(System.currentTimeMillis())
+                }
+                ensureBackgroundWatchers()
+                val res = relayFailoverCoordinator.switchToProfile(
+                    index = targetIndex,
+                    source = RelayFailoverCoordinator.SOURCE_SERVICE_ACTION,
+                )
+                if (res is RelayProfileSwitchResult.AlreadyActive && !paused &&
+                    relayClient.currentState() != ConnectionState.CONNECTED &&
+                    relayClient.currentState() != ConnectionState.CONNECTING
+                ) {
+                    syncTransportWithConfig()
+                }
+            }
+            ACTION_SWITCH_RELAY_BACKUP -> {
+                isStoppingForFollowSleep = false
+                val paused = configStore.isPaused()
+                ExecutorRuntimeState.setPaused(paused)
+                if (!paused) {
+                    configStore.setFollowSleeping(false)
+                    ExecutorRuntimeState.markFollowStandby(System.currentTimeMillis())
+                }
+                ensureBackgroundWatchers()
+                relayFailoverCoordinator.switchToBackupProfile(
+                    source = RelayFailoverCoordinator.SOURCE_SERVICE_ACTION,
+                )
+            }
+            ACTION_SYNC_RELAY_FAILOVER -> {
+                relayFailoverCoordinator.onAutoFailoverPreferenceChanged(
+                    configStore.isAutoFailoverEnabled(),
+                )
+            }
             ACTION_HANDOFF_RESUME -> {
                 passwordHandoffCoordinator.resumeHandoff("notification")
+            }
+            ACTION_MIRROR_ENABLE -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    if (::mirrorSwitchCoordinator.isInitialized) {
+                        mirrorSwitchStore.reloadFromStorage()
+                        mirrorSwitchCoordinator.syncFromStore()
+                        mirrorSwitchCoordinator.enable(source = MirrorSwitchPolicy.SOURCE_LOCAL_UI)
+                    }
+                }
+            }
+            ACTION_MIRROR_DISABLE -> {
+                val reason = intent.getStringExtra(EXTRA_MIRROR_REASON)
+                    ?.takeIf { it.isNotBlank() }
+                    ?: MirrorSwitchPolicy.STOP_REASON_NOTIFICATION
+                val source = if (reason == MirrorSwitchPolicy.STOP_REASON_MANUAL) {
+                    MirrorSwitchPolicy.SOURCE_LOCAL_UI
+                } else {
+                    MirrorSwitchPolicy.SOURCE_LOCAL_NOTIFICATION
+                }
+                serviceScope.launch(Dispatchers.IO) {
+                    if (::mirrorSwitchCoordinator.isInitialized) {
+                        mirrorSwitchCoordinator.disable(reason = reason, source = source)
+                    }
+                }
+            }
+            ACTION_MIRROR_SYNC -> {
+                serviceScope.launch(Dispatchers.IO) {
+                    if (::mirrorSwitchCoordinator.isInitialized) {
+                        mirrorSwitchStore.reloadFromStorage()
+                        val updated = mirrorSwitchCoordinator.syncFromStore()
+                        if (::mirrorFloatingWindowManager.isInitialized) {
+                            mirrorFloatingWindowManager.syncState(
+                                switchEnabled = updated.enabled,
+                                overlayChannelEnabled = updated.overlayEnabled,
+                                activeDisplayId = updated.activeDisplayId,
+                                lastError = updated.lastError,
+                                isPaused = updated.runtimePhase == MirrorRuntimePhase.PAUSED,
+                            )
+                        }
+                        if (updated.enabled && ::hybridMirrorBackend.isInitialized) {
+                            if (updated.runtimePhase == MirrorRuntimePhase.RUNNING) {
+                                hybridMirrorBackend.reconcileChannels()
+                            } else if (updated.overlayEnabled && mirrorFloatingWindowManager.hasOverlayPermission()) {
+                                mirrorSwitchCoordinator.retryNowIfNeeded()
+                            } else {
+                                mirrorSwitchCoordinator.retryIfNeeded()
+                            }
+                        }
+                    }
+                }
             }
             ACTION_STOP_SERVICE -> {
                 isStoppingForFollowSleep = true
                 followModeCheckJob?.cancel()
                 notificationObserverJob?.cancel()
                 shizukuObserverJob?.cancel()
+                mirrorVisibilityObserverJob?.cancel()
+                mirrorVisibilityObserverJob = null
+                mirrorTickJob?.cancel()
+                mirrorTickJob = null
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.close(MirrorSwitchPolicy.STOP_REASON_SERVICE_STOPPED)
+                }
+                if (::mirrorSwitchCoordinator.isInitialized) {
+                    mirrorSwitchCoordinator.disable(
+                        reason = MirrorSwitchPolicy.STOP_REASON_SERVICE_STOPPED,
+                        source = MirrorSwitchPolicy.SOURCE_LIFECYCLE,
+                    )
+                }
                 if (ExecutorRuntimeState.uiEventReporterHook === uiChangeReporter) {
                     ExecutorRuntimeState.uiEventReporterHook = null
                 }
@@ -513,6 +876,19 @@ class ExecutorForegroundService : Service() {
         followModeCheckJob?.cancel()
         notificationObserverJob?.cancel()
         shizukuObserverJob?.cancel()
+        mirrorVisibilityObserverJob?.cancel()
+        mirrorVisibilityObserverJob = null
+        mirrorTickJob?.cancel()
+        mirrorTickJob = null
+        if (::mirrorFloatingWindowManager.isInitialized) {
+            mirrorFloatingWindowManager.close(MirrorSwitchPolicy.STOP_REASON_SERVICE_DESTROY)
+        }
+        if (::mirrorSwitchCoordinator.isInitialized) {
+            mirrorSwitchCoordinator.disable(
+                reason = MirrorSwitchPolicy.STOP_REASON_SERVICE_DESTROY,
+                source = MirrorSwitchPolicy.SOURCE_LIFECYCLE,
+            )
+        }
         ExecutorRuntimeState.setForegroundServiceRunning(false)
         ExecutorRuntimeState.setTaskExecuting(false)
         if (ExecutorRuntimeState.relayTransportHook === relayClient) {
@@ -550,6 +926,9 @@ class ExecutorForegroundService : Service() {
         if (::dangerousPermissionSwitchStore.isInitialized) {
             dangerousPermissionSwitchStore.dispose()
         }
+        if (::mirrorSwitchStore.isInitialized) {
+            mirrorSwitchStore.dispose()
+        }
         if (DangerousPermissionSwitches.auditLogger === dangerousSwitchAuditLoggerRef) {
             DangerousPermissionSwitches.auditLogger = null
         }
@@ -558,11 +937,12 @@ class ExecutorForegroundService : Service() {
     }
 
     private fun syncTransportWithConfig() {
+        val bundle = relayFailoverCoordinator.syncRuntimeStateFromStorage()
         if (ExecutorRuntimeState.isPaused.value || configStore.isPaused()) {
             relayClient.stop("user_paused")
             return
         }
-        val config = configStore.load()
+        val config = bundle?.activePairingConfig()
         if (config == null) {
             relayClient.stop("unpaired")
             ExecutorRuntimeState.updateConnectionState(
@@ -606,6 +986,26 @@ class ExecutorForegroundService : Service() {
         }
         if (shizukuObserverJob?.isActive != true) {
             observeShizukuForVirtualDisplayCleanup()
+        }
+        if (mirrorVisibilityObserverJob?.isActive != true) {
+            observeMirrorVisibilitySignals()
+        }
+    }
+
+    private fun observeMirrorVisibilitySignals() {
+        mirrorVisibilityObserverJob?.cancel()
+        mirrorVisibilityObserverJob = serviceScope.launch {
+            combine(
+                ExecutorRuntimeState.isHostInForeground,
+                ExecutorRuntimeState.isSensitiveConfirmationActive,
+            ) { hostForeground, sensitiveActive ->
+                hostForeground to sensitiveActive
+            }.collect { (hostForeground, sensitiveActive) ->
+                if (::mirrorFloatingWindowManager.isInitialized) {
+                    mirrorFloatingWindowManager.onHostForegroundChanged(hostForeground)
+                    mirrorFloatingWindowManager.onSensitiveConfirmationChanged(sensitiveActive)
+                }
+            }
         }
     }
 
@@ -656,6 +1056,11 @@ class ExecutorForegroundService : Service() {
     private fun cleanupOnShizukuUserServiceLost(reason: String) {
         keepAliveController.clearVirtualDisplays(reason)
         virtualDisplayHandlers.clearVirtualDisplayState(reason)
+        if (::mirrorSwitchCoordinator.isInitialized) {
+            serviceScope.launch(Dispatchers.IO) {
+                mirrorSwitchCoordinator.onShizukuUserServiceLost(reason)
+            }
+        }
     }
 
     private fun observeStateForNotification() {
@@ -665,8 +1070,9 @@ class ExecutorForegroundService : Service() {
                 ExecutorRuntimeState.isPaused,
                 ExecutorRuntimeState.connectionState,
                 ExecutorRuntimeState.connectionDetail,
-            ) { paused, state, detail ->
-                Triple(paused, state, detail)
+                ExecutorRuntimeState.activeRelayProfileName,
+            ) { paused, state, detail, relayName ->
+                listOf(paused, state, detail, relayName)
             }.collect {
                 if (isStoppingForFollowSleep) return@collect
                 val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -777,6 +1183,48 @@ class ExecutorForegroundService : Service() {
             setShowBadge(true)
         }
         manager.createNotificationChannel(handoffChannel)
+
+        val mirrorChannel = NotificationChannel(
+            MIRROR_CHANNEL_ID,
+            "围观镜像状态提醒",
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = "围观镜像开启期间常驻明示，并提供本地一键关闭按钮"
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(mirrorChannel)
+
+        val relaySwitchChannel = NotificationChannel(
+            RelaySwitchNotificationSpec.CHANNEL_ID_RELAY_SWITCH,
+            "中继自动切换提醒",
+            NotificationManager.IMPORTANCE_DEFAULT,
+        ).apply {
+            description = "主用中继持续异常并自动切换至备用中继时发出本地提醒"
+            setShowBadge(true)
+        }
+        manager.createNotificationChannel(relaySwitchChannel)
+    }
+
+    private fun postRelaySwitchNotification(spec: RelaySwitchNotificationSpec) {
+        ensureNotificationChannel()
+        val openConsoleIntent = PendingIntent.getActivity(
+            this,
+            REQ_RELAY_SWITCH_OPEN_UI,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, spec.channelId)
+            .setSmallIcon(io.github.wonceylan.wishghost.R.drawable.ic_stat_wishghost)
+            .setContentTitle(spec.title)
+            .setContentText(spec.contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(spec.bigText))
+            .setAutoCancel(true)
+            .setContentIntent(openConsoleIntent)
+            .build()
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { manager.notify(spec.notificationId, notification) }
     }
 
     private fun bringPackageToMainDisplay(packageName: String): Boolean {
@@ -798,6 +1246,92 @@ class ExecutorForegroundService : Service() {
             }
             true
         }.getOrDefault(false)
+    }
+
+    private fun updateMirrorNotificationAndTimer(
+        state: MirrorSwitchState,
+        fromTick: Boolean = false,
+    ) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val spec = MirrorSwitchPolicy.buildNotificationSpec(state, System.currentTimeMillis())
+        if (spec == null) {
+            synchronized(mirrorTickLock) {
+                mirrorTickJob?.cancel()
+                mirrorTickJob = null
+            }
+            runCatching { manager.cancel(MIRROR_NOTIFICATION_ID) }
+            return
+        }
+        ensureNotificationChannel()
+
+        val openConsoleIntent = PendingIntent.getActivity(
+            this,
+            REQ_MIRROR_OPEN_UI,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val disableIntent = PendingIntent.getService(
+            this,
+            REQ_MIRROR_DISABLE,
+            Intent(this, ExecutorForegroundService::class.java)
+                .setAction(ACTION_MIRROR_DISABLE)
+                .putExtra(EXTRA_MIRROR_REASON, MirrorSwitchPolicy.STOP_REASON_NOTIFICATION),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, MIRROR_CHANNEL_ID)
+            .setSmallIcon(io.github.wonceylan.wishghost.R.drawable.ic_stat_wishghost)
+            .setContentTitle(spec.title)
+            .setContentText(spec.contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(spec.bigText))
+            .setOngoing(spec.isOngoing)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(spec.isOnlyAlertOnce)
+            .setContentIntent(openConsoleIntent)
+            .addAction(0, spec.actionLabel, disableIntent)
+            .build()
+        runCatching { manager.notify(MIRROR_NOTIFICATION_ID, notification) }
+
+        val shouldRestartForShortRetry = !fromTick &&
+            state.runtimePhase == MirrorRuntimePhase.ERROR &&
+            ::mirrorSwitchCoordinator.isInitialized &&
+            mirrorSwitchCoordinator.nextRetryDelayMs() != null
+
+        synchronized(mirrorTickLock) {
+            if (shouldRestartForShortRetry) {
+                mirrorTickJob?.cancel()
+                mirrorTickJob = null
+            }
+            if (mirrorTickJob?.isActive != true) {
+                mirrorTickJob = serviceScope.launch(Dispatchers.IO) {
+                    while (isActive) {
+                        if (!::mirrorSwitchCoordinator.isInitialized) break
+                        val beforeDelay = mirrorSwitchCoordinator.currentState()
+                        if (!beforeDelay.enabled) break
+                        val retryDelayMs = mirrorSwitchCoordinator.nextRetryDelayMs()
+                        val waitMs = if (retryDelayMs != null) {
+                            retryDelayMs.coerceIn(500L, MirrorSwitchPolicy.NOTIFICATION_TICK_INTERVAL_MS)
+                        } else {
+                            MirrorSwitchPolicy.NOTIFICATION_TICK_INTERVAL_MS
+                        }
+                        delay(waitMs)
+                        if (!::mirrorSwitchCoordinator.isInitialized) break
+                        val beforeCheck = mirrorSwitchCoordinator.currentState()
+                        val expired = if (MirrorSwitchPolicy.isNeverAutoOff(beforeCheck.autoOffMinutes)) {
+                            false
+                        } else {
+                            mirrorSwitchCoordinator.checkAutoOff()
+                        }
+                        if (expired) break
+                        mirrorSwitchCoordinator.retryIfNeeded()
+                        val current = mirrorSwitchCoordinator.currentState()
+                        if (!current.enabled) break
+                        updateMirrorNotificationAndTimer(current, fromTick = true)
+                    }
+                }
+            }
+        }
     }
 
     private fun updateHandoffNotification(state: ActiveHandoffState?) {
@@ -849,6 +1383,8 @@ class ExecutorForegroundService : Service() {
         val paused = ExecutorRuntimeState.isPaused.value
         val state = ExecutorRuntimeState.connectionState.value
         val detail = ExecutorRuntimeState.connectionDetail.value
+        val activeRelayName = ExecutorRuntimeState.activeRelayProfileName.value
+        val relaySuffix = activeRelayName?.let { " · $it" }.orEmpty()
 
         val openConsoleIntent = PendingIntent.getActivity(
             this,
@@ -870,9 +1406,9 @@ class ExecutorForegroundService : Service() {
 
         val title = when {
             paused -> "WishGhost 执行器已停用"
-            state == ConnectionState.CONNECTED -> "WishGhost 执行器已连接"
+            state == ConnectionState.CONNECTED -> "WishGhost 执行器已连接$relaySuffix"
             state == ConnectionState.HIBERNATING_SCREEN_OFF -> "WishGhost 执行器息屏休眠中"
-            else -> "WishGhost 执行器：${state.displayNameZh}"
+            else -> "WishGhost 执行器：${state.displayNameZh}$relaySuffix"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -889,20 +1425,33 @@ class ExecutorForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "muse_executor_status_channel"
         const val HANDOFF_CHANNEL_ID = "muse_executor_handoff_channel"
+        const val MIRROR_CHANNEL_ID = "muse_executor_mirror_channel"
         const val NOTIFICATION_ID = 1001
         const val HANDOFF_NOTIFICATION_ID = 1002
+        const val MIRROR_NOTIFICATION_ID = 1003
         const val ACTION_START_OR_REFRESH = "io.github.wonceylan.wishghost.action.START_OR_REFRESH"
         const val ACTION_RELOAD_CONFIG = "io.github.wonceylan.wishghost.action.RELOAD_CONFIG"
+        const val ACTION_SWITCH_RELAY_PROFILE = "io.github.wonceylan.wishghost.action.SWITCH_RELAY_PROFILE"
+        const val ACTION_SWITCH_RELAY_BACKUP = "io.github.wonceylan.wishghost.action.SWITCH_RELAY_BACKUP"
+        const val ACTION_SYNC_RELAY_FAILOVER = "io.github.wonceylan.wishghost.action.SYNC_RELAY_FAILOVER"
         const val ACTION_MUSE_FOREGROUND = "io.github.wonceylan.wishghost.action.MUSE_FOREGROUND"
         const val ACTION_EMERGENCY_PAUSE = "io.github.wonceylan.wishghost.action.EMERGENCY_PAUSE"
         const val ACTION_RESUME = "io.github.wonceylan.wishghost.action.RESUME"
         const val ACTION_HANDOFF_RESUME = "io.github.wonceylan.wishghost.action.HANDOFF_RESUME"
+        const val ACTION_MIRROR_ENABLE = "io.github.wonceylan.wishghost.action.MIRROR_ENABLE"
+        const val ACTION_MIRROR_DISABLE = "io.github.wonceylan.wishghost.action.MIRROR_DISABLE"
+        const val ACTION_MIRROR_SYNC = "io.github.wonceylan.wishghost.action.MIRROR_SYNC"
         const val ACTION_STOP_SERVICE = "io.github.wonceylan.wishghost.action.STOP_SERVICE"
+        const val EXTRA_MIRROR_REASON = "mirror_reason"
+        const val EXTRA_RELAY_PROFILE_INDEX = "relay_profile_index"
 
         private const val REQ_OPEN_UI = 2001
         private const val REQ_TOGGLE_PAUSE = 2002
         private const val REQ_HANDOFF_OPEN_UI = 2003
         private const val REQ_HANDOFF_RESUME = 2004
+        private const val REQ_MIRROR_OPEN_UI = 2005
+        private const val REQ_MIRROR_DISABLE = 2006
+        private const val REQ_RELAY_SWITCH_OPEN_UI = 2007
 
         fun startOrRefresh(context: Context) {
             val intent = Intent(context, ExecutorForegroundService::class.java)
@@ -922,6 +1471,25 @@ class ExecutorForegroundService : Service() {
             context.startForegroundService(intent)
         }
 
+        fun switchRelayProfile(context: Context, index: Int) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_SWITCH_RELAY_PROFILE)
+                .putExtra(EXTRA_RELAY_PROFILE_INDEX, index)
+            context.startForegroundService(intent)
+        }
+
+        fun switchRelayToBackup(context: Context) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_SWITCH_RELAY_BACKUP)
+            context.startForegroundService(intent)
+        }
+
+        fun syncRelayFailoverSetting(context: Context) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_SYNC_RELAY_FAILOVER)
+            context.startForegroundService(intent)
+        }
+
         fun sendPause(context: Context) {
             val intent = Intent(context, ExecutorForegroundService::class.java)
                 .setAction(ACTION_EMERGENCY_PAUSE)
@@ -931,6 +1499,25 @@ class ExecutorForegroundService : Service() {
         fun sendResume(context: Context) {
             val intent = Intent(context, ExecutorForegroundService::class.java)
                 .setAction(ACTION_RESUME)
+            context.startForegroundService(intent)
+        }
+
+        fun sendMirrorEnable(context: Context) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_MIRROR_ENABLE)
+            context.startForegroundService(intent)
+        }
+
+        fun sendMirrorDisable(context: Context, reason: String = MirrorSwitchPolicy.STOP_REASON_MANUAL) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_MIRROR_DISABLE)
+                .putExtra(EXTRA_MIRROR_REASON, reason)
+            context.startForegroundService(intent)
+        }
+
+        fun sendMirrorSync(context: Context) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_MIRROR_SYNC)
             context.startForegroundService(intent)
         }
     }

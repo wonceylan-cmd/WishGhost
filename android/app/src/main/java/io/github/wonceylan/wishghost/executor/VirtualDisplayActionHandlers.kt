@@ -188,7 +188,7 @@ class VirtualDisplayActionHandlers(
         internal const val DEFAULT_SWIPE_DURATION_MS = 300L
         internal const val MAX_GESTURE_DURATION_MS = 60_000L
         internal const val DEFAULT_CAPTURE_MAX_WIDTH = 720
-        internal const val DEFAULT_CAPTURE_QUALITY = 80
+        internal const val DEFAULT_CAPTURE_QUALITY = 70
         internal const val DEFAULT_OCR_CAPTURE_QUALITY = 90
         internal const val CAPTURE_MIME_TYPE = "image/jpeg"
         internal const val ACTION_DISPLAY_WAKE = "display.wake"

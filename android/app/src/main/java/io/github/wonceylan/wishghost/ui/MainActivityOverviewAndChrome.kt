@@ -428,6 +428,35 @@ internal fun MainActivity.buildOverviewTab(): LinearLayout {
     heroCard.addView(connectionDetailView)
     heroCard.addView(lastMuseSeenView)
     heroCard.addView(pairingSummaryView)
+
+    val quickPairingRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            topMargin = dp(2)
+        }
+    }
+    val quickOfferQrBtn = createPrimaryButton("本机公钥二维码") {
+        openPhoneQrOfferPage()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+            marginEnd = dp(8)
+        }
+    }
+    val quickScanQrBtn = createSecondaryButton("扫大脑回程码") {
+        openQrScanPage()
+    }.apply {
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            topMargin = dp(8)
+        }
+    }
+    quickPairingRow.addView(quickOfferQrBtn)
+    quickPairingRow.addView(quickScanQrBtn)
+    heroCard.addView(quickPairingRow)
     container.addView(heroCard)
 
     // 2. 2x2 系统能力就绪矩阵（点击直达对应授权页）

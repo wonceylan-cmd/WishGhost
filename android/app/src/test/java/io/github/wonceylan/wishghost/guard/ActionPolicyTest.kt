@@ -9,7 +9,15 @@ class ActionPolicyTest {
 
     @Test
     fun `allows phase 1 read-only whitelist actions`() {
-        val allowed = listOf("ui.tree", "apps.list", "device.status", "app.foreground", "appops.query")
+        val allowed = listOf(
+            "ui.tree",
+            "apps.list",
+            "device.status",
+            "app.foreground",
+            "appops.query",
+            "battery.stats",
+            "privacy.audit_report",
+        )
         allowed.forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
             assertTrue("Expected AllowReadOnly for $action", decision is PolicyDecision.AllowReadOnly)
@@ -141,7 +149,7 @@ class ActionPolicyTest {
 
     @Test
     fun `pause switch preempts read-only and operation actions`() {
-        listOf("device.status", "appops.query", "ui.tap", "app.launch", "app.freeze", "app.unfreeze", "app.hide", "app.unhide", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete").forEach { action ->
+        listOf("device.status", "appops.query", "battery.stats", "privacy.audit_report", "ui.tap", "app.launch", "app.freeze", "app.unfreeze", "app.hide", "app.unhide", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete").forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, isPaused = true)
             assertTrue("Expected Reject when paused for $action", decision is PolicyDecision.Reject)
             assertEquals(ErrorCodes.ERR_EXECUTOR_PAUSED, (decision as PolicyDecision.Reject).errorCode)

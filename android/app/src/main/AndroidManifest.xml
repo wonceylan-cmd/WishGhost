@@ -15,6 +15,14 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 可选 Dhizuku Device Owner 增强通道权限（未安装/未激活/未授权时完全静默降级） -->
     <uses-permission android:name="com.rosan.dhizuku.permission.API" />
+    <!-- 围观镜像主屏悬浮窗权限：仅用于用户主动授权开启的本机副屏只读小窗，绝不静默申请、绝不注入触摸 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- 扫码配对相机权限：仅在 PairingQrScanActivity 前台扫码页按需动态申请，绝不常驻、绝不后台开相机 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
 
     <queries>
         <package android:name="com.rosan.dhizuku" />
@@ -54,6 +62,22 @@
             android:exported="false"
             android:launchMode="singleInstance"
             android:theme="@style/Theme.MuseExecutor.TranslucentConfirm" />
+
+        <!-- 非导出组件：扫码配对 - 手机公钥二维码展示页（WG1P） -->
+        <activity
+            android:name=".pairing.PhoneQrOfferActivity"
+            android:exported="false" />
+
+        <!-- 非导出组件：扫码配对 - 相机扫描大脑密文回程码与指纹人工确认页（WG1R） -->
+        <activity
+            android:name=".pairing.PairingQrScanActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <!-- 非导出组件：AppOps 隐私审计报告页 -->
+        <activity
+            android:name=".ui.PrivacyAuditReportActivity"
+            android:exported="false" />
 
         <!-- 非导出组件：本地常驻控制服务，仅由本应用与自身通知 PendingIntent 启停 -->
         <service

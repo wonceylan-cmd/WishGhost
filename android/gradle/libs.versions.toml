@@ -11,6 +11,7 @@ shizuku = "13.1.5"
 dhizuku = "2.8.0"
 hiddenapibypass = "6.1"
 mlkitTextRecognitionChinese = "16.0.1"
+zxingCore = "3.5.3"
 junit = "4.13.2"
 
 [libraries]
@@ -24,6 +25,7 @@ shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref
 dhizuku-api = { group = "io.github.iamr0s", name = "Dhizuku-API", version.ref = "dhizuku" }
 hiddenapibypass = { group = "org.lsposed.hiddenapibypass", name = "hiddenapibypass", version.ref = "hiddenapibypass" }
 mlkit-text-recognition-chinese = { group = "com.google.mlkit", name = "text-recognition-chinese", version.ref = "mlkitTextRecognitionChinese" }
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 
 [plugins]

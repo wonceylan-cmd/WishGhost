@@ -1,5 +1,8 @@
 package io.github.wonceylan.wishghost.shizuku;
 
+import android.os.ParcelFileDescriptor;
+import android.view.Surface;
+
 /**
  * 第三阶段 Shizuku UserService 跨进程 AIDL 接口骨架。
  * 事务码 16777114 为 Shizuku 约定的 destroy() 销毁钩子。
@@ -35,4 +38,12 @@ interface IMuseShizukuService {
     int[] getActiveDisplayIds() = 26;
     String dumpDisplayTreeViaUiAutomation(int displayId, int maxNodes, int timeoutMs) = 27;
     String wakeUpDevice(String reason, String method, boolean force) = 28;
+    boolean startMirrorWithPipe(int displayId, in ParcelFileDescriptor writeFd, int width, int height, int fps, int bitrateBps, long autoOffTimeoutMs) = 29;
+    boolean stopMirror(int displayId, String reason) = 30;
+    boolean requestMirrorKeyFrame(int displayId) = 31;
+    String getMirrorSnapshot(int displayId) = 32;
+    boolean attachMirrorOverlaySurface(int displayId, in Surface overlaySurface, int width, int height) = 33;
+    boolean detachMirrorOverlaySurface(int displayId) = 34;
+    int getServiceVersion() = 35;
+    String[] getCapabilities() = 36;
 }

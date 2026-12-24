@@ -35,6 +35,10 @@ internal data class RawAppOpRecord(
     val lastAccessMs: Long,
     val lastForegroundMs: Long,
     val lastBackgroundMs: Long,
+    val lastRejectMs: Long = 0L,
+    val rejectCount: Int = 0,
+    val accessCount: Int = 0,
+    val backgroundAccessCount: Int = 0,
 )
 
 internal object SensitiveAppOpsCatalog {
@@ -50,6 +54,7 @@ internal object SensitiveAppOpsCatalog {
     const val CATEGORY_CALENDAR = "calendar"
     const val CATEGORY_STORAGE_MEDIA = "storage_media"
     const val CATEGORY_SENSORS = "sensors"
+    const val CATEGORY_NOTIFICATION_LISTENER = "notification_listener"
 
     val KNOWN_SPECS: List<SensitiveOpSpec> = listOf(
         // 位置
@@ -126,6 +131,21 @@ internal object SensitiveAppOpsCatalog {
         SensitiveOpSpec("READ_MEDIA_AUDIO", CATEGORY_STORAGE_MEDIA, "android:read_media_audio", "OP_READ_MEDIA_AUDIO"),
         SensitiveOpSpec("BODY_SENSORS", CATEGORY_SENSORS, "android:body_sensors", "OP_BODY_SENSORS", 56),
         SensitiveOpSpec("ACTIVITY_RECOGNITION", CATEGORY_SENSORS, "android:activity_recognition", "OP_ACTIVITY_RECOGNITION", 79),
+
+        // 通知监听
+        SensitiveOpSpec(
+            "ACCESS_NOTIFICATIONS",
+            CATEGORY_NOTIFICATION_LISTENER,
+            "android:access_notifications",
+            "OP_ACCESS_NOTIFICATIONS",
+            25,
+        ),
+        SensitiveOpSpec(
+            "RECEIVE_SENSITIVE_NOTIFICATIONS",
+            CATEGORY_NOTIFICATION_LISTENER,
+            "android:receive_sensitive_notifications",
+            "OP_RECEIVE_SENSITIVE_NOTIFICATIONS",
+        ),
     )
 
     private val specsByUpperName: Map<String, SensitiveOpSpec> = buildMap {
@@ -194,6 +214,9 @@ internal object SensitiveAppOpsCatalog {
             normalized.contains("CALENDAR") -> CATEGORY_CALENDAR
             normalized.contains("READ_EXTERNAL_STORAGE") || normalized.contains("READ_MEDIA_") -> CATEGORY_STORAGE_MEDIA
             normalized.contains("BODY_SENSORS") || normalized.contains("ACTIVITY_RECOGNITION") -> CATEGORY_SENSORS
+            normalized == "ACCESS_NOTIFICATIONS" ||
+                normalized.contains("NOTIFICATION_LISTENER") ||
+                normalized.contains("SENSITIVE_NOTIFICATIONS") -> CATEGORY_NOTIFICATION_LISTENER
             else -> null
         } ?: return null
 
@@ -265,6 +288,10 @@ internal object AppOpsReportBuilder {
                         lastAccessMs = maxOf(prev.lastAccessMs, op.lastAccessMs),
                         lastForegroundMs = maxOf(prev.lastForegroundMs, op.lastForegroundMs),
                         lastBackgroundMs = maxOf(prev.lastBackgroundMs, op.lastBackgroundMs),
+                        lastRejectMs = maxOf(prev.lastRejectMs, op.lastRejectMs),
+                        rejectCount = prev.rejectCount + op.rejectCount,
+                        accessCount = prev.accessCount + op.accessCount,
+                        backgroundAccessCount = prev.backgroundAccessCount + op.backgroundAccessCount,
                     )
                 }
             }
@@ -344,6 +371,18 @@ internal object AppOpsReportBuilder {
                                                     if (op.lastBackgroundMs > 0L) {
                                                         put("last_background_ms", op.lastBackgroundMs)
                                                     }
+                                                    if (op.lastRejectMs > 0L) {
+                                                        put("last_reject_ms", op.lastRejectMs)
+                                                    }
+                                                    if (op.rejectCount > 0) {
+                                                        put("reject_count", op.rejectCount)
+                                                    }
+                                                    if (op.accessCount > 0) {
+                                                        put("access_count", op.accessCount)
+                                                    }
+                                                    if (op.backgroundAccessCount > 0) {
+                                                        put("background_access_count", op.backgroundAccessCount)
+                                                    }
                                                     put("background", isBg)
                                                 },
                                             )
@@ -370,16 +409,20 @@ internal object AppOpsDumpParser {
     private val MODERN_OP_REGEX = Regex("""^([A-Za-z0-9_:.-]+)\s+\(([^)]+)\):""")
     private val LEGACY_OP_REGEX = Regex("""^([A-Za-z0-9_:.-]+):\s+([a-zA-Z0-9_-]+)(?:;\s*(.*))?$""")
     private val ACCESS_BLOCK_REGEX = Regex("""access=\[([^\]]+)]""")
+    private val REJECT_BLOCK_REGEX = Regex("""reject=\[([^\]]+)]""")
     private val DURATION_TOKEN_REGEX = Regex("""(\d+)(ms|d|h|m|s)""")
     private val RELATIVE_PAREN_REGEX = Regex("""\(([+-]?[0-9dhms.\s]+)\)""")
     private val LEGACY_TIME_REGEX = Regex("""\btime=([+-]?[0-9dhms]+)\s*(?:ago)?""")
     private val LEGACY_BG_TIME_REGEX = Regex("""\bbgTime=([+-]?[0-9dhms]+)\s*(?:ago)?""")
+    private val LEGACY_REJECT_TIME_REGEX = Regex("""\brejectTime=([+-]?[0-9dhms]+)\s*(?:ago)?""")
     private val WALL_CLOCK_REGEX = Regex("""(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)""")
     // Android 11-15 dumpsys appops 归因块格式：
     //   null=[
     //     Access: [top-s] 2026-12-08 21:48:36.758 (-7d1h49m42s144ms)
+    //     Reject: [bg-s]2026-12-15 22:50:00.000 (-10m0s)
     //   ]
     private val ATTRIBUTION_ACCESS_REGEX = Regex("""^Access:\s*\[([^\]]+)\]\s*(.+)$""")
+    private val ATTRIBUTION_REJECT_REGEX = Regex("""^Reject:\s*\[([^\]]+)\]\s*(.+)$""")
 
     fun parseDumpsysAppOps(
         output: String,
@@ -401,6 +444,10 @@ internal object AppOpsDumpParser {
         var currentFgMs = 0L
         var currentBgMs = 0L
         var currentMaxMs = 0L
+        var currentRejectMs = 0L
+        var currentRejectCount = 0
+        var currentAccessCount = 0
+        var currentBgAccessCount = 0
 
         fun flushCurrentOp() {
             val pkg = currentPkg ?: return
@@ -417,6 +464,10 @@ internal object AppOpsDumpParser {
                     lastAccessMs = maxMs,
                     lastForegroundMs = currentFgMs,
                     lastBackgroundMs = currentBgMs,
+                    lastRejectMs = if (currentRejectMs >= windowStartMs) currentRejectMs else 0L,
+                    rejectCount = currentRejectCount,
+                    accessCount = currentAccessCount,
+                    backgroundAccessCount = currentBgAccessCount,
                 )
             }
             currentOpName = null
@@ -425,6 +476,10 @@ internal object AppOpsDumpParser {
             currentFgMs = 0L
             currentBgMs = 0L
             currentMaxMs = 0L
+            currentRejectMs = 0L
+            currentRejectCount = 0
+            currentAccessCount = 0
+            currentBgAccessCount = 0
         }
 
         val lines = output.lineSequence()
@@ -493,7 +548,10 @@ internal object AppOpsDumpParser {
                 val classified = SensitiveAppOpsCatalog.classifyByName(rawOp)
                 if (classified != null) {
                     val (fgMs, bgMs, maxMs) = parseLegacyTimeFields(rest, nowMs)
+                    val rejectMs = parseLegacyRejectTime(rest, nowMs)
                     if (maxMs >= windowStartMs) {
+                        val inWindowReject = rejectMs >= windowStartMs && rejectMs > 0L
+                        val inWindowBg = bgMs >= windowStartMs && bgMs > 0L
                         results += RawAppOpRecord(
                             packageName = pkg,
                             uid = currentUid,
@@ -503,6 +561,10 @@ internal object AppOpsDumpParser {
                             lastAccessMs = maxMs,
                             lastForegroundMs = fgMs,
                             lastBackgroundMs = bgMs,
+                            lastRejectMs = if (inWindowReject) rejectMs else 0L,
+                            rejectCount = if (inWindowReject) 1 else 0,
+                            accessCount = 1,
+                            backgroundAccessCount = if (inWindowBg) 1 else 0,
                         )
                     }
                 }
@@ -517,11 +579,26 @@ internal object AppOpsDumpParser {
                     val ts = parseEntryTimestamp(body, nowMs, timeZone)
                     if (ts > 0L) {
                         currentMaxMs = maxOf(currentMaxMs, ts)
-                        if (isBackgroundUidStateToken(stateToken)) {
+                        val isBg = isBackgroundUidStateToken(stateToken)
+                        if (isBg) {
                             currentBgMs = maxOf(currentBgMs, ts)
                         } else {
                             currentFgMs = maxOf(currentFgMs, ts)
                         }
+                        if (ts >= windowStartMs) {
+                            currentAccessCount++
+                            if (isBg) currentBgAccessCount++
+                        }
+                    }
+                    continue
+                }
+                val attrRejectMatch = ATTRIBUTION_REJECT_REGEX.find(trimmed)
+                if (attrRejectMatch != null) {
+                    val body = attrRejectMatch.groupValues[2].trim()
+                    val ts = parseEntryTimestamp(body, nowMs, timeZone)
+                    if (ts >= windowStartMs && ts > 0L) {
+                        currentRejectMs = maxOf(currentRejectMs, ts)
+                        currentRejectCount++
                     }
                     continue
                 }
@@ -536,17 +613,48 @@ internal object AppOpsDumpParser {
                         val ts = parseEntryTimestamp(body, nowMs, timeZone)
                         if (ts <= 0L) continue
                         currentMaxMs = maxOf(currentMaxMs, ts)
-                        if (isBackgroundUidStateToken(stateToken)) {
+                        val isBg = isBackgroundUidStateToken(stateToken)
+                        if (isBg) {
                             currentBgMs = maxOf(currentBgMs, ts)
                         } else {
                             currentFgMs = maxOf(currentFgMs, ts)
                         }
+                        if (ts >= windowStartMs) {
+                            currentAccessCount++
+                            if (isBg) currentBgAccessCount++
+                        }
                     }
-                } else if (trimmed.contains("time=") || trimmed.contains("bgTime=")) {
+                }
+                val rejectMatch = REJECT_BLOCK_REGEX.find(trimmed)
+                if (rejectMatch != null) {
+                    val entriesStr = rejectMatch.groupValues[1]
+                    for (entry in entriesStr.split(',')) {
+                        val item = entry.trim()
+                        if (item.isEmpty()) continue
+                        val body = item.substringAfter(':', item).trim()
+                        val ts = parseEntryTimestamp(body, nowMs, timeZone)
+                        if (ts >= windowStartMs && ts > 0L) {
+                            currentRejectMs = maxOf(currentRejectMs, ts)
+                            currentRejectCount++
+                        }
+                    }
+                }
+                if (accessMatch == null && rejectMatch == null &&
+                    (trimmed.contains("time=") || trimmed.contains("bgTime=") || trimmed.contains("rejectTime="))
+                ) {
                     val (fgMs, bgMs, maxMs) = parseLegacyTimeFields(trimmed, nowMs)
+                    val rejectMs = parseLegacyRejectTime(trimmed, nowMs)
                     currentFgMs = maxOf(currentFgMs, fgMs)
                     currentBgMs = maxOf(currentBgMs, bgMs)
                     currentMaxMs = maxOf(currentMaxMs, maxMs)
+                    if (maxMs >= windowStartMs && maxMs > 0L) {
+                        currentAccessCount++
+                        if (bgMs >= windowStartMs && bgMs > 0L) currentBgAccessCount++
+                    }
+                    if (rejectMs >= windowStartMs && rejectMs > 0L) {
+                        currentRejectMs = maxOf(currentRejectMs, rejectMs)
+                        currentRejectCount++
+                    }
                 }
             }
         }
@@ -575,7 +683,10 @@ internal object AppOpsDumpParser {
             val rest = legacyOp.groupValues.getOrNull(3).orEmpty()
             val classified = SensitiveAppOpsCatalog.classifyByName(rawOp) ?: continue
             val (fgMs, bgMs, maxMs) = parseLegacyTimeFields(rest, nowMs)
+            val rejectMs = parseLegacyRejectTime(rest, nowMs)
             if (maxMs >= windowStartMs) {
+                val inWindowReject = rejectMs >= windowStartMs && rejectMs > 0L
+                val inWindowBg = bgMs >= windowStartMs && bgMs > 0L
                 results += RawAppOpRecord(
                     packageName = packageName,
                     uid = uid,
@@ -585,6 +696,10 @@ internal object AppOpsDumpParser {
                     lastAccessMs = maxMs,
                     lastForegroundMs = fgMs,
                     lastBackgroundMs = bgMs,
+                    lastRejectMs = if (inWindowReject) rejectMs else 0L,
+                    rejectCount = if (inWindowReject) 1 else 0,
+                    accessCount = 1,
+                    backgroundAccessCount = if (inWindowBg) 1 else 0,
                 )
             }
         }
@@ -654,6 +769,12 @@ internal object AppOpsDumpParser {
         }
         val maxMs = maxOf(fgMs, bgMs)
         return Triple(fgMs, bgMs, maxMs)
+    }
+
+    private fun parseLegacyRejectTime(text: String, nowMs: Long): Long {
+        val match = LEGACY_REJECT_TIME_REGEX.find(text) ?: return 0L
+        val delta = parseDurationMillis(match.groupValues[1]) ?: return 0L
+        return (nowMs - delta).coerceAtLeast(1L)
     }
 
     private fun parseEntryTimestamp(body: String, nowMs: Long, timeZone: TimeZone): Long {
@@ -1248,6 +1369,15 @@ private class DefaultHiddenApiAppOpsClient(
             methodNamesWithFlags = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
             methodNamesNoArg = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
         )
+        var lastRejectMs = readTimeMetric(
+            target = entry,
+            flags = opFlagsAll,
+            methodNamesWithFlags = listOf("getLastRejectTime"),
+            methodNamesNoArg = listOf("getLastRejectTime", "getRejectTime"),
+        )
+        var attrAccessHits = 0
+        var attrBgAccessHits = 0
+        var attrRejectHits = 0
 
         // Android 11+ (API 30+): 补充读取 AttributedOpEntry 映射，取各归因标签中的最大时间戳
         val attributedMap = runCatching {
@@ -1258,33 +1388,37 @@ private class DefaultHiddenApiAppOpsClient(
         if (attributedMap != null) {
             for (attrEntry in attributedMap.values) {
                 if (attrEntry == null) continue
-                lastAccessMs = maxOf(
-                    lastAccessMs,
-                    readTimeMetric(
-                        target = attrEntry,
-                        flags = opFlagsAll,
-                        methodNamesWithFlags = listOf("getLastAccessTime"),
-                        methodNamesNoArg = listOf("getLastAccessTime"),
-                    ),
+                val aAccess = readTimeMetric(
+                    target = attrEntry,
+                    flags = opFlagsAll,
+                    methodNamesWithFlags = listOf("getLastAccessTime"),
+                    methodNamesNoArg = listOf("getLastAccessTime"),
                 )
-                lastFgMs = maxOf(
-                    lastFgMs,
-                    readTimeMetric(
-                        target = attrEntry,
-                        flags = opFlagsAll,
-                        methodNamesWithFlags = listOf("getLastAccessForegroundTime", "getLastForegroundTime"),
-                        methodNamesNoArg = listOf("getLastAccessForegroundTime", "getLastForegroundTime"),
-                    ),
+                val aFg = readTimeMetric(
+                    target = attrEntry,
+                    flags = opFlagsAll,
+                    methodNamesWithFlags = listOf("getLastAccessForegroundTime", "getLastForegroundTime"),
+                    methodNamesNoArg = listOf("getLastAccessForegroundTime", "getLastForegroundTime"),
                 )
-                lastBgMs = maxOf(
-                    lastBgMs,
-                    readTimeMetric(
-                        target = attrEntry,
-                        flags = opFlagsAll,
-                        methodNamesWithFlags = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
-                        methodNamesNoArg = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
-                    ),
+                val aBg = readTimeMetric(
+                    target = attrEntry,
+                    flags = opFlagsAll,
+                    methodNamesWithFlags = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
+                    methodNamesNoArg = listOf("getLastAccessBackgroundTime", "getLastBackgroundTime"),
                 )
+                val aRej = readTimeMetric(
+                    target = attrEntry,
+                    flags = opFlagsAll,
+                    methodNamesWithFlags = listOf("getLastRejectTime"),
+                    methodNamesNoArg = listOf("getLastRejectTime"),
+                )
+                lastAccessMs = maxOf(lastAccessMs, aAccess)
+                lastFgMs = maxOf(lastFgMs, aFg)
+                lastBgMs = maxOf(lastBgMs, aBg)
+                lastRejectMs = maxOf(lastRejectMs, aRej)
+                if (maxOf(aAccess, aFg, aBg) > 0L) attrAccessHits++
+                if (aBg > 0L) attrBgAccessHits++
+                if (aRej > 0L) attrRejectHits++
             }
         }
 
@@ -1298,6 +1432,18 @@ private class DefaultHiddenApiAppOpsClient(
         lastAccessMs = maxOf(lastAccessMs, lastFgMs, lastBgMs)
         if (lastAccessMs <= 0L) return null
 
+        val effectiveAccessCount = if (attrAccessHits > 0) attrAccessHits else 1
+        val effectiveBgCount = when {
+            attrBgAccessHits > 0 -> attrBgAccessHits
+            lastBgMs > 0L -> 1
+            else -> 0
+        }
+        val effectiveRejectCount = when {
+            attrRejectHits > 0 -> attrRejectHits
+            lastRejectMs > 0L -> 1
+            else -> 0
+        }
+
         return RawAppOpRecord(
             packageName = pkgName,
             uid = uid,
@@ -1307,6 +1453,10 @@ private class DefaultHiddenApiAppOpsClient(
             lastAccessMs = lastAccessMs,
             lastForegroundMs = lastFgMs,
             lastBackgroundMs = lastBgMs,
+            lastRejectMs = lastRejectMs,
+            rejectCount = effectiveRejectCount,
+            accessCount = effectiveAccessCount,
+            backgroundAccessCount = effectiveBgCount,
         )
     }
 

@@ -2,6 +2,25 @@
 
 All notable changes to WishGhost are documented in this file.
 
+## [0.6.5]
+
+### Added
+- **QR code pairing (show once, scan once)**: end-to-end encrypted QR pairing (`WG1P:` phone offer + `WG1R:` brain return QR) with dual-fingerprint verification, one-time replay protection, and full backward compatibility with legacy JSON pairing import.
+- **Dual-relay profiles & failover**: manage primary + backup relay profiles with one-tap switching in the app; automatic failover is **OFF by default** (opt-in); `brain-client` retries via the backup relay on failure using the **same sequence number** to preserve anti-replay guarantees. Supports self-deployed free Cloudflare Workers relays (note: `workers.dev` may be unreachable directly from mainland China — bind a custom domain or route via VPN).
+- **AppOps privacy audit report**: inspects 13 categories of sensitive operations with evidence-backed risk tiers, viewable in a dedicated on-device Privacy Audit Report screen and via the read-only `privacy.audit_report` brain action.
+- **Notification relay queue & app pickers**: buffered notification relay queue plus visual app pickers for both the notification whitelist and the low-risk confirmation whitelist.
+- **Spectator mirror & main-screen runtime island**: opt-in virtual-display H.264 spectator mirror (off by default, auto-off timer, E2EE over blind relay, `viewer/` WebCodecs page) and compact main-screen runtime island indicator.
+
+### Fixed
+- **Screenshot envelope overflow**: resolved oversized screenshot responses exceeding the relay envelope limit.
+- **Self-update host whitelist for dual relays**: self-update URL host validation now recognizes both configured relay profiles.
+- **QR backup-relay import flow**: fixed adding a backup relay profile via QR scan without clobbering the primary profile.
+- **Relay token persistence**: fixed relay token storage/persistence edge cases across profile updates and restarts.
+
+### Security & Testing
+- **Safety boundary unchanged**: all 5 dangerous-permission switches remain **OFF by default** (local-only manual toggle on device) and all hard refusals remain enforced.
+- **Release bump (`versionCode = 63`)**: expanded test suite to 462 Android unit tests, 46 `brain-client` tests, and full Go relay tests.
+
 ## [0.5.4]
 
 ### Added

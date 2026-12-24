@@ -498,6 +498,7 @@ class SensitiveConfirmationGate(
     private val auditLogger: ((action: String, resultCode: String, localRequiresApproval: Boolean, summary: String) -> Unit)? = null,
     private val lowRiskWhitelistProvider: () -> Collection<String> = { LowRiskConfirmWhitelistPolicy.DEFAULT_WHITELIST_PACKAGES },
     private val sessionGrantManager: SensitiveSessionGrantManager? = SensitiveSessionGrantManager(),
+    private val onConfirmationActiveChanged: ((Boolean) -> Unit)? = null,
 ) {
 
     fun checkAndConfirm(
@@ -725,8 +726,13 @@ class SensitiveConfirmationGate(
                 category = category,
                 detail = detail,
             )
-            runCatching { prompter.requestConfirmation(request) }
-                .getOrDefault(SensitiveConfirmationOutcome.UNAVAILABLE)
+            onConfirmationActiveChanged?.invoke(true)
+            try {
+                runCatching { prompter.requestConfirmation(request) }
+                    .getOrDefault(SensitiveConfirmationOutcome.UNAVAILABLE)
+            } finally {
+                onConfirmationActiveChanged?.invoke(false)
+            }
         }
 
         val stats = auditTracker.recordOutcome(outcome)

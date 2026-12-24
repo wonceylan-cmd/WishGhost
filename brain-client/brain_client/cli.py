@@ -19,6 +19,14 @@ from .pairing import (
     render_pairing_payload,
     write_pairing_file,
 )
+from .qr_image import decode_qr_image, render_qr_terminal, write_qr_png
+from .qr_pairing import (
+    DEFAULT_RETURN_TTL_SECONDS,
+    MAX_RETURN_TTL_SECONDS,
+    decode_phone_qr_offer,
+    issue_encrypted_return_qr,
+    register_phone_keys_in_brain_config,
+)
 
 
 def _add_common_config_arg(parser: argparse.ArgumentParser) -> None:
@@ -159,6 +167,76 @@ def build_parser() -> argparse.ArgumentParser:
     p_checkup.add_argument("--offline", action="store_true", help="离线模式：仅检查本地配置与密钥，跳过网络请求")
     p_checkup.add_argument("--wait-ms", type=int, default=8000, help="device.status 同步等待毫秒数 (默认: 8000)")
     p_checkup.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 格式输出自检结果")
+
+    # 9. qr-decode (Step 1 of 1-send-1-scan: decode phone public-key QR and report fingerprint only)
+    p_qr_decode = sub.add_parser(
+        "qr-decode",
+        help="【一传一扫第 1 步】解码手机公钥二维码（图片或 WG1P 文本）并回报手机指纹，不自动登记",
+    )
+    qr_dec_src = p_qr_decode.add_mutually_exclusive_group(required=True)
+    qr_dec_src.add_argument("--image", default=None, help="手机端截图/二维码图片路径 (PNG/JPG/WebP)")
+    qr_dec_src.add_argument("--qr-text", default=None, help="手机端公钥二维码原文 (WG1P:...)")
+    p_qr_decode.add_argument("--text", action="store_true", help="以人类可读中文摘要输出（默认 JSON）")
+
+    # 10. qr-issue (Step 2 of 1-send-1-scan: require fingerprint confirmation, register phone keys, emit encrypted return QR)
+    p_qr_issue = sub.add_parser(
+        "qr-issue",
+        help="【一传一扫第 2 步】人工确认手机指纹后登记手机公钥，并生成密文回程二维码（WG1R）",
+    )
+    _add_common_config_arg(p_qr_issue)
+    qr_iss_src = p_qr_issue.add_mutually_exclusive_group(required=True)
+    qr_iss_src.add_argument("--image", default=None, help="手机端截图/二维码图片路径 (PNG/JPG/WebP)")
+    qr_iss_src.add_argument("--qr-text", default=None, help="手机端公钥二维码原文 (WG1P:...)")
+    p_qr_issue.add_argument(
+        "--confirm-phone-fingerprint",
+        default=None,
+        help="人工核对确认后的手机 12 位签名指纹（或 sign_fp:ecdh_fp）；未传时仅在交互终端要求手动输入确认，非交互模式直接拒绝",
+    )
+    p_qr_issue.add_argument("--brain-sign-key", default=None, help="大脑签名私钥 PEM 路径")
+    p_qr_issue.add_argument("--brain-ecdh-key", default=None, help="大脑 ECDH 私钥 PEM 路径（可选）")
+    p_qr_issue.add_argument("--brain-id", "--sender-id", dest="brain_id", default=None, help="大脑端节点 ID")
+    p_qr_issue.add_argument("--device-id", default=None, help="手机端设备 ID")
+    p_qr_issue.add_argument("--relay-url", default=None, help="中继地址 (https:// 或 wss://)")
+    p_qr_issue.add_argument("--tls-ca-file", default=None, help="可选：自定义 CA 证书 PEM 路径")
+    p_qr_issue.add_argument("--device-token", default=None, help="写入密文回程码的真实 device_token")
+    p_qr_issue.add_argument(
+        "--generate-device-token",
+        action="store_true",
+        help="自动生成高熵随机 device_token（需同步配置到中继）",
+    )
+    p_qr_issue.add_argument(
+        "--ttl",
+        type=int,
+        default=DEFAULT_RETURN_TTL_SECONDS,
+        help=f"回程码短有效期秒数 (1..{MAX_RETURN_TTL_SECONDS}，默认: {DEFAULT_RETURN_TTL_SECONDS})",
+    )
+    p_qr_issue.add_argument(
+        "--register-config",
+        default=None,
+        help="指纹确认通过后，将手机公钥写入目标大脑端 JSON 配置文件（保留其他字段）",
+    )
+    p_qr_issue.add_argument(
+        "--out-qr",
+        default=None,
+        help="输出密文回程二维码 PNG 图片路径（推荐，发回给手机扫码）",
+    )
+    p_qr_issue.add_argument(
+        "--out-text",
+        default=None,
+        help="可选：将 WG1R 密文文本写入文件（POSIX 自动 0600 权限）",
+    )
+    p_qr_issue.add_argument(
+        "--terminal-qr",
+        action="store_true",
+        help="在 stderr 打印终端半块二维码预览供直接扫码",
+    )
+    p_qr_issue.add_argument(
+        "--ec-level",
+        choices=("L", "M"),
+        default="M",
+        help="回程二维码纠错级别（默认 M；含自签 CA 证书时可选 L 降低密度）",
+    )
+    p_qr_issue.add_argument("--force", action="store_true", help="允许覆盖 --out-qr / --out-text 已有文件")
 
     return parser
 
@@ -327,6 +405,136 @@ def _cmd_checkup(args: argparse.Namespace) -> int:
     return report.exit_code
 
 
+def _load_phone_offer_from_args(args: argparse.Namespace):
+    raw_qr = decode_qr_image(args.image) if args.image else str(args.qr_text or "")
+    return decode_phone_qr_offer(raw_qr)
+
+
+def _cmd_qr_decode(args: argparse.Namespace) -> int:
+    offer = _load_phone_offer_from_args(args)
+    summary = offer.to_safe_summary()
+    summary["registered"] = False
+    summary["next_step"] = (
+        f"请与手机端核对签名指纹 {offer.phone_sign_fingerprint}（协商指纹 {offer.phone_ecdh_fingerprint}，"
+        f"会话 {offer.session_short_id}），确认一致后运行 `brain-client qr-issue ... "
+        f"--confirm-phone-fingerprint {offer.phone_sign_fingerprint}` 登记并生成密文回程码。"
+    )
+    if args.text:
+        print("WishGhost 手机公钥二维码解码结果（尚未登记，需人工核对指纹）")
+        print(f"  手机签名指纹: {offer.phone_sign_fingerprint}")
+        print(f"  手机协商指纹: {offer.phone_ecdh_fingerprint}")
+        print(f"  会话前缀:     {offer.session_short_id}")
+        if offer.device_hint:
+            print(f"  设备提示:     {offer.device_hint}")
+        print(f"  载荷大小:     {offer.binary_bytes} B ({len(offer.qr_text)} chars)")
+        print(f"  下一步:       {summary['next_step']}")
+    else:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_qr_issue(args: argparse.Namespace) -> int:
+    if args.device_token and args.generate_device_token:
+        raise ConfigError("--device-token 与 --generate-device-token 不能同时指定")
+    if not args.out_qr and not args.out_text and not args.terminal_qr:
+        raise ConfigError("请至少指定 --out-qr <return.png>、--out-text <return.txt> 或 --terminal-qr 之一输出密文回程码")
+
+    offer = _load_phone_offer_from_args(args)
+
+    confirmed_fp = args.confirm_phone_fingerprint
+    if not confirmed_fp:
+        if sys.stdin is not None and sys.stdin.isatty():
+            sys.stderr.write(
+                f"\n[人工指纹确认] 手机签名指纹: {offer.phone_sign_fingerprint} | "
+                f"协商指纹: {offer.phone_ecdh_fingerprint} | 会话: {offer.session_short_id}\n"
+                "确认一致请输入 12 位手机签名指纹（直接回车取消）: "
+            )
+            sys.stderr.flush()
+            confirmed_fp = sys.stdin.readline().strip()
+        if not confirmed_fp:
+            raise ConfigError(
+                "未完成手机指纹人工确认，已中止登记与回程码签发。"
+                f"请核对手机指纹 ({offer.phone_sign_fingerprint}) 后通过 --confirm-phone-fingerprint 显式确认。"
+            )
+
+    cfg = ClientConfig.load(args.config) if (args.config or not args.brain_sign_key) else ClientConfig()
+    sign_key = args.brain_sign_key or cfg.brain_sign_key_path
+    if not sign_key:
+        raise ConfigError("请通过 --brain-sign-key、--config 或 BRAIN_SIGN_KEY_PATH 指定大脑签名私钥路径")
+    ecdh_key = args.brain_ecdh_key or cfg.brain_ecdh_key_path
+    brain_id = args.brain_id or cfg.sender_id or "brain-main"
+    device_id = args.device_id or cfg.device_id
+    if not device_id or "YOUR_DEVICE_ID" in device_id or "PLACEHOLDER" in device_id.upper():
+        raise ConfigError("请通过 --device-id 或配置文件指定真实的手机端 device_id")
+    relay_url = args.relay_url or cfg.relay_url
+    if not relay_url:
+        raise ConfigError("请通过 --relay-url 或配置文件指定中继地址 (https:// 或 wss://)")
+    tls_ca_file = args.tls_ca_file or cfg.tls_ca_file
+
+    device_token: str | None = args.device_token
+    if args.generate_device_token:
+        device_token = generate_device_token()
+    if not device_token:
+        raise ConfigError("请通过 --device-token 指定真实设备令牌，或使用 --generate-device-token 自动生成")
+
+    if args.out_qr and Path(args.out_qr).exists() and not args.force:
+        raise ConfigError(f"目标二维码图片已存在（如需覆盖请显式传入 --force）: {args.out_qr}")
+    if args.out_text and Path(args.out_text).exists() and not args.force:
+        raise ConfigError(f"目标回程码文本已存在（如需覆盖请显式传入 --force）: {args.out_text}")
+
+    issued = issue_encrypted_return_qr(
+        phone_offer=offer,
+        confirmed_phone_fingerprint=confirmed_fp,
+        brain_sign_key_path=sign_key,
+        brain_ecdh_key_path=ecdh_key,
+        relay_url=relay_url,
+        device_id=device_id,
+        brain_id=brain_id,
+        device_token=device_token,
+        tls_ca_file=tls_ca_file,
+        ttl_seconds=int(args.ttl),
+    )
+
+    registered_path: str | None = None
+    if args.register_config:
+        reg_p = register_phone_keys_in_brain_config(
+            args.register_config,
+            phone_offer=offer,
+            confirmed_phone_fingerprint=confirmed_fp,
+            device_id=device_id,
+        )
+        registered_path = str(reg_p)
+
+    qr_img_meta = None
+    if args.out_qr:
+        qr_img_meta = write_qr_png(issued.qr_text, args.out_qr, ec_level=args.ec_level)
+
+    out_text_path: str | None = None
+    if args.out_text:
+        out_text_path = str(
+            write_pairing_file(
+                args.out_text,
+                issued.qr_text + "\n",
+                sensitive=True,
+                force=bool(args.force),
+            )
+        )
+
+    if args.terminal_qr:
+        sys.stderr.write("\n" + render_qr_terminal(issued.qr_text, ec_level=args.ec_level) + "\n")
+
+    summary = issued.to_safe_summary()
+    summary["registered_config_path"] = registered_path
+    summary["return_qr_image"] = qr_img_meta
+    summary["return_qr_text_path"] = out_text_path
+    summary["phone_confirm_instruction"] = (
+        f"请将回程二维码发给手机扫码，并在手机上核对大脑指纹 {issued.brain_sign_fingerprint} "
+        f"（协商指纹 {issued.brain_ecdh_fingerprint}）后点击确认导入。"
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -339,6 +547,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_pair(args)
         if args.command in ("checkup", "self-check"):
             return _cmd_checkup(args)
+        if args.command == "qr-decode":
+            return _cmd_qr_decode(args)
+        if args.command == "qr-issue":
+            return _cmd_qr_issue(args)
         if args.command == "submit":
             return _cmd_submit(args)
         if args.command == "poll":

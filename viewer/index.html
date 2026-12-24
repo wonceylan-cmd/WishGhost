@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WishGhost 围观镜像（最小播放页）</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 16px; background: #111; color: #eee; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    input, button { padding: 6px 10px; font-size: 13px; }
+    canvas { background: #000; border: 1px solid #333; max-width: 100%; height: auto; }
+    #status { font-size: 12px; color: #aaa; margin-bottom: 8px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <input id="feedUrl" size="46" value="http://127.0.0.1:8787/api/mirror/frame" placeholder="本地 brain-client 解密代理地址" />
+    <button id="startBtn">连接播放</button>
+    <button id="stopBtn">停止</button>
+    <label style="font-size:12px;">或本地 .h264 文件: <input id="fileInput" type="file" accept=".h264,.264,.bin" /></label>
+  </div>
+  <div id="status">状态：待机（仅通过本地 brain-client 解密后的 Annex-B H.264 帧喂给 WebCodecs VideoDecoder；中继全程只见密文）</div>
+  <canvas id="canvas" width="720" height="1280"></canvas>
+
+  <script>
+    const statusEl = document.getElementById("status");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    let decoder = null;
+    let running = false;
+    let abortCtrl = null;
+    let decodedCount = 0;
+    let awaitingKey = true;
+
+    function setStatus(msg) {
+      statusEl.textContent = "状态：" + msg;
+    }
+
+    function createDecoder() {
+      if (typeof VideoDecoder === "undefined") {
+        setStatus("当前浏览器不支持 WebCodecs VideoDecoder（请用 Chrome/Edge 94+ 且通过 localhost/https 打开）");
+        return null;
+      }
+      if (decoder && decoder.state !== "closed") {
+        try { decoder.close(); } catch (_) {}
+      }
+      awaitingKey = true;
+      decodedCount = 0;
+      const dec = new VideoDecoder({
+        output(frame) {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+          frame.close();
+          decodedCount++;
+          if (decodedCount === 1 || decodedCount % 20 === 0) {
+            setStatus(`播放中 · 已解码 ${decodedCount} 帧 · ${canvas.width}x${canvas.height}`);
+          }
+        },
+        error(err) {
+          awaitingKey = true;
+          setStatus("解码错误，等待下一个关键帧: " + err.message);
+        },
+      });
+      // Annex-B 比特流模式（H.264 Baseline/Main，无需提前拆 avcC description）
+      dec.configure({
+        codec: "avc1.42E01F",
+        optimizeForLatency: true,
+      });
+      return dec;
+    }
+
+    function feedAnnexB(bytes, ptsUs, isKey) {
+      if (!decoder || decoder.state === "closed") return;
+      if (awaitingKey && !isKey) return;
+      if (isKey) awaitingKey = false;
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: ptsUs,
+          data: bytes,
+        }));
+      } catch (err) {
+        awaitingKey = true;
+        setStatus("送入帧失败: " + err.message);
+      }
+    }
+
+    function base64ToBytes(b64) {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    async function startLive() {
+      stopAll();
+      decoder = createDecoder();
+      if (!decoder) return;
+      running = true;
+      abortCtrl = new AbortController();
+      const url = document.getElementById("feedUrl").value.trim();
+      setStatus("连接本地解密流: " + url);
+      while (running) {
+        try {
+          const resp = await fetch(url, { signal: abortCtrl.signal, cache: "no-store" });
+          if (resp.status === 204) continue;
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          const item = await resp.json();
+          if (item && item.data_b64) {
+            feedAnnexB(base64ToBytes(item.data_b64), item.pts_us || 0, !!item.is_key_frame);
+          }
+        } catch (err) {
+          if (!running) break;
+          setStatus("拉流重试中: " + err.message);
+          await new Promise(r => setTimeout(r, 300));
+        }
+      }
+    }
+
+    function stopAll() {
+      running = false;
+      if (abortCtrl) { abortCtrl.abort(); abortCtrl = null; }
+      if (decoder && decoder.state !== "closed") {
+        try { decoder.close(); } catch (_) {}
+      }
+      decoder = null;
+      setStatus("已停止");
+    }
+
+    // 按 Annex-B 起始码拆分本地 .h264 文件并逐帧播放（离线验证用）
+    function splitAccessUnits(bytes) {
+      const starts = [];
+      for (let i = 0; i + 3 < bytes.length; i++) {
+        if (bytes[i] === 0 && bytes[i + 1] === 0) {
+          if (bytes[i + 2] === 1) { starts.push({ pos: i, hdr: i + 3 }); i += 2; }
+          else if (i + 4 < bytes.length && bytes[i + 2] === 0 && bytes[i + 3] === 1) { starts.push({ pos: i, hdr: i + 4 }); i += 3; }
+        }
+      }
+      const units = [];
+      for (let i = 0; i < starts.length; i++) {
+        const end = i + 1 < starts.length ? starts[i + 1].pos : bytes.length;
+        const nalType = bytes[starts[i].hdr] & 0x1f;
+        units.push({ nalType, slice: bytes.subarray(starts[i].pos, end) });
+      }
+      return units;
+    }
+
+    document.getElementById("startBtn").onclick = startLive;
+    document.getElementById("stopBtn").onclick = stopAll;
+    document.getElementById("fileInput").onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      stopAll();
+      decoder = createDecoder();
+      if (!decoder) return;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const units = splitAccessUnits(buf);
+      let pendingConfig = [];
+      let pts = 0;
+      for (const u of units) {
+        if (u.nalType === 7 || u.nalType === 8) {
+          pendingConfig.push(u.slice);
+          continue;
+        }
+        const isKey = u.nalType === 5;
+        let payload = u.slice;
+        if (isKey && pendingConfig.length > 0) {
+          const total = pendingConfig.reduce((s, a) => s + a.length, 0) + u.slice.length;
+          payload = new Uint8Array(total);
+          let off = 0;
+          for (const c of pendingConfig) { payload.set(c, off); off += c.length; }
+          payload.set(u.slice, off);
+        }
+        if (u.nalType === 1 || u.nalType === 5) {
+          feedAnnexB(payload, pts, isKey);
+          pts += 50000; // 20fps
+        }
+      }
+      setStatus(`本地文件送入完毕：${units.length} 个 NAL 单元`);
+    };
+  </script>
+</body>
+</html>

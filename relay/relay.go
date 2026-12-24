@@ -24,6 +24,8 @@ const (
 	minMaxStoredResponses   = 1024
 	deviceTokenGracePeriod  = 10 * time.Minute
 	maxRotateTokenBodyBytes = 8192
+	defaultMaxMirrorEvents  = 120
+	defaultMirrorEventTTL   = 10 * time.Second
 )
 
 type persistedTokenState struct {
@@ -126,8 +128,10 @@ type RelayServer struct {
 	waiters      map[string]*taskWaiter
 	responses    map[string]*storedResponse
 	pendingTasks map[string]time.Time
-	events       []*queuedEvent
-	eventNotify  chan struct{}
+	events             []*queuedEvent
+	eventNotify        chan struct{}
+	mirrorEvents       []*queuedEvent
+	mirrorEventNotify  chan struct{}
 }
 
 // NewRelayServer constructs a RelayServer with safe defaults for any unset limits.
@@ -205,6 +209,7 @@ func NewRelayServer(cfg Config, logger *log.Logger) *RelayServer {
 		responses:          make(map[string]*storedResponse),
 		pendingTasks:       make(map[string]time.Time),
 		eventNotify:        make(chan struct{}),
+		mirrorEventNotify:  make(chan struct{}),
 	}
 	srv.loadTokenStateFromDisk()
 	return srv
@@ -267,6 +272,11 @@ func (s *RelayServer) Close() {
 		s.events[i] = nil
 	}
 	s.events = nil
+	for i, ev := range s.mirrorEvents {
+		clear(ev.payload)
+		s.mirrorEvents[i] = nil
+	}
+	s.mirrorEvents = nil
 	if !s.closed {
 		s.closed = true
 		close(s.closedCh)
@@ -344,6 +354,25 @@ func (s *RelayServer) cleanupExpiredLocked(now time.Time) {
 			s.events = nil
 		} else {
 			s.events = kept
+		}
+	}
+
+	if len(s.mirrorEvents) > 0 {
+		kept := s.mirrorEvents[:0]
+		for _, ev := range s.mirrorEvents {
+			if now.Before(ev.expiresAt) {
+				kept = append(kept, ev)
+			} else {
+				clear(ev.payload)
+			}
+		}
+		for i := len(kept); i < len(s.mirrorEvents); i++ {
+			s.mirrorEvents[i] = nil
+		}
+		if len(kept) == 0 {
+			s.mirrorEvents = nil
+		} else {
+			s.mirrorEvents = kept
 		}
 	}
 }
@@ -591,7 +620,7 @@ func (s *RelayServer) runDevicePingLoop(dc *deviceConn) {
 }
 
 func (s *RelayServer) handleDeviceMessage(deviceID string, raw []byte) {
-	meta, err := parseAndValidateEnvelope(raw, msgTypeResponse, msgTypeEventUIChanged, msgTypeEventNotification)
+	meta, err := parseAndValidateEnvelope(raw, msgTypeResponse, msgTypeEventUIChanged, msgTypeEventNotification, msgTypeEventMirrorChunk)
 	if err != nil {
 		s.logger.Printf("ws dropped invalid envelope device_id=%s bytes=%d reason=%s", deviceID, len(raw), err.Error())
 		return
@@ -603,6 +632,10 @@ func (s *RelayServer) handleDeviceMessage(deviceID string, raw []byte) {
 
 	payload := append([]byte(nil), raw...)
 
+	if meta.MsgType == msgTypeEventMirrorChunk {
+		s.enqueueMirrorEvent(meta, payload)
+		return
+	}
 	if meta.MsgType == msgTypeEventUIChanged || meta.MsgType == msgTypeEventNotification {
 		s.enqueueEvent(meta, payload)
 		return
@@ -915,6 +948,50 @@ func (s *RelayServer) enqueueEvent(meta EnvelopeMeta, payload []byte) {
 	}
 }
 
+func (s *RelayServer) enqueueMirrorEvent(meta EnvelopeMeta, payload []byte) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		clear(payload)
+		return
+	}
+	now := s.now()
+	kept := s.mirrorEvents[:0]
+	for _, ev := range s.mirrorEvents {
+		if now.Before(ev.expiresAt) {
+			kept = append(kept, ev)
+		} else {
+			clear(ev.payload)
+		}
+	}
+	dropped := 0
+	if len(kept) >= defaultMaxMirrorEvents {
+		dropped = len(kept) - defaultMaxMirrorEvents + 1
+		for i := 0; i < dropped; i++ {
+			clear(kept[i].payload)
+		}
+		copy(kept, kept[dropped:])
+		for i := len(kept) - dropped; i < len(kept); i++ {
+			kept[i] = nil
+		}
+		kept = kept[:len(kept)-dropped]
+	}
+	kept = append(kept, &queuedEvent{
+		taskID:    meta.TaskID,
+		payload:   payload,
+		expiresAt: now.Add(defaultMirrorEventTTL),
+	})
+	s.mirrorEvents = kept
+	if s.mirrorEventNotify != nil {
+		close(s.mirrorEventNotify)
+		s.mirrorEventNotify = make(chan struct{})
+	}
+	s.mu.Unlock()
+	if dropped > 0 {
+		s.logger.Printf("mirror queue overflow dropped_oldest=%d device_id=%s", dropped, meta.SenderID)
+	}
+}
+
 func (s *RelayServer) drainEventsLocked(now time.Time) [][]byte {
 	if len(s.events) == 0 {
 		return nil
@@ -932,9 +1009,40 @@ func (s *RelayServer) drainEventsLocked(now time.Time) [][]byte {
 	return out
 }
 
+func (s *RelayServer) drainMirrorEventsLocked(now time.Time) [][]byte {
+	if len(s.mirrorEvents) == 0 {
+		return nil
+	}
+	out := make([][]byte, 0, len(s.mirrorEvents))
+	for i, ev := range s.mirrorEvents {
+		if now.Before(ev.expiresAt) {
+			out = append(out, ev.payload)
+		} else {
+			clear(ev.payload)
+		}
+		s.mirrorEvents[i] = nil
+	}
+	s.mirrorEvents = nil
+	return out
+}
+
 func (s *RelayServer) handleGetEvents(w http.ResponseWriter, r *http.Request) {
 	if !s.authenticateBrainAndLimit(w, r) {
 		return
+	}
+
+	isMirrorStream := r.URL.Query().Get("stream") == "mirror"
+	drainFn := func(now time.Time) [][]byte {
+		if isMirrorStream {
+			return s.drainMirrorEventsLocked(now)
+		}
+		return s.drainEventsLocked(now)
+	}
+	notifyChLocked := func() chan struct{} {
+		if isMirrorStream {
+			return s.mirrorEventNotify
+		}
+		return s.eventNotify
 	}
 
 	waitMS := 0
@@ -956,7 +1064,7 @@ func (s *RelayServer) handleGetEvents(w http.ResponseWriter, r *http.Request) {
 		s.writeRawJSON(w, http.StatusOK, []byte("[]"))
 		return
 	}
-	out := s.drainEventsLocked(s.now())
+	out := drainFn(s.now())
 	if len(out) > 0 {
 		s.mu.Unlock()
 		s.writeEventArray(w, out)
@@ -967,7 +1075,7 @@ func (s *RelayServer) handleGetEvents(w http.ResponseWriter, r *http.Request) {
 		s.writeRawJSON(w, http.StatusOK, []byte("[]"))
 		return
 	}
-	notify := s.eventNotify
+	notify := notifyChLocked()
 	s.mu.Unlock()
 
 	timer := time.NewTimer(time.Duration(waitMS) * time.Millisecond)
@@ -982,18 +1090,18 @@ func (s *RelayServer) handleGetEvents(w http.ResponseWriter, r *http.Request) {
 				s.writeRawJSON(w, http.StatusOK, []byte("[]"))
 				return
 			}
-			out := s.drainEventsLocked(s.now())
+			out := drainFn(s.now())
 			if len(out) > 0 {
 				s.mu.Unlock()
 				s.writeEventArray(w, out)
 				return
 			}
-			notify = s.eventNotify
+			notify = notifyChLocked()
 			s.mu.Unlock()
 
 		case <-timer.C:
 			s.mu.Lock()
-			out := s.drainEventsLocked(s.now())
+			out := drainFn(s.now())
 			s.mu.Unlock()
 			if len(out) > 0 {
 				s.writeEventArray(w, out)

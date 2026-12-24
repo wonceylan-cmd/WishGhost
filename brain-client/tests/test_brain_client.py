@@ -398,7 +398,14 @@ class BrainClientCryptoAndProtocolTests(unittest.TestCase):
         self.assertEqual(ctx_dec.exception.code, ERR_DECRYPT_FAILED)
 
     def test_phase1_whitelist_and_operation_actions_rejected(self) -> None:
-        for allowed in ("ui.tree", "apps.list", "device.status", "app.foreground"):
+        for allowed in (
+            "ui.tree",
+            "apps.list",
+            "device.status",
+            "app.foreground",
+            "battery.stats",
+            "privacy.audit_report",
+        ):
             decision = evaluate_phase1_action(allowed)
             self.assertFalse(decision.requires_approval)
 
