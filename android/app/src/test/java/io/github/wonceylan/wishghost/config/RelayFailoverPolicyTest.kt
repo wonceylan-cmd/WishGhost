@@ -28,12 +28,12 @@ class RelayFailoverPolicyTest {
         profiles = listOf(
             RelayProfile(
                 name = "Cloudflare",
-                relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+                relayUrl = "wss://cf-relay.example.com/v1/ws",
                 deviceToken = cfToken,
             ),
             RelayProfile(
                 name = "BageVM",
-                relayUrl = "wss://bage.27789167.xyz:9443/v1/ws",
+                relayUrl = "wss://bage.example.com:9443/v1/ws",
                 deviceToken = bageToken,
             ),
         ),
@@ -47,7 +47,7 @@ class RelayFailoverPolicyTest {
         profiles = listOf(
             RelayProfile(
                 name = "Cloudflare",
-                relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+                relayUrl = "wss://cf-relay.example.com/v1/ws",
                 deviceToken = cfToken,
             ),
         ),

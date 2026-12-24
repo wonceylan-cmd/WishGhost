@@ -2,7 +2,7 @@
 
 Covers:
 1. Payload measurement & single-QR scannability for real-length relay URLs
-   (`https://cf-relay.27789167.xyz` and `https://relay.27789167.xyz:9443`).
+   (`https://cf-relay.example.com` and `https://relay.example.com:9443`).
 2. Protocol encode/decode roundtrips (Base45, P-256 compressed points, WG1P, WG1R, zlib, CA pinning, QR PNG).
 3. Cross-platform test vector verification (`tests/fixtures/qr_pairing_cross_vectors.json`).
 4. Negative security tests:
@@ -183,7 +183,7 @@ class TestQrPairingRoundtripAndPayloads(unittest.TestCase):
 
             token = generate_device_token(32)
             for idx, relay_url in enumerate(
-                ("https://cf-relay.27789167.xyz", "https://relay.27789167.xyz:9443")
+                ("https://cf-relay.example.com", "https://relay.example.com:9443")
             ):
                 issued = issue_encrypted_return_qr(
                     phone_offer=offer,
@@ -250,7 +250,7 @@ class TestQrPairingRoundtripAndPayloads(unittest.TestCase):
                     confirmed_phone_fingerprint=offer.phone_sign_fingerprint,
                     brain_sign_key_path=keys["brain_sign_key_path"],
                     brain_ecdh_key_path=None,
-                    relay_url="https://cf-relay.27789167.xyz",
+                    relay_url="https://cf-relay.example.com",
                     device_id="phone-01",
                     brain_id="brain-main",
                     device_token=token,
@@ -388,7 +388,7 @@ class TestNegativeSecurityCases(unittest.TestCase):
             confirmed_phone_fingerprint=self.offer.phone_sign_fingerprint,
             brain_sign_key_path=self.keys["brain_sign_key_path"],
             brain_ecdh_key_path=self.keys["brain_ecdh_key_path"],
-            relay_url="https://cf-relay.27789167.xyz",
+            relay_url="https://cf-relay.example.com",
             device_id="phone-neg-01",
             brain_id="brain-main",
             device_token=self.token,
@@ -439,7 +439,7 @@ class TestNegativeSecurityCases(unittest.TestCase):
                     phone_offer=self.offer,
                     confirmed_phone_fingerprint=self.offer.phone_sign_fingerprint,
                     brain_sign_key_path=self.keys["brain_sign_key_path"],
-                    relay_url="https://cf-relay.27789167.xyz",
+                    relay_url="https://cf-relay.example.com",
                     device_id="phone-neg-01",
                     device_token=self.token,
                     ttl_seconds=bad_ttl,
@@ -467,7 +467,7 @@ class TestNegativeSecurityCases(unittest.TestCase):
             confirmed_phone_fingerprint=self.offer.phone_sign_fingerprint,
             brain_sign_key_path=self.keys["brain_sign_key_path"],
             brain_ecdh_key_path=self.keys["brain_ecdh_key_path"],
-            relay_url="https://cf-relay.27789167.xyz",
+            relay_url="https://cf-relay.example.com",
             device_id="phone-neg-01",
             brain_id="brain-main",
             device_token=self.token,
@@ -512,14 +512,14 @@ class TestNegativeSecurityCases(unittest.TestCase):
                     phone_offer=self.offer,
                     confirmed_phone_fingerprint=bad_fp,
                     brain_sign_key_path=self.keys["brain_sign_key_path"],
-                    relay_url="https://cf-relay.27789167.xyz",
+                    relay_url="https://cf-relay.example.com",
                     device_id="phone-neg-01",
                     device_token=self.token,
                 )
 
         # Unconfirmed fingerprint MUST NOT mutate existing brain config file
         cfg_path = Path(self.tmp) / "brain_config.json"
-        original_cfg = {"relay_url": "https://cf-relay.27789167.xyz", "phone_sign_pubkey": "OLD_KEY"}
+        original_cfg = {"relay_url": "https://cf-relay.example.com", "phone_sign_pubkey": "OLD_KEY"}
         cfg_path.write_text(json.dumps(original_cfg), encoding="utf-8")
         with self.assertRaises(ConfigError):
             register_phone_keys_in_brain_config(
@@ -542,7 +542,7 @@ class TestNegativeSecurityCases(unittest.TestCase):
                     "--brain-sign-key",
                     self.keys["brain_sign_key_path"],
                     "--relay-url",
-                    "https://cf-relay.27789167.xyz",
+                    "https://cf-relay.example.com",
                     "--device-id",
                     "phone-neg-01",
                     "--device-token",
@@ -560,8 +560,8 @@ class TestNegativeSecurityCases(unittest.TestCase):
     def test_negative_5_non_pairing_qr_rejected(self) -> None:
         non_pairing_samples = [
             "",
-            "https://cf-relay.27789167.xyz",
-            '{"relay_url":"wss://cf-relay.27789167.xyz/v1/ws"}',
+            "https://cf-relay.example.com",
+            '{"relay_url":"wss://cf-relay.example.com/v1/ws"}',
             "WIFI:T:WPA;S:MyNet;P:Secret;;",
             "WG1R:!!!INVALID_BASE45!!!",
             "WG1R:" + base45_encode(b"WG\x01\x02short"),
@@ -709,7 +709,7 @@ class TestQrCliEndToEnd(unittest.TestCase):
                         "--brain-ecdh-key",
                         keys["brain_ecdh_key_path"],
                         "--relay-url",
-                        "https://relay.27789167.xyz:9443",
+                        "https://relay.example.com:9443",
                         "--device-id",
                         "phone-cli-01",
                         "--device-token",
@@ -725,7 +725,7 @@ class TestQrCliEndToEnd(unittest.TestCase):
             # Must NEVER echo device_token in stdout
             self.assertNotIn(token, out_text)
             issue_meta = json.loads(out_text)
-            self.assertEqual(issue_meta["relay_ws_url"], "wss://relay.27789167.xyz:9443/v1/ws")
+            self.assertEqual(issue_meta["relay_ws_url"], "wss://relay.example.com:9443/v1/ws")
             self.assertTrue(return_png.is_file())
 
             # Registered config has phone public keys & preserves brain_token
@@ -744,7 +744,7 @@ class TestQrCliEndToEnd(unittest.TestCase):
                 phone_ecdh_private_key=phone_ecdh,
             )
             self.assertEqual(decrypted["device_token"], token)
-            self.assertEqual(decrypted["relay_url"], "wss://relay.27789167.xyz:9443/v1/ws")
+            self.assertEqual(decrypted["relay_url"], "wss://relay.example.com:9443/v1/ws")
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ class PairingQrDualRelayImportTest {
         val sessionStore = InMemoryPairingSessionStore()
 
         val cfInitial = PairingConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "cf_token_initial_0123456789abcdef0123456789",
             brainSignPubKey = brainKeys.getSignPublicKeySpkiBase64(),
             brainEcdhPubKey = brainKeys.getEcdhPublicKeySpkiBase64(),
@@ -89,7 +89,7 @@ class PairingQrDualRelayImportTest {
 
         // 1. 扫码导入 BageVM 备用中继 -> 自动迁移 Cloudflare 为 profile[0]，BageVM 加入 profile[1]
         val bageV1 = cfInitial.copy(
-            relayUrl = "wss://bagevm.27789167.xyz:9443/v1/ws",
+            relayUrl = "wss://bagevm.example.com:9443/v1/ws",
             deviceToken = "bage_token_v1_fedcba9876543210fedcba987654",
         )
         val res1 = runQrCommit(phoneKeys, brainKeys, configStore, sessionStore, bageV1, nowSec = 1_766_600_000L)
@@ -110,7 +110,7 @@ class PairingQrDualRelayImportTest {
 
         // 2. 再次扫码导入同 relay_url 的 BageVM（带尾部斜杠与大写域名，新令牌）-> 仅替换 profile[1]，不覆盖 profile[0]
         val bageV2 = cfInitial.copy(
-            relayUrl = "wss://BAGEVM.27789167.xyz:9443/v1/ws/",
+            relayUrl = "wss://BAGEVM.example.com:9443/v1/ws/",
             deviceToken = "bage_token_v2_9999888877776666555544443333",
         )
         val res2 = runQrCommit(phoneKeys, brainKeys, configStore, sessionStore, bageV2, nowSec = 1_766_600_100L)
@@ -127,7 +127,7 @@ class PairingQrDualRelayImportTest {
 
         // 3. 扫码导入同 relay_url 的 Cloudflare（省略默认 443 端口等价）-> 仅替换 profile[0]，不覆盖 BageVM
         val cfV2 = cfInitial.copy(
-            relayUrl = "wss://cf-relay.27789167.xyz:443/v1/ws",
+            relayUrl = "wss://cf-relay.example.com:443/v1/ws",
             deviceToken = "cf_token_v2_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         )
         val res3 = runQrCommit(phoneKeys, brainKeys, configStore, sessionStore, cfV2, nowSec = 1_766_600_200L)
@@ -152,7 +152,7 @@ class PairingQrDualRelayImportTest {
         val configStore = EncryptedPairingConfigStore(kv, cipher)
 
         val cf = PairingConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "cf_token_0123456789abcdef0123456789",
             brainSignPubKey = brainKeys.getSignPublicKeySpkiBase64(),
             brainEcdhPubKey = brainKeys.getEcdhPublicKeySpkiBase64(),
@@ -160,7 +160,7 @@ class PairingQrDualRelayImportTest {
             brainId = "brain-main",
         )
         val bage = cf.copy(
-            relayUrl = "wss://bage.27789167.xyz:9443/v1/ws",
+            relayUrl = "wss://bage.example.com:9443/v1/ws",
             deviceToken = "bage_token_0123456789abcdef01234567",
         )
         runQrCommit(phoneKeys, brainKeys, configStore, sessionStore, cf, nowSec = 1_766_700_000L)
@@ -172,7 +172,7 @@ class PairingQrDualRelayImportTest {
 
         // 导入第 3 个同大脑中继 -> 保护当前活跃的 BageVM(slot 1)，替换非活跃的 slot 0
         val third = cf.copy(
-            relayUrl = "wss://tokyo-backup.27789167.xyz/v1/ws",
+            relayUrl = "wss://tokyo-backup.example.com/v1/ws",
             deviceToken = "third_token_0123456789abcdef0123456",
         )
         val resThird = runQrCommit(phoneKeys, brainKeys, configStore, sessionStore, third, nowSec = 1_766_700_100L)
@@ -197,7 +197,7 @@ class PairingQrDualRelayImportTest {
         // 更换另一台大脑（新公钥）扫码导入 -> 整体替换为新身份单档，不混用旧大脑备用档
         val newBrainKeys = SoftwarePhoneKeyProvider()
         val newBrainCfg = PairingConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "new_brain_token_0123456789abcdef0123",
             brainSignPubKey = newBrainKeys.getSignPublicKeySpkiBase64(),
             brainEcdhPubKey = newBrainKeys.getEcdhPublicKeySpkiBase64(),

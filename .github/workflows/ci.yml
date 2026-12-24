@@ -34,7 +34,7 @@ jobs:
 
           echo "Scanning tracked files for high-signal secret patterns..."
           pattern='BEGIN (RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY|gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}|sk-(proj-|ant-)?[A-Za-z0-9_-]{32,}|xox[baprs]-[0-9A-Za-z-]{10,}'
-          matches="$(git grep -nIE "$pattern" -- ':!.github/workflows/ci.yml' || true)"
+          matches="$(git grep -nIE "$pattern" -- ':!.github/workflows/ci.yml' | grep -vE '^android/app/src/test/[^:]+:[0-9]+:.*// secret-scan: allow-test-fixture[[:space:]]*$' || true)"
           if [ -n "$matches" ]; then
             echo "::error::Potential secret pattern detected:"
             echo "$matches"

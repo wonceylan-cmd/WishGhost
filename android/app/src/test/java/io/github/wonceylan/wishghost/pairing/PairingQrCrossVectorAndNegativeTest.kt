@@ -240,7 +240,7 @@ class PairingQrCrossVectorAndNegativeTest {
             deviceHint = "NegTestPhone",
         )
         val cfg = PairingConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2",
             brainSignPubKey = brainKeys.getSignPublicKeySpkiBase64(),
             brainEcdhPubKey = brainKeys.getEcdhPublicKeySpkiBase64(),
@@ -491,9 +491,9 @@ class PairingQrCrossVectorAndNegativeTest {
         val nonPairing = listOf(
             "",
             "   ",
-            "https://cf-relay.27789167.xyz",
+            "https://cf-relay.example.com",
             "WIFI:T:WPA;S:Guest;P:Password;;",
-            """{"relay_url":"wss://cf-relay.27789167.xyz/v1/ws","device_id":"phone-01"}""",
+            """{"relay_url":"wss://cf-relay.example.com/v1/ws","device_id":"phone-01"}""",
             fx.offer.qrText, // WG1P phone offer scanned on WG1R screen
             "WG1R:!!!INVALID_BASE45!!!",
             "WG1R:" + Base45Codec.encode("WG\u0001\u0002short".toByteArray(Charsets.ISO_8859_1)),

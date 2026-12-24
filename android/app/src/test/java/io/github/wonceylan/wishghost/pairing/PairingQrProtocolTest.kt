@@ -145,8 +145,8 @@ class PairingQrProtocolTest {
         val token = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b"
 
         val relayUrls = listOf(
-            "wss://cf-relay.27789167.xyz/v1/ws",
-            "wss://relay.27789167.xyz:9443/v1/ws",
+            "wss://cf-relay.example.com/v1/ws",
+            "wss://relay.example.com:9443/v1/ws",
         )
         for (relayUrl in relayUrls) {
             for (forceComp in listOf(false, true)) {
@@ -213,7 +213,7 @@ class PairingQrProtocolTest {
             "WG1R-cf" to PairingQrProtocol.sealReturnOfferForTest(
                 phoneOffer = offer,
                 config = PairingConfig(
-                    relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+                    relayUrl = "wss://cf-relay.example.com/v1/ws",
                     deviceToken = token,
                     brainSignPubKey = brainKeys.getSignPublicKeySpkiBase64(),
                     brainEcdhPubKey = brainKeys.getEcdhPublicKeySpkiBase64(),
@@ -226,7 +226,7 @@ class PairingQrProtocolTest {
             "WG1R-port" to PairingQrProtocol.sealReturnOfferForTest(
                 phoneOffer = offer,
                 config = PairingConfig(
-                    relayUrl = "wss://relay.27789167.xyz:9443/v1/ws",
+                    relayUrl = "wss://relay.example.com:9443/v1/ws",
                     deviceToken = token,
                     brainSignPubKey = brainKeys.getSignPublicKeySpkiBase64(),
                     brainEcdhPubKey = brainKeys.getEcdhPublicKeySpkiBase64(),
@@ -327,21 +327,21 @@ class PairingQrProtocolTest {
             PairingDiagnosticsSnapshot(
                 appVersion = "0.6.1",
                 category = PairingFailureCategory.CRYPTO_VERIFY_FAILED,
-                summaryZh = "failed Bearer $secretToken and -----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----",
+                summaryZh = "failed Bearer $secretToken and -----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----", // secret-scan: allow-test-fixture
                 technicalCode = "device_token=$secretToken",
                 phoneSignFingerprint = "1234567890abcdef_extra",
                 brainSignFingerprint = "abcdef012345_extra",
                 activeSessionPrefix = "0102030405060708",
-                relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+                relayUrl = "wss://cf-relay.example.com/v1/ws",
                 connectionState = "DISCONNECTED",
                 notificationPermissionGranted = true,
             ),
         )
         assertFalse("Diagnostics must NEVER contain raw device_token", report.contains(secretToken))
-        assertFalse("Diagnostics must NEVER contain PEM block", report.contains("BEGIN PRIVATE KEY"))
+        assertFalse("Diagnostics must NEVER contain PEM block", report.contains("BEGIN PRIVATE KEY")) // secret-scan: allow-test-fixture
         assertTrue(report.contains("phone_sign_fp: 1234567890ab"))
         assertTrue(report.contains("brain_sign_fp: abcdef012345"))
         assertTrue(report.contains("session_prefix: 01020304"))
-        assertNotEquals(-1, report.indexOf("wss://cf-***.xyz/v1/ws"))
+        assertNotEquals(-1, report.indexOf("wss://cf-***.com/v1/ws"))
     }
 }

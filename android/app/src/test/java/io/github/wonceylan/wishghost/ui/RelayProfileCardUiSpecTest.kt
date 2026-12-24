@@ -36,23 +36,23 @@ class RelayProfileCardUiSpecTest {
     fun `slot subtitle and overview summary never leak device tokens`() {
         val cf = RelayProfile(
             name = "Cloudflare",
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = cfToken,
             tlsCaPem = null,
         )
         val bage = RelayProfile(
             name = "BageVM",
-            relayUrl = "wss://bage.27789167.xyz:9443/v1/ws",
+            relayUrl = "wss://bage.example.com:9443/v1/ws",
             deviceToken = bageToken,
             tlsCaPem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
         )
 
         val cfSub = RelayProfileCardUiSpec.formatSlotSubtitle(cf)
-        assertEquals("cf-relay.27789167.xyz · 系统TLS", cfSub)
+        assertEquals("cf-relay.example.com · 系统TLS", cfSub)
         assertFalse(cfSub.contains(cfToken))
 
         val bageSub = RelayProfileCardUiSpec.formatSlotSubtitle(bage)
-        assertEquals("bage.27789167.xyz:9443 · 自签CA钉扎", bageSub)
+        assertEquals("bage.example.com:9443 · 自签CA钉扎", bageSub)
         assertFalse(bageSub.contains(bageToken))
 
         val dualBundle = RelayProfileBundle(

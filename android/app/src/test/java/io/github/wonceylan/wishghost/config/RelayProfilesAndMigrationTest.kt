@@ -88,7 +88,7 @@ class RelayProfilesAndMigrationTest {
         val ecdhKey = generateP256SpkiBase64()
         val legacyToken = "cf_secret_token_0123456789abcdef0123456789abcdef"
         val legacyCfg = sampleConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = legacyToken,
             brainSignPubKey = signKey,
             brainEcdhPubKey = ecdhKey,
@@ -142,12 +142,12 @@ class RelayProfilesAndMigrationTest {
 
         val signKey = generateP256SpkiBase64()
         val cfCfg = sampleConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "cf_secret_token_0123456789abcdef0123456789abcdef",
             brainSignPubKey = signKey,
         )
         val bageCfg = sampleConfig(
-            relayUrl = "wss://bagevm-relay.27789167.xyz:9443/v1/ws",
+            relayUrl = "wss://bagevm-relay.example.com:9443/v1/ws",
             deviceToken = "bage_secret_token_fedcba9876543210fedcba9876543210",
             brainSignPubKey = signKey,
         )
@@ -204,12 +204,12 @@ class RelayProfilesAndMigrationTest {
         val signKey = generateP256SpkiBase64()
 
         val cfCfg = sampleConfig(
-            relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+            relayUrl = "wss://cf-relay.example.com/v1/ws",
             deviceToken = "cf_old_token_0123456789abcdef0123456789abcdef",
             brainSignPubKey = signKey,
         )
         val bageCfg = sampleConfig(
-            relayUrl = "wss://bagevm.27789167.xyz:9443/v1/ws",
+            relayUrl = "wss://bagevm.example.com:9443/v1/ws",
             deviceToken = "bage_token_fedcba9876543210fedcba9876543210",
             brainSignPubKey = signKey,
         )
@@ -242,14 +242,14 @@ class RelayProfilesAndMigrationTest {
 
         store.importPairing(
             sampleConfig(
-                relayUrl = "wss://cf-relay.27789167.xyz/v1/ws",
+                relayUrl = "wss://cf-relay.example.com/v1/ws",
                 deviceToken = "cf_token_0123456789abcdef0123456789",
                 brainSignPubKey = signKey,
             ),
         )
         store.importPairing(
             sampleConfig(
-                relayUrl = "wss://relay2.27789167.xyz:9443/v1/ws",
+                relayUrl = "wss://relay2.example.com:9443/v1/ws",
                 deviceToken = "b2_token_0123456789abcdef0123456789",
                 brainSignPubKey = signKey,
             ),
@@ -281,8 +281,8 @@ class RelayProfilesAndMigrationTest {
         val signKey = generateP256SpkiBase64()
         val tokenA = "TOP_SECRET_TOKEN_ALPHA_0123456789abcdef"
         val tokenB = "TOP_SECRET_TOKEN_BETA_fedcba9876543210"
-        val p1 = RelayProfile("Cloudflare", "wss://cf-relay.27789167.xyz/v1/ws", tokenA)
-        val p2 = RelayProfile("BageVM", "wss://bage.27789167.xyz:9443/v1/ws", tokenB)
+        val p1 = RelayProfile("Cloudflare", "wss://cf-relay.example.com/v1/ws", tokenA)
+        val p2 = RelayProfile("BageVM", "wss://bage.example.com:9443/v1/ws", tokenB)
         val bundle = RelayProfileBundle(
             brainSignPubKey = signKey,
             deviceId = "phone-01",
