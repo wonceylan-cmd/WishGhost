@@ -410,6 +410,57 @@ internal class DhizukuServiceBridge(
         }
     }
 
+    fun trySilentUninstall(packageName: String): DhizukuOperationResult<Unit> {
+        return invokeServiceOperation("app.uninstall") { service ->
+            val rawJson = service.silentUninstallPackage(packageName)
+            val parsed = runCatching {
+                json.decodeFromString<DhizukuSilentInstallPayload>(rawJson)
+            }.getOrNull()
+            when {
+                parsed != null && parsed.ok -> DhizukuOperationResult.Success(Unit)
+                else -> DhizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = parsed?.message ?: "Dhizuku 静默卸载返回未知状态",
+                    status = DhizukuStatus.AUTHORIZED,
+                )
+            }
+        }
+    }
+
+    fun lockDeviceNow(): DhizukuOperationResult<Unit> {
+        return invokeServiceOperation("device.lock") { service ->
+            val rawJson = service.lockNow()
+            val parsed = runCatching {
+                json.decodeFromString<DhizukuSilentInstallPayload>(rawJson)
+            }.getOrNull()
+            when {
+                parsed != null && parsed.ok -> DhizukuOperationResult.Success(Unit)
+                else -> DhizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = parsed?.message ?: "Dhizuku 锁屏返回未知状态",
+                    status = DhizukuStatus.AUTHORIZED,
+                )
+            }
+        }
+    }
+
+    fun wipeDeviceData(flags: Int = 0): DhizukuOperationResult<Unit> {
+        return invokeServiceOperation("device.wipe") { service ->
+            val rawJson = service.wipeData(flags)
+            val parsed = runCatching {
+                json.decodeFromString<DhizukuSilentInstallPayload>(rawJson)
+            }.getOrNull()
+            when {
+                parsed != null && parsed.ok -> DhizukuOperationResult.Success(Unit)
+                else -> DhizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = parsed?.message ?: "Dhizuku 设备擦除返回未知状态",
+                    status = DhizukuStatus.AUTHORIZED,
+                )
+            }
+        }
+    }
+
     private inline fun <T> invokeServiceOperation(
         actionName: String,
         call: (IMuseDhizukuService) -> DhizukuOperationResult<T>,
@@ -760,6 +811,15 @@ object DhizukuManager : DhizukuDevicePolicyOperations, SilentPackageInstaller {
         expectedPackageName: String,
         requestedVersionName: String,
     ): SilentInstallResult = bridge.trySilentInstall(apkFile, expectedPackageName, requestedVersionName)
+
+    fun trySilentUninstall(packageName: String): DhizukuOperationResult<Unit> =
+        bridge.trySilentUninstall(packageName)
+
+    fun lockDeviceNow(): DhizukuOperationResult<Unit> =
+        bridge.lockDeviceNow()
+
+    fun wipeDeviceData(flags: Int = 0): DhizukuOperationResult<Unit> =
+        bridge.wipeDeviceData(flags)
 
     private fun recordError(code: String, message: String, status: DhizukuStatus) {
         _state.value = _state.value.copy(

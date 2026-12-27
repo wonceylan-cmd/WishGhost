@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -59,11 +60,14 @@ class AndroidSensitiveConfirmationPrompter(
 
         ExecutorRuntimeState.beginSensitiveConfirmation()
         return try {
-            val a11yService = ExecutorRuntimeState.currentAccessibilityService()
-            if (a11yService != null) {
-                val overlayOutcome = showAccessibilityOverlayCard(a11yService, request)
-                if (overlayOutcome != null) {
-                    return overlayOutcome
+            // 若要求二次口令输入（如 device.wipe），直接拉起主屏 Activity 弹窗以确保系统输入法稳定弹出
+            if (request.requiredPassphrase.isNullOrBlank()) {
+                val a11yService = ExecutorRuntimeState.currentAccessibilityService()
+                if (a11yService != null) {
+                    val overlayOutcome = showAccessibilityOverlayCard(a11yService, request)
+                    if (overlayOutcome != null) {
+                        return overlayOutcome
+                    }
                 }
             }
 
@@ -359,12 +363,55 @@ class AndroidSensitiveConfirmationPrompter(
             }
             detailsBox.addView(
                 TextView(context).apply {
-                    text = "提示：确认后 30 分钟内同应用同类「${request.category.displayNameZh}」动作免重复弹窗（虚拟屏销毁或过期后重新确认）。"
+                    text = if (!request.requiredPassphrase.isNullOrBlank()) {
+                        "安全提示：此为高危不可逆操作，必须核对并手工输入下方二次确认口令方可放行（绝不支持免弹或会话授权）。"
+                    } else {
+                        "提示：确认后 30 分钟内同应用同类「${request.category.displayNameZh}」动作免重复弹窗（虚拟屏销毁或过期后重新确认；高风险显式动作强制逐次确认）。"
+                    }
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     setTextColor(Color.parseColor("#64748B"))
                     setPadding(0, dp(6), 0, 0)
                 },
             )
+
+            val requiredPhrase = request.requiredPassphrase?.trim()?.takeIf { it.isNotEmpty() }
+            var passphraseInput: EditText? = null
+            var passphraseErrorView: TextView? = null
+            if (requiredPhrase != null) {
+                detailsBox.addView(
+                    TextView(context).apply {
+                        text = "二次确认口令：$requiredPhrase"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                        setTextColor(Color.parseColor("#B91C1C"))
+                        setPadding(0, dp(8), 0, dp(4))
+                    },
+                )
+                val input = EditText(context).apply {
+                    hint = "请手工输入上方口令：$requiredPhrase"
+                    setSingleLine(true)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(Color.parseColor("#0F172A"))
+                    background = GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = dp(8).toFloat()
+                        setStroke(dp(1), Color.parseColor("#FCA5A5"))
+                    }
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                }
+                val errView = TextView(context).apply {
+                    text = ""
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    setTextColor(Color.parseColor("#B91C1C"))
+                    visibility = View.GONE
+                    setPadding(0, dp(4), 0, 0)
+                }
+                passphraseInput = input
+                passphraseErrorView = errView
+                detailsBox.addView(input)
+                detailsBox.addView(errView)
+            }
 
             val countdownView = TextView(context).apply {
                 val secs = ((request.timeoutMs + 999L) / 1000L).coerceAtLeast(1L)
@@ -418,7 +465,19 @@ class AndroidSensitiveConfirmationPrompter(
                     cornerRadius = dp(10).toFloat()
                 }
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { onApprove() }
+                setOnClickListener {
+                    if (requiredPhrase != null) {
+                        val typed = passphraseInput?.text?.toString()?.trim().orEmpty()
+                        if (typed != requiredPhrase) {
+                            passphraseErrorView?.apply {
+                                text = "二次确认口令不匹配，请准确输入：$requiredPhrase"
+                                visibility = View.VISIBLE
+                            }
+                            return@setOnClickListener
+                        }
+                    }
+                    onApprove()
+                }
             }
 
             btnRow.addView(denyBtn)

@@ -13,7 +13,7 @@ Do the work yourself; only stop for the human checkpoints marked
 2. **WishGhost APK** (Android 10+ phone): accessibility + Shizuku +
    virtual second display. Download the latest signed APK from
    GitHub Releases — do not build from source unless the human asks.
-3. **Brain client / MCP server** (on your machine): 38 MCP tools.
+3. **Brain client / MCP server** (on your machine): 77 MCP tools.
    Docs: `mcp-server/README.md`, pairing: `docs/pairing.md`.
 
 ## Before you start, ask the human
@@ -39,15 +39,16 @@ Do the work yourself; only stop for the human checkpoints marked
 3. Download the latest APK from
    https://github.com/wonceylan-cmd/wishghost/releases
    and verify its SHA-256 against the digest shown on the release
-   page before installing. Current release: v0.6.5,
-   `wishghost-v0.6.5.apk`,
-   SHA-256 `f9afa55417ce075db88fc87493e3a9c0f4ff1fad0aa35006270c94c0fe7939bf`
-   (adds QR code pairing with dual-fingerprint verification, dual-relay
-   profiles with manual switch & opt-in failover, AppOps privacy audit
-   report across 13 sensitive op categories, notification relay queue &
-   app pickers, spectator mirror & main-screen runtime island, plus
-   fixes for screenshot envelope sizing, dual-relay self-update host
-   whitelist, QR backup-relay import, and relay token persistence).
+   page before installing. Current release: v0.6.14,
+   `wishghost-v0.6.14.apk`,
+   SHA-256 `df6889cc0b773a3062e0689455c6e7616ec2519129c7678cb4a829686bb6efd6`
+   (adds main-screen capture/global actions/media/hardware controls,
+   app lifecycle & whitelisted file transfer, notification actions,
+   deep-link/settings/permissions/diagnostics/read-only shell,
+   guarded-program control flow & local triggers, 6 independent
+   local-only high-risk switches defaulted OFF with double-locked
+   wipe, R8 shrinking down to 16.60 MiB, and zero-overhead standby
+   `eventTypes=0` policy).
    If a newer release exists, use its digest instead.
 4. **[HUMAN]** Have the human install the APK on the phone
    (or `adb install` it if they already use ADB), open WishGhost
@@ -63,7 +64,7 @@ Do the work yourself; only stop for the human checkpoints marked
    `python phone.py checkup`. Expected: `device.status` returns
    battery level, connection `CONNECTED`, Shizuku `ready`.
 6. Register the MCP server (`mcp-server/README.md`) in your agent
-   runtime if you support MCP. Expected: 38 tools listed.
+   runtime if you support MCP. Expected: 77 tools listed.
 7. Smoke test, in this order, and report each result to the human:
    `device.status` → create a virtual display → launch the
    calculator on it → read its UI tree → destroy the display.

@@ -152,6 +152,36 @@ class MuseShizukuUserService private constructor(
     override fun wakeUpDevice(reason: String?, method: String?, force: Boolean): String =
         core.wakeUpDevice(reason, method, force)
 
+    override fun forceStopPackage(packageName: String?): String =
+        core.forceStopPackage(packageName)
+
+    override fun installApkFromPath(apkPath: String?, expectedPackageName: String?): String =
+        core.installApkFromPath(apkPath, expectedPackageName)
+
+    override fun uninstallPackage(packageName: String?): String =
+        core.uninstallPackage(packageName)
+
+    override fun clearPackageCache(packageName: String?): String =
+        core.clearPackageCache(packageName)
+
+    override fun executeWhitelistedFileOp(requestJson: String?): String =
+        core.executeWhitelistedFileOp(requestJson)
+
+    override fun executeSystemSettingOp(requestJson: String?): String =
+        core.executeSystemSettingOp(requestJson)
+
+    override fun executePermissionOp(requestJson: String?): String =
+        core.executePermissionOp(requestJson)
+
+    override fun executeDiagnosticQuery(requestJson: String?): String =
+        core.executeDiagnosticQuery(requestJson)
+
+    override fun executeReadonlyShellTemplate(requestJson: String?): String =
+        core.executeReadonlyShellTemplate(requestJson)
+
+    override fun executeShellCommand(requestJson: String?): String =
+        core.executeShellCommand(requestJson)
+
     override fun startMirrorWithPipe(
         displayId: Int,
         writeFd: ParcelFileDescriptor?,

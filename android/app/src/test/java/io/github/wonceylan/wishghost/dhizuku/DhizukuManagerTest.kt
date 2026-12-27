@@ -160,6 +160,12 @@ class DhizukuManagerTest {
                 expectedPackageName: String?,
                 requestedVersionName: String?,
             ): String = """{"ok":true,"status":"silent_installed","sessionId":77}"""
+            override fun silentUninstallPackage(packageName: String?): String =
+                """{"ok":true,"status":"silent_uninstalled"}"""
+            override fun lockNow(): String =
+                """{"ok":true,"status":"locked"}"""
+            override fun wipeData(flags: Int): String =
+                """{"ok":true,"status":"wipe_triggered"}"""
         }
 
         val bridge = DhizukuServiceBridge(

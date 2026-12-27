@@ -253,6 +253,16 @@ class ShizukuManagerTest {
             override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
             override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
             override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
+            override fun forceStopPackage(packageName: String?): String = """{"ok":true,"code":"OK","verifiedStopped":true,"remainingPids":[]}"""
+            override fun installApkFromPath(apkPath: String?, expectedPackageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun uninstallPackage(packageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun clearPackageCache(packageName: String?): String = """{"ok":true,"code":"OK","dataPreserved":true}"""
+            override fun executeWhitelistedFileOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeSystemSettingOp(requestJson: String?): String = """{"ok":false,"code":"ERR_UNSUPPORTED_ON_DEVICE"}"""
+            override fun executePermissionOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeDiagnosticQuery(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeReadonlyShellTemplate(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeShellCommand(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun launchAppOnDisplayWithOptions(
                 packageName: String?,
@@ -625,6 +635,16 @@ class ShizukuManagerTest {
             override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
             override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
             override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
+            override fun forceStopPackage(packageName: String?): String = """{"ok":true,"code":"OK","verifiedStopped":true,"remainingPids":[]}"""
+            override fun installApkFromPath(apkPath: String?, expectedPackageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun uninstallPackage(packageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun clearPackageCache(packageName: String?): String = """{"ok":true,"code":"OK","dataPreserved":true}"""
+            override fun executeWhitelistedFileOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeSystemSettingOp(requestJson: String?): String = """{"ok":false,"code":"ERR_UNSUPPORTED_ON_DEVICE"}"""
+            override fun executePermissionOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeDiagnosticQuery(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeReadonlyShellTemplate(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeShellCommand(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
             override fun launchAppOnDisplay(packageName: String?, activityName: String?, displayId: Int): Boolean = true
             override fun injectTap(displayId: Int, x: Float, y: Float): Boolean = true
             override fun injectLongPress(displayId: Int, x: Float, y: Float, durationMs: Long): Boolean = true
@@ -843,5 +863,38 @@ class ShizukuManagerTest {
         assertTrue(destroyRes.message.contains("不自动重绑"))
 
         assertEquals(0, autoBindCalls.get())
+    }
+
+    @Test
+    fun `ShizukuServiceBridge enforces client-side IPC timeout and returns ERR_RELAY_TIMEOUT on hung queryAppOps`() {
+        val unblock = java.util.concurrent.CountDownLatch(1)
+        val hangingStub = object : IMuseShizukuService.Default() {
+            override fun queryAppOps(packageName: String?, hours: Int): String {
+                try {
+                    unblock.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    // interrupted on IPC timeout
+                }
+                return "{}"
+            }
+        }
+
+        val bridge = ShizukuServiceBridge(
+            refreshStatusProvider = { ShizukuStatus.READY },
+            serviceProvider = { hangingStub },
+            onError = { _, _, _ -> },
+            appOpsIpcTimeoutMs = 120L,
+        )
+
+        try {
+            val t0 = System.nanoTime()
+            val res = bridge.queryAppOps("com.tencent.mobileqq", 24)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue(res is ShizukuOperationResult.Failure)
+            assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, (res as ShizukuOperationResult.Failure).code)
+            assertTrue("Expected IPC timeout < 2000ms, actual=${elapsedMs}ms", elapsedMs < 2_000L)
+        } finally {
+            unblock.countDown()
+        }
     }
 }

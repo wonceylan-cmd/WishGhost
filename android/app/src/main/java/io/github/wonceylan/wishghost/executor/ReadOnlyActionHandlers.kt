@@ -1,5 +1,6 @@
 package io.github.wonceylan.wishghost.executor
 
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,6 +12,10 @@ import android.net.NetworkCapabilities
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import io.github.wonceylan.wishghost.dhizuku.DhizukuManager
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
@@ -21,6 +26,8 @@ import io.github.wonceylan.wishghost.privacy.AppOpsPrivacyAuditRepository
 import io.github.wonceylan.wishghost.privacy.PrivacyAuditLoadResult
 import io.github.wonceylan.wishghost.privacy.PrivacyAuditOptions
 import io.github.wonceylan.wishghost.privacy.PrivacyAuditReportGenerator
+import io.github.wonceylan.wishghost.service.AccessibilityProfileRuntimeSnapshot
+import io.github.wonceylan.wishghost.service.AccessibilityServiceProfilePolicy
 import io.github.wonceylan.wishghost.service.ExecutorRuntimeState
 import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.NotificationListenerStatusHelper
@@ -34,6 +41,10 @@ import io.github.wonceylan.wishghost.shizuku.ShizukuBatteryStatsOperations
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
 import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
 import io.github.wonceylan.wishghost.shizuku.ShizukuStatus
+import io.github.wonceylan.wishghost.shizuku.ShizukuSystemControlOperations
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -63,6 +74,317 @@ data class ActionExecutionOutcome(
  */
 interface ReadOnlyActionExecutor {
     fun executeReadOnly(action: String, params: JsonObject): ActionExecutionOutcome
+
+    suspend fun executeReadOnlySuspend(action: String, params: JsonObject): ActionExecutionOutcome =
+        executeReadOnly(action, params)
+}
+
+internal data class AppsListEntry(
+    val packageName: String,
+    val label: String,
+    val versionName: String,
+    val isSystem: Boolean,
+    val blacklisted: Boolean = SecurityBlacklist.isPackageBlacklisted(packageName),
+)
+
+/**
+ * 纯 JVM 可测试的 apps.list 参数校验、单包精确查询快速路径与全量枚举取消检查处理器。
+ * - 传入 package_name 时：直接走单包查询，跳过全量启动器枚举与 loadLabel 慢路径；
+ * - 未传 package_name 时：全量枚举循环内高频检查协程取消，避免超时后继续阻塞。
+ */
+internal object AppsListActionHandler {
+    const val MAX_APPS_RETURNED = 400
+    private const val MAX_PACKAGE_NAME_LENGTH = 256
+
+    fun execute(
+        params: JsonObject,
+        lookupSinglePackage: (packageName: String) -> AppsListEntry?,
+        enumerateLauncherApps: (includeSystem: Boolean, checkCancelled: () -> Unit) -> List<AppsListEntry>,
+        checkCancelled: () -> Unit = {},
+    ): ActionExecutionOutcome {
+        val includeSystem = (params["include_system"] as? JsonPrimitive)?.booleanOrNull ?: false
+        val hasPackageNameKey = params.containsKey("package_name") && params["package_name"] !is JsonNull
+        val hasPackageAliasKey = params.containsKey("package") && params["package"] !is JsonNull
+
+        fun parsePackageParam(key: String): String? {
+            val prim = params[key] as? JsonPrimitive
+            val raw = if (prim != null && prim.isString) prim.content.trim() else null
+            if (raw.isNullOrEmpty() || raw.length > MAX_PACKAGE_NAME_LENGTH || raw.any { it.isWhitespace() }) {
+                return null
+            }
+            return raw
+        }
+
+        val parsedPackageName = if (hasPackageNameKey) {
+            parsePackageParam("package_name") ?: return ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "apps.list 参数 package_name 必须为合法非空包名字符串",
+                auditSummary = "apps.list 参数非法：package_name",
+            )
+        } else {
+            null
+        }
+        val parsedPackageAlias = if (hasPackageAliasKey) {
+            parsePackageParam("package") ?: return ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "apps.list 参数 package 必须为合法非空包名字符串",
+                auditSummary = "apps.list 参数非法：package",
+            )
+        } else {
+            null
+        }
+        if (parsedPackageName != null && parsedPackageAlias != null && parsedPackageName != parsedPackageAlias) {
+            return ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_INVALID_PARAMS,
+                message = "apps.list 参数 package_name 与 package 不一致",
+                auditSummary = "apps.list 参数冲突：package_name != package",
+            )
+        }
+        val packageName = parsedPackageName ?: parsedPackageAlias
+
+        if (packageName != null) {
+            checkCancelled()
+            val matched = lookupSinglePackage(packageName)
+            val normalizedItems = if (matched != null) {
+                listOf(
+                    matched.copy(
+                        label = matched.label.ifBlank { matched.packageName }.take(64),
+                        versionName = matched.versionName.take(32),
+                        blacklisted = SecurityBlacklist.isPackageBlacklisted(matched.packageName),
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+            val appsArray = buildAppsJsonArray(normalizedItems)
+            val data = buildJsonObject {
+                put("count", normalizedItems.size)
+                put("total_matched", normalizedItems.size)
+                put("truncated", false)
+                put("include_system", includeSystem)
+                put("package_name", packageName)
+                put("exact_match", true)
+                put("installed", matched != null)
+                put("apps", appsArray)
+            }
+            return ActionExecutionOutcome(
+                ok = true,
+                code = ErrorCodes.OK,
+                message = "success",
+                data = data,
+                auditSummary = "apps.list 成功：单包精确查询 pkg=$packageName, installed=${matched != null}",
+            )
+        }
+
+        checkCancelled()
+        val enumerated = enumerateLauncherApps(includeSystem, checkCancelled)
+        checkCancelled()
+
+        val seenPackages = LinkedHashSet<String>()
+        val items = ArrayList<AppsListEntry>(enumerated.size)
+        for (entry in enumerated) {
+            checkCancelled()
+            val pkg = entry.packageName.trim()
+            if (pkg.isEmpty() || !seenPackages.add(pkg)) continue
+            if (entry.isSystem && !includeSystem) continue
+            items.add(
+                AppsListEntry(
+                    packageName = pkg,
+                    label = entry.label.ifBlank { pkg }.take(64),
+                    versionName = entry.versionName.take(32),
+                    isSystem = entry.isSystem,
+                    blacklisted = SecurityBlacklist.isPackageBlacklisted(pkg),
+                ),
+            )
+        }
+
+        val sorted = items.sortedBy { it.packageName }
+        val truncated = sorted.size > MAX_APPS_RETURNED
+        val limited = if (truncated) sorted.take(MAX_APPS_RETURNED) else sorted
+        val appsArray = buildAppsJsonArray(limited)
+
+        val data = buildJsonObject {
+            put("count", limited.size)
+            put("total_matched", sorted.size)
+            put("truncated", truncated)
+            put("include_system", includeSystem)
+            put("apps", appsArray)
+        }
+        return ActionExecutionOutcome(
+            ok = true,
+            code = ErrorCodes.OK,
+            message = "success",
+            data = data,
+            auditSummary = "apps.list 成功：返回 ${limited.size} 个应用（含系统=$includeSystem）",
+        )
+    }
+
+    private fun buildAppsJsonArray(items: List<AppsListEntry>): JsonArray = buildJsonArray {
+        items.forEach { app ->
+            add(
+                buildJsonObject {
+                    put("package_name", app.packageName)
+                    put("label", app.label)
+                    put("version_name", app.versionName)
+                    put("is_system", app.isSystem)
+                    put("blacklisted", app.blacklisted)
+                },
+            )
+        }
+    }
+}
+
+internal object StandbyBucketFormatter {
+    const val BUCKET_EXEMPTED = 5
+    const val BUCKET_ACTIVE = 10
+    const val BUCKET_WORKING_SET = 20
+    const val BUCKET_FREQUENT = 30
+    const val BUCKET_RARE = 40
+    const val BUCKET_RESTRICTED = 45
+    const val BUCKET_NEVER = 50
+
+    fun formatBucketName(bucket: Int?): String? = when (bucket) {
+        null -> null
+        BUCKET_EXEMPTED -> "EXEMPTED"
+        BUCKET_ACTIVE -> "ACTIVE"
+        BUCKET_WORKING_SET -> "WORKING_SET"
+        BUCKET_FREQUENT -> "FREQUENT"
+        BUCKET_RARE -> "RARE"
+        BUCKET_RESTRICTED -> "RESTRICTED"
+        BUCKET_NEVER -> "NEVER"
+        else -> "UNKNOWN($bucket)"
+    }
+}
+
+internal data class DeviceStatusSnapshot(
+    val batteryPercent: Int,
+    val charging: Boolean,
+    val chargePlug: String,
+    val networkType: String,
+    val internetValidated: Boolean,
+    val vpnActive: Boolean,
+    val screenInteractive: Boolean,
+    val mainDisplayInteractive: Boolean?,
+    val mainDisplayState: Int?,
+    val mainDisplayStateName: String,
+    val displays: List<JsonObject>,
+    val batteryOptimizationIgnored: Boolean,
+    val accessibilityActive: Boolean,
+    val accessibilityProfileSnapshot: AccessibilityProfileRuntimeSnapshot?,
+    val notificationListenerJson: JsonObject,
+    val notificationListenerWireValue: String,
+    val shizukuStatus: ShizukuStatus,
+    val shizukuUserServiceBound: Boolean,
+    val shizukuExpectedVersion: Int,
+    val shizukuHandshakeStatus: String?,
+    val shizukuServiceVersion: Int?,
+    val shizukuCapabilities: List<String>,
+    val shizukuError: String?,
+    val dhizukuStatusWireValue: String,
+    val dhizukuUserServiceBound: Boolean,
+    val dhizukuUninstallBlocked: Boolean?,
+    val paused: Boolean,
+    val connectionStateName: String,
+    val sdkInt: Int,
+    val deviceModel: String,
+    val appVersionName: String,
+    val appVersionCode: Long,
+    val currentTaskAction: String? = null,
+    val queueDepth: Int = 0,
+    val virtualDisplays: List<Int> = emptyList(),
+    val desiredProfile: String? = null,
+    val profileObserverAlive: Boolean = false,
+    val lastDisconnectAtMs: Long? = null,
+    val lastDisconnectReason: String? = null,
+    val reconnectCount: Int = 0,
+    val oldestTaskAgeMs: Long? = null,
+    val appStandbyBucket: Int? = null,
+    val appStandbyBucketName: String? = StandbyBucketFormatter.formatBucketName(appStandbyBucket),
+)
+
+/**
+ * 纯 JVM 可测试的 device.status 载荷构建器：统一输出版本信息、无障碍档位与生效配置。
+ */
+internal object DeviceStatusPayloadBuilder {
+    fun buildOutcome(snapshot: DeviceStatusSnapshot): ActionExecutionOutcome {
+        val profileSnap = snapshot.accessibilityProfileSnapshot
+        val data = buildJsonObject {
+            put("app_version_name", snapshot.appVersionName)
+            put("app_version_code", snapshot.appVersionCode)
+            put("battery_percent", snapshot.batteryPercent)
+            put("charging", snapshot.charging)
+            put("charge_plug", snapshot.chargePlug)
+            put("network_type", snapshot.networkType)
+            put("internet_validated", snapshot.internetValidated)
+            put("vpn_active", snapshot.vpnActive)
+            put("screen_interactive", snapshot.screenInteractive)
+            put("main_display_interactive", snapshot.mainDisplayInteractive)
+            put("main_display_state", snapshot.mainDisplayState)
+            put("main_display_state_name", snapshot.mainDisplayStateName)
+            put("displays", JsonArray(snapshot.displays))
+            put("battery_optimization_ignored", snapshot.batteryOptimizationIgnored)
+            put("accessibility_active", snapshot.accessibilityActive)
+            put("accessibility_profile", profileSnap?.profile?.name)
+            put("accessibility_event_types", profileSnap?.effectiveEventTypes)
+            put("accessibility_flags", profileSnap?.effectiveFlags)
+            put("accessibility_notification_timeout_ms", profileSnap?.effectiveNotificationTimeoutMs)
+            put("accessibility_profile_verified", profileSnap?.verified)
+            put("accessibility_cache_enabled", profileSnap?.cacheEnabled)
+            put("desired_profile", snapshot.desiredProfile)
+            put("profile_observer_alive", snapshot.profileObserverAlive)
+            put("current_task_action", snapshot.currentTaskAction)
+            put("queue_depth", snapshot.queueDepth)
+            put("oldest_task_age_ms", snapshot.oldestTaskAgeMs)
+            put("last_disconnect_at_ms", snapshot.lastDisconnectAtMs)
+            put("last_disconnect_reason", snapshot.lastDisconnectReason)
+            put("reconnect_count", snapshot.reconnectCount)
+            put("app_standby_bucket", snapshot.appStandbyBucket)
+            put("app_standby_bucket_name", snapshot.appStandbyBucketName)
+            put(
+                "virtual_displays",
+                JsonArray(snapshot.virtualDisplays.sorted().map { JsonPrimitive(it) }),
+            )
+            put("notificationListener", snapshot.notificationListenerJson)
+            put("shizuku_status", snapshot.shizukuStatus.wireValue)
+            put("shizuku_user_service_bound", snapshot.shizukuUserServiceBound)
+            put("shizuku_expected_version", snapshot.shizukuExpectedVersion)
+            snapshot.shizukuHandshakeStatus?.let { put("shizuku_handshake_status", it) }
+            snapshot.shizukuServiceVersion?.let { put("shizuku_service_version", it) }
+            if (snapshot.shizukuCapabilities.isNotEmpty()) {
+                put(
+                    "shizuku_capabilities",
+                    JsonArray(snapshot.shizukuCapabilities.sorted().map { JsonPrimitive(it) }),
+                )
+            }
+            snapshot.shizukuError?.let { put("shizuku_error", it) }
+            put("dhizuku_status", snapshot.dhizukuStatusWireValue)
+            put("dhizuku_user_service_bound", snapshot.dhizukuUserServiceBound)
+            snapshot.dhizukuUninstallBlocked?.let { put("dhizuku_uninstall_blocked", it) }
+            put("paused", snapshot.paused)
+            put("connection_state", snapshot.connectionStateName)
+            put("sdk_int", snapshot.sdkInt)
+            put("device_model", snapshot.deviceModel)
+        }
+        return ActionExecutionOutcome(
+            ok = true,
+            code = ErrorCodes.OK,
+            message = "success",
+            data = data,
+            auditSummary = "device.status 成功：ver=${snapshot.appVersionName}(${snapshot.appVersionCode}), " +
+                "profile=${profileSnap?.profile?.name ?: "none"}, desired=${snapshot.desiredProfile ?: "none"}, " +
+                "observer=${snapshot.profileObserverAlive}, task=${snapshot.currentTaskAction ?: "idle"}, " +
+                "queue=${snapshot.queueDepth}, oldest_age_ms=${snapshot.oldestTaskAgeMs ?: 0}, " +
+                "reconnects=${snapshot.reconnectCount}, bucket=${snapshot.appStandbyBucketName ?: "unknown"}, " +
+                "vds=${snapshot.virtualDisplays.size}, " +
+                "电量=${snapshot.batteryPercent}%, " +
+                "网络=${snapshot.networkType}, VPN=${snapshot.vpnActive}, " +
+                "Shizuku=${snapshot.shizukuStatus.wireValue}, Dhizuku=${snapshot.dhizukuStatusWireValue}, " +
+                "Notif=${snapshot.notificationListenerWireValue}",
+        )
+    }
 }
 
 /**
@@ -331,9 +653,35 @@ class AndroidReadOnlyActionExecutor(
     private val snapshotRegistry: UiSnapshotRegistry = ExecutorRuntimeState.uiSnapshotRegistry,
     private val ocrEngine: OnDeviceOcrEngine? = null,
     private val mainScreenFrameProvider: (() -> OcrImageFrame?)? = null,
+    private val mainScreenCaptureBackend: MainScreenCaptureBackend = AndroidMainScreenCaptureBackend(),
+    private val systemControlOps: ShizukuSystemControlOperations = ShizukuManager,
+    private val notificationBackend: ActiveNotificationBackend? = null,
+    private val settingsBackend: SystemSettingsBackend? = null,
+    private val storageBackend: DeviceStorageBackend? = null,
+    private val appsUsageBackend: AppsUsageBackend? = null,
+    private val wifiBackend: DeviceWifiBackend? = null,
+    private val locationBackend: DeviceLocationBackend? = null,
 ) : ReadOnlyActionExecutor {
 
     private val appContext = context.applicationContext
+    private val effectiveNotificationBackend: ActiveNotificationBackend by lazy {
+        notificationBackend ?: AndroidActiveNotificationBackend(appContext)
+    }
+    private val effectiveSettingsBackend: SystemSettingsBackend by lazy {
+        settingsBackend ?: AndroidSystemSettingsBackend(appContext, systemControlOps)
+    }
+    private val effectiveStorageBackend: DeviceStorageBackend by lazy {
+        storageBackend ?: AndroidDeviceStorageBackend()
+    }
+    private val effectiveAppsUsageBackend: AppsUsageBackend by lazy {
+        appsUsageBackend ?: AndroidAppsUsageBackend(appContext, systemControlOps)
+    }
+    private val effectiveWifiBackend: DeviceWifiBackend by lazy {
+        wifiBackend ?: AndroidDeviceWifiBackend(appContext, systemControlOps)
+    }
+    private val effectiveLocationBackend: DeviceLocationBackend by lazy {
+        locationBackend ?: AndroidDeviceLocationBackend(appContext)
+    }
     private val json = Json {
         encodeDefaults = true
         explicitNulls = false
@@ -342,17 +690,42 @@ class AndroidReadOnlyActionExecutor(
     override fun executeReadOnly(action: String, params: JsonObject): ActionExecutionOutcome {
         return when (action) {
             "ui.tree" -> handleUiTree(params)
-            "apps.list" -> handleAppsList(params)
+            "ui.capture" -> MainScreenCaptureHandler.execute(
+                params = params,
+                backend = mainScreenCaptureBackend,
+            )
+            "apps.list" -> handleAppsList(params) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw CancellationException("apps.list interrupted")
+                }
+            }
             "device.status" -> handleDeviceStatus()
             "app.foreground" -> handleAppForeground()
             "appops.query" -> AppOpsActionHandler.execute(params, appOpsOps)
             "battery.stats" -> BatteryStatsActionHandler.execute(params, batteryStatsOps)
             "privacy.audit_report" -> handlePrivacyAuditReport(params)
+            "notifications.list" -> NotificationActionHandler.handleList(params, effectiveNotificationBackend)
+            "settings.get" -> SettingsGetHandler.execute(params, effectiveSettingsBackend)
+            "device.storage" -> DeviceStorageHandler.execute(effectiveStorageBackend)
+            "apps.usage" -> AppsUsageHandler.execute(params, effectiveAppsUsageBackend)
+            "device.processes" -> DeviceProcessesHandler.execute(params, systemControlOps)
+            "device.wifi" -> DeviceWifiHandler.execute(params, effectiveWifiBackend)
+            "device.location" -> DeviceLocationHandler.execute(params, effectiveLocationBackend)
+            "shell.readonly" -> ReadonlyShellHandler.execute(params, systemControlOps)
             else -> ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_NOT_IMPLEMENTED_PHASE1,
                 message = "未实现的动作: $action",
             )
+        }
+    }
+
+    override suspend fun executeReadOnlySuspend(action: String, params: JsonObject): ActionExecutionOutcome {
+        return if (action == "apps.list") {
+            val ctx = currentCoroutineContext()
+            handleAppsList(params) { ctx.ensureActive() }
+        } else {
+            executeReadOnly(action, params)
         }
     }
 
@@ -458,92 +831,105 @@ class AndroidReadOnlyActionExecutor(
         }
     }
 
-    private fun handleAppsList(params: JsonObject): ActionExecutionOutcome {
-        val includeSystem = (params["include_system"] as? JsonPrimitive)?.booleanOrNull ?: false
+    private fun handleAppsList(
+        params: JsonObject,
+        checkCancelled: () -> Unit = {},
+    ): ActionExecutionOutcome {
         val pm = appContext.packageManager
-        val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_LAUNCHER)
-        }
-
-        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(launcherIntent, 0)
-        }
-
-        val seenPackages = LinkedHashSet<String>()
-        data class AppItem(
-            val packageName: String,
-            val label: String,
-            val versionName: String,
-            val isSystem: Boolean,
-            val blacklisted: Boolean,
-        )
-
-        val items = mutableListOf<AppItem>()
-        for (ri in resolved) {
-            val pkg = ri.activityInfo?.packageName ?: continue
-            if (!seenPackages.add(pkg)) continue
-            val appInfo = ri.activityInfo?.applicationInfo
-            val isSystem = appInfo != null &&
-                ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
-                    (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
-            if (isSystem && !includeSystem) continue
-
-            val label = runCatching { ri.loadLabel(pm)?.toString() }.getOrNull().orEmpty().ifBlank { pkg }
-            val versionName = runCatching {
-                val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+        return AppsListActionHandler.execute(
+            params = params,
+            lookupSinglePackage = { pkg ->
+                val pkgInfo = try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(pkg, 0)
+                    }
+                } catch (_: PackageManager.NameNotFoundException) {
+                    null
+                }
+                pkgInfo?.let { info ->
+                    val appInfo = info.applicationInfo
+                    val isSystem = appInfo != null &&
+                        ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                            (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+                    // 单包精确查询跳过 loadLabel 慢路径（避免 APK 资源解析与 Binder IPC）
+                    val fastLabel = appInfo?.nonLocalizedLabel?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: pkg
+                    AppsListEntry(
+                        packageName = pkg,
+                        label = fastLabel.take(64),
+                        versionName = info.versionName.orEmpty().take(32),
+                        isSystem = isSystem,
+                    )
+                }
+            },
+            enumerateLauncherApps = { includeSystem, onCheckCancelled ->
+                val enumDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(APPS_LIST_ENUM_BUDGET_MS)
+                val loadLabelDeadlineNs = enumDeadlineNs - TimeUnit.MILLISECONDS.toNanos(APPS_LIST_LABEL_RESERVE_MS)
+                val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                }
+                onCheckCancelled()
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
                 } else {
                     @Suppress("DEPRECATION")
-                    pm.getPackageInfo(pkg, 0)
+                    pm.queryIntentActivities(launcherIntent, 0)
                 }
-                pkgInfo.versionName.orEmpty()
-            }.getOrDefault("")
+                onCheckCancelled()
 
-            items.add(
-                AppItem(
-                    packageName = pkg,
-                    label = label.take(64),
-                    versionName = versionName.take(32),
-                    isSystem = isSystem,
-                    blacklisted = SecurityBlacklist.isPackageBlacklisted(pkg),
-                ),
-            )
-        }
+                val seenPackages = LinkedHashSet<String>()
+                val items = ArrayList<AppsListEntry>(resolved.size)
+                for (ri in resolved) {
+                    onCheckCancelled()
+                    if (Thread.currentThread().isInterrupted || System.nanoTime() >= enumDeadlineNs) {
+                        break
+                    }
+                    val pkg = ri.activityInfo?.packageName ?: continue
+                    if (!seenPackages.add(pkg)) continue
+                    val appInfo = ri.activityInfo?.applicationInfo
+                    val isSystem = appInfo != null &&
+                        ((appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0 ||
+                            (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0)
+                    if (isSystem && !includeSystem) continue
 
-        val sorted = items.sortedBy { it.packageName }
-        val truncated = sorted.size > MAX_APPS_RETURNED
-        val limited = if (truncated) sorted.take(MAX_APPS_RETURNED) else sorted
+                    onCheckCancelled()
+                    val fastNonLocalized = appInfo?.nonLocalizedLabel?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    val label = if (fastNonLocalized != null) {
+                        fastNonLocalized
+                    } else if (System.nanoTime() < loadLabelDeadlineNs) {
+                        runCatching { ri.loadLabel(pm)?.toString() }.getOrNull().orEmpty().ifBlank { pkg }
+                    } else {
+                        pkg
+                    }
+                    onCheckCancelled()
+                    val versionName = if (System.nanoTime() < enumDeadlineNs) {
+                        runCatching {
+                            val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L))
+                            } else {
+                                @Suppress("DEPRECATION")
+                                pm.getPackageInfo(pkg, 0)
+                            }
+                            pkgInfo.versionName.orEmpty()
+                        }.getOrDefault("")
+                    } else {
+                        ""
+                    }
 
-        val appsArray: JsonArray = buildJsonArray {
-            limited.forEach { app ->
-                add(
-                    buildJsonObject {
-                        put("package_name", app.packageName)
-                        put("label", app.label)
-                        put("version_name", app.versionName)
-                        put("is_system", app.isSystem)
-                        put("blacklisted", app.blacklisted)
-                    },
-                )
-            }
-        }
-
-        val data = buildJsonObject {
-            put("count", limited.size)
-            put("total_matched", sorted.size)
-            put("truncated", truncated)
-            put("include_system", includeSystem)
-            put("apps", appsArray)
-        }
-        return ActionExecutionOutcome(
-            ok = true,
-            code = ErrorCodes.OK,
-            message = "success",
-            data = data,
-            auditSummary = "apps.list 成功：返回 ${limited.size} 个应用（含系统=$includeSystem）",
+                    items.add(
+                        AppsListEntry(
+                            packageName = pkg,
+                            label = label.take(64),
+                            versionName = versionName.take(32),
+                            isSystem = isSystem,
+                        ),
+                    )
+                }
+                items
+            },
+            checkCancelled = checkCancelled,
         )
     }
 
@@ -583,85 +969,189 @@ class AndroidReadOnlyActionExecutor(
 
         val pm = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val interactive = pm.isInteractive
-        val dm = runCatching {
-            appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        }.getOrNull()
-        val mainDisplayState = runCatching {
-            dm?.getDisplay(HiddenApiSupport.DEFAULT_DISPLAY_ID)?.state
-        }.getOrNull()
-        val mainDisplayInteractive = runCatching {
-            HiddenApiSupport.isDisplayInteractive(appContext, HiddenApiSupport.DEFAULT_DISPLAY_ID)
-        }.getOrNull() ?: mainDisplayState?.let { it == HiddenApiSupport.DISPLAY_STATE_ON }
-        val displaySnapshots = runCatching {
-            dm?.displays?.map { display ->
-                val dId = display.displayId
-                val dState = display.state
-                val dInteractive = runCatching {
-                    HiddenApiSupport.isDisplayInteractive(appContext, dId)
-                }.getOrNull() ?: (dState == HiddenApiSupport.DISPLAY_STATE_ON)
-                buildJsonObject {
-                    put("display_id", dId)
-                    put("name", display.name ?: "")
-                    put("state", dState)
-                    put("state_name", HiddenApiSupport.displayStateName(dState))
-                    put("is_default", dId == HiddenApiSupport.DEFAULT_DISPLAY_ID)
-                    put("interactive", dInteractive)
-                }
-            }.orEmpty()
-        }.getOrDefault(emptyList())
         val ignoringBatteryOpt = pm.isIgnoringBatteryOptimizations(appContext.packageName)
         val a11yActive = ExecutorRuntimeState.accessibilityConnected.value
+        val accessibilityService = ExecutorRuntimeState.currentAccessibilityService()
+        val profileObserverAlive = accessibilityService?.isProfileObserverAlive() == true
+        val desiredProfileEnum = if (accessibilityService != null && profileObserverAlive) {
+            accessibilityService.currentDesiredProfile()
+        } else {
+            AccessibilityServiceProfilePolicy.resolveCurrentDesiredProfile()
+        }
+        val desiredProfile = desiredProfileEnum.name
+        val currentTaskAction = ExecutorRuntimeState.currentTaskAction.value
+        val queueDepth = ExecutorRuntimeState.taskQueueDepth.value
+        val oldestTaskAgeMs = ExecutorRuntimeState.computeOldestTaskAgeMs()
+        val lastDisconnectAtMs = ExecutorRuntimeState.lastDisconnectAtMs.value
+        val lastDisconnectReason = ExecutorRuntimeState.lastDisconnectReason.value
+        val reconnectCount = ExecutorRuntimeState.reconnectCount.value
+        val virtualDisplays = ExecutorRuntimeState.activeVirtualDisplayIds.value.sorted()
         val notifListenerSnapshot = NotificationListenerStatusHelper.buildStatusSnapshot(appContext)
-        val shizukuStatus = ShizukuManager.refreshStatus(appContext)
+
+        // 并行有界采集外部 Binder 探针（共享 800ms 截止预算），防止任意系统服务抖动/卡顿将 device.status 拖慢至 >2s
+        data class SystemDisplayAndStandbyProbe(
+            val mainDisplayState: Int?,
+            val mainDisplayInteractive: Boolean?,
+            val displays: List<JsonObject>,
+            val appStandbyBucket: Int?,
+        )
+        val probes = StatusProbeParallelRunner.runFourBounded(
+            executor = statusProbeExecutor,
+            timeoutMs = STATUS_PROBE_TIMEOUT_MS,
+            fallback1 = SystemDisplayAndStandbyProbe(
+                mainDisplayState = null,
+                mainDisplayInteractive = interactive,
+                displays = emptyList(),
+                appStandbyBucket = null,
+            ),
+            probe1 = {
+                val dm = runCatching {
+                    appContext.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                }.getOrNull()
+                val mainState = runCatching {
+                    dm?.getDisplay(HiddenApiSupport.DEFAULT_DISPLAY_ID)?.state
+                }.getOrNull()
+                val mainInteractive = runCatching {
+                    HiddenApiSupport.isDisplayInteractive(appContext, HiddenApiSupport.DEFAULT_DISPLAY_ID)
+                }.getOrNull() ?: mainState?.let { it == HiddenApiSupport.DISPLAY_STATE_ON }
+                val displaySnapshots = runCatching {
+                    dm?.displays?.map { display ->
+                        val dId = display.displayId
+                        val dState = display.state
+                        val dInteractive = runCatching {
+                            HiddenApiSupport.isDisplayInteractive(appContext, dId)
+                        }.getOrNull() ?: (dState == HiddenApiSupport.DISPLAY_STATE_ON)
+                        buildJsonObject {
+                            put("display_id", dId)
+                            put("name", display.name ?: "")
+                            put("state", dState)
+                            put("state_name", HiddenApiSupport.displayStateName(dState))
+                            put("is_default", dId == HiddenApiSupport.DEFAULT_DISPLAY_ID)
+                            put("interactive", dInteractive)
+                        }
+                    }.orEmpty()
+                }.getOrDefault(emptyList())
+                val standbyBucket = runCatching {
+                    val usm = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+                    usm?.appStandbyBucket
+                }.getOrNull()
+                SystemDisplayAndStandbyProbe(
+                    mainDisplayState = mainState,
+                    mainDisplayInteractive = mainInteractive,
+                    displays = displaySnapshots,
+                    appStandbyBucket = standbyBucket,
+                )
+            },
+            fallback2 = ExecutorRuntimeState.accessibilityProfileSnapshot.value,
+            probe2 = {
+                if (accessibilityService != null) {
+                    accessibilityService.readCurrentProfileSnapshot(desiredProfileEnum)
+                } else {
+                    ExecutorRuntimeState.accessibilityProfileSnapshot.value
+                }
+            },
+            fallback3 = ShizukuManager.state.value.status,
+            probe3 = { ShizukuManager.refreshStatus(appContext) },
+            fallback4 = DhizukuManager.state.value.status,
+            probe4 = { DhizukuManager.refreshStatus(appContext) },
+        )
+        val mainDisplayState = probes.first.mainDisplayState
+        val mainDisplayInteractive = probes.first.mainDisplayInteractive
+        val displaySnapshots = probes.first.displays
+        val appStandbyBucket = probes.first.appStandbyBucket
+        val profileSnapshot = probes.second
+        val shizukuStatus = probes.third
         val shizukuSnapshot = ShizukuManager.state.value
-        val dhizukuStatus = DhizukuManager.refreshStatus(appContext)
+        val dhizukuStatus = probes.fourth
         val dhizukuSnapshot = DhizukuManager.state.value
 
-        val data = buildJsonObject {
-            put("battery_percent", batteryPercent)
-            put("charging", isCharging)
-            put("charge_plug", chargePlug)
-            put("network_type", networkType)
-            put("internet_validated", internetValidated)
-            put("vpn_active", vpnActive)
-            put("screen_interactive", interactive)
-            put("main_display_interactive", mainDisplayInteractive)
-            put("main_display_state", mainDisplayState)
-            put("main_display_state_name", HiddenApiSupport.displayStateName(mainDisplayState))
-            put("displays", JsonArray(displaySnapshots))
-            put("battery_optimization_ignored", ignoringBatteryOpt)
-            put("accessibility_active", a11yActive)
-            put("notificationListener", notifListenerSnapshot.toJsonObject())
-            put("shizuku_status", shizukuStatus.wireValue)
-            put("shizuku_user_service_bound", shizukuSnapshot.isUserServiceBound)
-            put("shizuku_expected_version", io.github.wonceylan.wishghost.shizuku.ShizukuServiceContract.USER_SERVICE_VERSION)
-            shizukuSnapshot.handshake?.let { hs ->
-                put("shizuku_handshake_status", hs.status.wireValue)
-                hs.serviceVersion?.let { put("shizuku_service_version", it) }
-                if (hs.capabilities.isNotEmpty()) {
-                    put("shizuku_capabilities", JsonArray(hs.capabilities.sorted().map { kotlinx.serialization.json.JsonPrimitive(it) }))
-                }
+        val selfPkgInfo = runCatching {
+            val pkgMgr = appContext.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pkgMgr.getPackageInfo(appContext.packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pkgMgr.getPackageInfo(appContext.packageName, 0)
             }
-            if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank() &&
-                (shizukuStatus != ShizukuStatus.READY || shizukuSnapshot.handshake?.isMatched == false)
-            ) {
-                put("shizuku_error", shizukuSnapshot.lastErrorMessage)
-            }
-            put("dhizuku_status", dhizukuStatus.wireValue)
-            put("dhizuku_user_service_bound", dhizukuSnapshot.isUserServiceBound)
-            dhizukuSnapshot.selfUninstallBlocked?.let { put("dhizuku_uninstall_blocked", it) }
-            put("paused", ExecutorRuntimeState.isPaused.value)
-            put("connection_state", ExecutorRuntimeState.connectionState.value.name)
-            put("sdk_int", Build.VERSION.SDK_INT)
-            put("device_model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+        }.getOrNull()
+        val appVersionName = selfPkgInfo?.versionName.orEmpty()
+        val appVersionCode = selfPkgInfo?.longVersionCode ?: 0L
+
+        val shizukuError = if (!shizukuSnapshot.lastErrorMessage.isNullOrBlank() &&
+            (shizukuStatus != ShizukuStatus.READY || shizukuSnapshot.handshake?.isMatched == false)
+        ) {
+            shizukuSnapshot.lastErrorMessage
+        } else {
+            null
         }
-        return ActionExecutionOutcome(
-            ok = true,
-            code = ErrorCodes.OK,
-            message = "success",
-            data = data,
-            auditSummary = "device.status 成功：电量=${batteryPercent}%, 网络=$networkType, VPN=$vpnActive, Shizuku=${shizukuStatus.wireValue}, Dhizuku=${dhizukuStatus.wireValue}, Notif=${notifListenerSnapshot.status.wireValue}",
+
+        return DeviceStatusPayloadBuilder.buildOutcome(
+            DeviceStatusSnapshot(
+                batteryPercent = batteryPercent,
+                charging = isCharging,
+                chargePlug = chargePlug,
+                networkType = networkType,
+                internetValidated = internetValidated,
+                vpnActive = vpnActive,
+                screenInteractive = interactive,
+                mainDisplayInteractive = mainDisplayInteractive,
+                mainDisplayState = mainDisplayState,
+                mainDisplayStateName = HiddenApiSupport.displayStateName(mainDisplayState),
+                displays = displaySnapshots,
+                batteryOptimizationIgnored = ignoringBatteryOpt,
+                accessibilityActive = a11yActive,
+                accessibilityProfileSnapshot = profileSnapshot,
+                notificationListenerJson = notifListenerSnapshot.toJsonObject(),
+                notificationListenerWireValue = notifListenerSnapshot.status.wireValue,
+                shizukuStatus = shizukuStatus,
+                shizukuUserServiceBound = shizukuSnapshot.isUserServiceBound,
+                shizukuExpectedVersion = io.github.wonceylan.wishghost.shizuku.ShizukuServiceContract.USER_SERVICE_VERSION,
+                shizukuHandshakeStatus = shizukuSnapshot.handshake?.status?.wireValue,
+                shizukuServiceVersion = shizukuSnapshot.handshake?.serviceVersion,
+                shizukuCapabilities = shizukuSnapshot.handshake?.capabilities?.toList().orEmpty(),
+                shizukuError = shizukuError,
+                dhizukuStatusWireValue = dhizukuStatus.wireValue,
+                dhizukuUserServiceBound = dhizukuSnapshot.isUserServiceBound,
+                dhizukuUninstallBlocked = dhizukuSnapshot.selfUninstallBlocked,
+                paused = ExecutorRuntimeState.isPaused.value,
+                connectionStateName = ExecutorRuntimeState.connectionState.value.name,
+                sdkInt = Build.VERSION.SDK_INT,
+                deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                appVersionName = appVersionName,
+                appVersionCode = appVersionCode,
+                currentTaskAction = currentTaskAction,
+                queueDepth = queueDepth,
+                virtualDisplays = virtualDisplays,
+                desiredProfile = desiredProfile,
+                profileObserverAlive = profileObserverAlive,
+                lastDisconnectAtMs = lastDisconnectAtMs,
+                lastDisconnectReason = lastDisconnectReason,
+                reconnectCount = reconnectCount,
+                oldestTaskAgeMs = oldestTaskAgeMs,
+                appStandbyBucket = appStandbyBucket,
+                appStandbyBucketName = StandbyBucketFormatter.formatBucketName(appStandbyBucket),
+            ),
         )
+    }
+
+    private fun <T> runStatusProbeBounded(
+        timeoutMs: Long = STATUS_PROBE_TIMEOUT_MS,
+        fallback: T,
+        probe: () -> T,
+    ): T {
+        val future = statusProbeExecutor.submit<T> { probe() }
+        return try {
+            future.get(timeoutMs.coerceAtLeast(200L), TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            fallback
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            fallback
+        } catch (_: Throwable) {
+            fallback
+        }
     }
 
     private fun handlePrivacyAuditReport(params: JsonObject): ActionExecutionOutcome {
@@ -734,6 +1224,69 @@ class AndroidReadOnlyActionExecutor(
     }
 
     companion object {
-        private const val MAX_APPS_RETURNED = 400
+        private const val MAX_APPS_RETURNED = AppsListActionHandler.MAX_APPS_RETURNED
+        private const val APPS_LIST_ENUM_BUDGET_MS = 15_000L
+        private const val APPS_LIST_LABEL_RESERVE_MS = 5_000L
+        private const val STATUS_PROBE_TIMEOUT_MS = 800L
+        private val probeThreadSeq = AtomicInteger(0)
+        private val statusProbeExecutor = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "MuseStatusProbe-${probeThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+        }
+    }
+}
+
+internal data class FourProbeResult<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D,
+)
+
+/**
+ * 纯 JVM 可测的并行有界探针调度器：
+ * 多个独立系统 Binder 探针共享同一截止时间（默认 800ms），避免串行累加耗时。
+ */
+internal object StatusProbeParallelRunner {
+    fun <A, B, C, D> runFourBounded(
+        executor: java.util.concurrent.ExecutorService,
+        timeoutMs: Long,
+        fallback1: A,
+        probe1: () -> A,
+        fallback2: B,
+        probe2: () -> B,
+        fallback3: C,
+        probe3: () -> C,
+        fallback4: D,
+        probe4: () -> D,
+    ): FourProbeResult<A, B, C, D> {
+        val safeTimeoutMs = timeoutMs.coerceAtLeast(100L)
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(safeTimeoutMs)
+        val f1 = executor.submit<A> { probe1() }
+        val f2 = executor.submit<B> { probe2() }
+        val f3 = executor.submit<C> { probe3() }
+        val f4 = executor.submit<D> { probe4() }
+
+        fun <T> awaitWithSharedDeadline(future: java.util.concurrent.Future<T>, fallback: T): T {
+            val remainingNs = (deadlineNs - System.nanoTime()).coerceAtLeast(1L)
+            return try {
+                future.get(remainingNs, TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                future.cancel(true)
+                fallback
+            } catch (_: InterruptedException) {
+                future.cancel(true)
+                Thread.currentThread().interrupt()
+                fallback
+            } catch (_: Throwable) {
+                fallback
+            }
+        }
+
+        return FourProbeResult(
+            first = awaitWithSharedDeadline(f1, fallback1),
+            second = awaitWithSharedDeadline(f2, fallback2),
+            third = awaitWithSharedDeadline(f3, fallback3),
+            fourth = awaitWithSharedDeadline(f4, fallback4),
+        )
     }
 }

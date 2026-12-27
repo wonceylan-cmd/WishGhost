@@ -13,15 +13,18 @@ import io.github.wonceylan.wishghost.guard.ErrorCodes
  * - 15：工作区未提交改动——围观镜像悬浮窗直显 Surface，新增方法 33..34；
  * - 16：本任务——AIDL 版本握手（新增方法 35 getServiceVersion / 36 getCapabilities）、
  *       ping 回报版本字段 ver=16、Stub.onTransact 未知事务码显式报错与记录。
- *   注：因当前工作区已存在 USER_SERVICE_VERSION=15（含方法 29..34），此处由 15 递增至 16
- *   以确保 Shizuku 必然重建 UserService 进程并加载握手与事务守卫代码。
+ * - 17：第二批扩展——新增方法 37..41（forceStopPackage / installApkFromPath / uninstallPackage /
+ *       clearPackageCache / executeWhitelistedFileOp）。
+ * - 18：第三批上半扩展——新增方法 42..45（executeSystemSettingOp / executePermissionOp /
+ *       executeDiagnosticQuery / executeReadonlyShellTemplate）。
+ * - 19：第四批高风险扩展——新增方法 46（executeShellCommand）。
  */
 object ShizukuServiceContract {
-    const val USER_SERVICE_VERSION = 16
+    const val USER_SERVICE_VERSION = 19
     // AIDL 对 `= N` 的方法会生成 `IBinder.FIRST_CALL_TRANSACTION + N`（FIRST_CALL_TRANSACTION = 1）
     const val TRANSACTION_DESTROY = IBinder.FIRST_CALL_TRANSACTION + 16777114
     const val MIN_KNOWN_TRANSACTION_CODE = IBinder.FIRST_CALL_TRANSACTION + 1
-    const val MAX_KNOWN_TRANSACTION_CODE = IBinder.FIRST_CALL_TRANSACTION + 36
+    const val MAX_KNOWN_TRANSACTION_CODE = IBinder.FIRST_CALL_TRANSACTION + 46
 
     const val CAP_PING_V2 = "ping_v2"
     const val CAP_VERSION_HANDSHAKE = "version_handshake"
@@ -35,6 +38,13 @@ object ShizukuServiceContract {
     const val CAP_APP_OPS = "app_ops"
     const val CAP_BATTERY_STATS = "battery_stats"
     const val CAP_IME_RECOVERY = "ime_recovery"
+    const val CAP_APP_LIFECYCLE = "app_lifecycle"
+    const val CAP_WHITELISTED_FILE_OPS = "whitelisted_file_ops"
+    const val CAP_SYSTEM_SETTINGS = "system_settings"
+    const val CAP_PERMISSION_CONTROL = "permission_control"
+    const val CAP_DIAGNOSTICS = "diagnostics"
+    const val CAP_READONLY_SHELL = "readonly_shell"
+    const val CAP_SHELL_EXEC = "shell_exec"
 
     val SUPPORTED_CAPABILITIES: List<String> = listOf(
         CAP_PING_V2,
@@ -49,6 +59,13 @@ object ShizukuServiceContract {
         CAP_APP_OPS,
         CAP_BATTERY_STATS,
         CAP_IME_RECOVERY,
+        CAP_APP_LIFECYCLE,
+        CAP_WHITELISTED_FILE_OPS,
+        CAP_SYSTEM_SETTINGS,
+        CAP_PERMISSION_CONTROL,
+        CAP_DIAGNOSTICS,
+        CAP_READONLY_SHELL,
+        CAP_SHELL_EXEC,
     )
 
     val KNOWN_TRANSACTION_CODES: Set<Int> =

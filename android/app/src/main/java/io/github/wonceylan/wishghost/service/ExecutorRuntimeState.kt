@@ -6,6 +6,7 @@ import io.github.wonceylan.wishghost.config.RelayProfileBundle
 import io.github.wonceylan.wishghost.config.RelayProfileNaming
 import io.github.wonceylan.wishghost.mirror.MirrorSwitchState
 import io.github.wonceylan.wishghost.mirror.RuntimeForegroundActivities
+import io.github.wonceylan.wishghost.program.ProgramTriggerRuntimeHook
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -53,6 +54,15 @@ object FollowModePolicy {
     const val FOLLOW_CHECK_INTERVAL_MS = 60L * 1000L
     const val ACTION_MY_PACKAGE_REPLACED = "android.intent.action.MY_PACKAGE_REPLACED"
     const val ACTION_BOOT_COMPLETED = "android.intent.action.BOOT_COMPLETED"
+    const val ACTION_USER_UNLOCKED = "android.intent.action.USER_UNLOCKED"
+
+    /**
+     * 0.6.9/0.6.10 待机零订阅下 WAKE_ONLY 的 eventTypes=0，系统不再投递前台切换事件，
+     * 若仍执行 30 分钟跟随休眠停服断连，设备将失去自动唤醒路径直至用户手动打开 App。
+     * 仅当 WAKE_ONLY 具备非零事件订阅时才允许自动跟随休眠。
+     */
+    fun shouldAllowAutoFollowSleep(wakeOnlyEventTypes: Int): Boolean =
+        wakeOnlyEventTypes != AccessibilityServiceProfilePolicy.EVENT_TYPES_NONE
 
     fun isMusePackage(packageName: String?): Boolean = packageName == MUSE_PACKAGE_NAME
 
@@ -65,6 +75,21 @@ object FollowModePolicy {
         return !isServiceRunning || followModeState != FollowModeState.STANDBY
     }
 
+    fun shouldCheckForegroundInIdleTimeout(
+        accessibilityProfile: AccessibilityServiceProfile,
+    ): Boolean = accessibilityProfile == AccessibilityServiceProfile.ACTIVE_FULL
+
+    fun renewStandbyOnTaskActivity(
+        isPaused: Boolean,
+        followModeState: FollowModeState,
+        nowMs: Long,
+        markFollowStandby: (Long) -> Unit,
+    ): Boolean {
+        if (isPaused || followModeState != FollowModeState.STANDBY) return false
+        markFollowStandby(nowMs)
+        return true
+    }
+
     fun shouldEnterFollowSleep(
         nowMs: Long,
         lastMuseSeenMs: Long,
@@ -72,9 +97,10 @@ object FollowModePolicy {
         isPaused: Boolean,
         isTaskExecuting: Boolean,
         hasActiveVirtualDisplay: Boolean = false,
+        hasActiveHandoff: Boolean = false,
         timeoutMs: Long = FOLLOW_SLEEP_TIMEOUT_MS,
     ): Boolean {
-        if (isPaused || isTaskExecuting || hasActiveVirtualDisplay) return false
+        if (isPaused || isTaskExecuting || hasActiveVirtualDisplay || hasActiveHandoff) return false
         val referenceMs = maxOf(lastMuseSeenMs, standbyStartedAtMs)
         if (referenceMs <= 0L) return false
         return (nowMs - referenceMs) > timeoutMs
@@ -92,7 +118,8 @@ object FollowModePolicy {
     ): StartupBroadcastDecision {
         val isPackageReplaced = action == ACTION_MY_PACKAGE_REPLACED
         val isBootCompleted = action == ACTION_BOOT_COMPLETED
-        if (!isPackageReplaced && !isBootCompleted) {
+        val isUserUnlocked = action == ACTION_USER_UNLOCKED
+        if (!isPackageReplaced && !isBootCompleted && !isUserUnlocked) {
             return StartupBroadcastDecision(
                 shouldHandle = false,
                 shouldResetFollowSleep = false,
@@ -118,6 +145,19 @@ object FollowModePolicy {
         if (!hasPairingConfig || isPaused) return false
         return !isServiceRunning || followModeState != FollowModeState.STANDBY
     }
+}
+
+/**
+ * 纯事件驱动进程自恢复判定（零轮询、零耗电）：
+ * 当 ColorOS 等 ROM 清理后台进程后，系统自动重绑无障碍服务 / 通知监听服务或派发 onTaskRemoved 时，
+ * 若已配对、未一键停用且前台服务尚未运行，自动恢复常驻前景服务与中继连接。
+ */
+object ServiceSelfRecoveryPolicy {
+    fun shouldAutoRecoverForegroundService(
+        hasPairingConfig: Boolean,
+        isPaused: Boolean,
+        isServiceRunning: Boolean,
+    ): Boolean = hasPairingConfig && !isPaused && !isServiceRunning
 }
 
 /**
@@ -176,6 +216,18 @@ object ExecutorRuntimeState {
     private val _sensitiveConfirmEnabled = MutableStateFlow(true)
     val sensitiveConfirmEnabled: StateFlow<Boolean> = _sensitiveConfirmEnabled.asStateFlow()
 
+    private val _appPackageOpsEnabled = MutableStateFlow(false)
+    val appPackageOpsEnabled: StateFlow<Boolean> = _appPackageOpsEnabled.asStateFlow()
+
+    private val _highRiskSwitches = MutableStateFlow<Map<io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch, Boolean>>(
+        io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch.entries.associateWith { false },
+    )
+    val highRiskSwitches: StateFlow<Map<io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch, Boolean>> =
+        _highRiskSwitches.asStateFlow()
+
+    val wipeArmStateManager: io.github.wonceylan.wishghost.guard.WipeArmStateManager =
+        io.github.wonceylan.wishghost.guard.WipeArmStateManager()
+
     private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
@@ -203,6 +255,37 @@ object ExecutorRuntimeState {
     private val _isTaskExecuting = MutableStateFlow(false)
     val isTaskExecuting: StateFlow<Boolean> = _isTaskExecuting.asStateFlow()
 
+    private val _isUiTaskExecuting = MutableStateFlow(false)
+    val isUiTaskExecuting: StateFlow<Boolean> = _isUiTaskExecuting.asStateFlow()
+
+    private val _uiTaskLeaseEpoch = MutableStateFlow(0L)
+    val uiTaskLeaseEpoch: StateFlow<Long> = _uiTaskLeaseEpoch.asStateFlow()
+
+    private val _uiTaskLeaseExpired = MutableStateFlow(false)
+    val uiTaskLeaseExpired: StateFlow<Boolean> = _uiTaskLeaseExpired.asStateFlow()
+
+    private val _currentTaskAction = MutableStateFlow<String?>(null)
+    val currentTaskAction: StateFlow<String?> = _currentTaskAction.asStateFlow()
+
+    private val _taskQueueDepth = MutableStateFlow(0)
+    val taskQueueDepth: StateFlow<Int> = _taskQueueDepth.asStateFlow()
+
+    private val _activeTaskStartedAtMs = MutableStateFlow<Long?>(null)
+    val activeTaskStartedAtMs: StateFlow<Long?> = _activeTaskStartedAtMs.asStateFlow()
+
+    private val _oldestQueuedTaskAtMs = MutableStateFlow<Long?>(null)
+    val oldestQueuedTaskAtMs: StateFlow<Long?> = _oldestQueuedTaskAtMs.asStateFlow()
+
+    private val _lastDisconnectAtMs = MutableStateFlow<Long?>(null)
+    val lastDisconnectAtMs: StateFlow<Long?> = _lastDisconnectAtMs.asStateFlow()
+
+    private val _lastDisconnectReason = MutableStateFlow<String?>(null)
+    val lastDisconnectReason: StateFlow<String?> = _lastDisconnectReason.asStateFlow()
+
+    private val _reconnectCount = MutableStateFlow(0)
+    val reconnectCount: StateFlow<Int> = _reconnectCount.asStateFlow()
+    private val reconnectCounter = AtomicInteger(0)
+
     private val _activeVirtualDisplayIds = MutableStateFlow<Set<Int>>(emptySet())
     val activeVirtualDisplayIds: StateFlow<Set<Int>> = _activeVirtualDisplayIds.asStateFlow()
 
@@ -211,6 +294,10 @@ object ExecutorRuntimeState {
 
     private val _activeHandoff = MutableStateFlow<ActiveHandoffState?>(null)
     val activeHandoff: StateFlow<ActiveHandoffState?> = _activeHandoff.asStateFlow()
+
+    private val _accessibilityProfileSnapshot = MutableStateFlow<AccessibilityProfileRuntimeSnapshot?>(null)
+    val accessibilityProfileSnapshot: StateFlow<AccessibilityProfileRuntimeSnapshot?> =
+        _accessibilityProfileSnapshot.asStateFlow()
 
     private val _mirrorState = MutableStateFlow(MirrorSwitchState())
     val mirrorState: StateFlow<MirrorSwitchState> = _mirrorState.asStateFlow()
@@ -269,6 +356,12 @@ object ExecutorRuntimeState {
     @Volatile
     var passwordHandoffCoordinator: PasswordHandoffCoordinator? = null
 
+    @Volatile
+    var programTriggerRuntimeHook: ProgramTriggerRuntimeHook? = null
+
+    @Volatile
+    var auditLogHook: ((taskId: String, action: String, resultCode: String, summary: String) -> Unit)? = null
+
     val uiSnapshotRegistry: UiSnapshotRegistry = UiSnapshotRegistry()
 
     fun hydrateFromStorage(
@@ -278,8 +371,15 @@ object ExecutorRuntimeState {
         sensitiveConfirmEnabled: Boolean = true,
         relayBundle: RelayProfileBundle? = null,
         autoFailoverEnabled: Boolean? = null,
+        appPackageOpsEnabled: Boolean = false,
+        highRiskSwitches: Map<io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch, Boolean>? = null,
     ) {
         _sensitiveConfirmEnabled.value = sensitiveConfirmEnabled
+        _appPackageOpsEnabled.value = appPackageOpsEnabled
+        if (highRiskSwitches != null) {
+            _highRiskSwitches.value = io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch.entries
+                .associateWith { highRiskSwitches[it] == true }
+        }
         if (lastMuseSeenMs > _lastMuseSeenMs.value) {
             _lastMuseSeenMs.value = lastMuseSeenMs
         }
@@ -352,9 +452,29 @@ object ExecutorRuntimeState {
         _sensitiveConfirmEnabled.value = enabled
     }
 
+    fun setAppPackageOpsEnabled(enabled: Boolean) {
+        _appPackageOpsEnabled.value = enabled
+    }
+
+    fun isHighRiskSwitchEnabled(category: io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch): Boolean =
+        _highRiskSwitches.value[category] == true
+
+    fun setHighRiskSwitchEnabled(
+        category: io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch,
+        enabled: Boolean,
+    ) {
+        val next = _highRiskSwitches.value.toMutableMap()
+        next[category] = enabled
+        _highRiskSwitches.value = next
+        if (category == io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch.DEVICE_ADMIN && !enabled) {
+            wipeArmStateManager.disarm()
+        }
+    }
+
     fun setPaused(paused: Boolean) {
         _isPaused.value = paused
         if (paused) {
+            wipeArmStateManager.disarm()
             _followModeState.value = FollowModeState.PAUSED
             _connectionState.value = ConnectionState.USER_PAUSED
             _connectionDetail.value = "已一键停用（已立即断开连接，绝不自动重连）"
@@ -405,6 +525,78 @@ object ExecutorRuntimeState {
         _isTaskExecuting.value = executing
     }
 
+    fun setUiTaskExecuting(executing: Boolean) {
+        _isUiTaskExecuting.value = executing
+        _uiTaskLeaseExpired.value = false
+        if (executing) {
+            _uiTaskLeaseEpoch.value = _uiTaskLeaseEpoch.value + 1L
+        }
+    }
+
+    fun renewUiTaskLease() {
+        _uiTaskLeaseExpired.value = false
+        _uiTaskLeaseEpoch.value = _uiTaskLeaseEpoch.value + 1L
+    }
+
+    fun markUiTaskLeaseExpired(expiredEpoch: Long?) {
+        if (expiredEpoch == null || _uiTaskLeaseEpoch.value == expiredEpoch) {
+            _uiTaskLeaseExpired.value = true
+        }
+    }
+
+    fun updateTaskQueueState(
+        currentAction: String?,
+        queueDepth: Int,
+        activeTaskStartedAtMs: Long? = null,
+        oldestQueuedTaskAtMs: Long? = null,
+    ) {
+        _currentTaskAction.value = currentAction?.trim()?.takeIf { it.isNotEmpty() }
+        _taskQueueDepth.value = queueDepth.coerceAtLeast(0)
+        _activeTaskStartedAtMs.value = activeTaskStartedAtMs?.takeIf { it > 0L }
+        _oldestQueuedTaskAtMs.value = oldestQueuedTaskAtMs?.takeIf { it > 0L }
+    }
+
+    fun computeOldestTaskAgeMs(nowMs: Long = System.currentTimeMillis()): Long? {
+        val activeStart = _activeTaskStartedAtMs.value?.takeIf { it > 0L }
+        val oldestQueued = _oldestQueuedTaskAtMs.value?.takeIf { it > 0L }
+        val earliest = when {
+            activeStart != null && oldestQueued != null -> minOf(activeStart, oldestQueued)
+            activeStart != null -> activeStart
+            else -> oldestQueued
+        } ?: return null
+        return (nowMs - earliest).coerceAtLeast(0L)
+    }
+
+    fun recordDisconnect(
+        reason: String,
+        timestampMs: Long = System.currentTimeMillis(),
+    ) {
+        val sanitized = reason.trim().take(120).ifEmpty { "unknown" }
+        _lastDisconnectAtMs.value = timestampMs
+        _lastDisconnectReason.value = sanitized
+    }
+
+    fun incrementReconnectCount(): Int {
+        val next = reconnectCounter.incrementAndGet()
+        _reconnectCount.value = next
+        return next
+    }
+
+    internal fun resetDiagnosticsForTest() {
+        _lastDisconnectAtMs.value = null
+        _lastDisconnectReason.value = null
+        reconnectCounter.set(0)
+        _reconnectCount.value = 0
+        _activeTaskStartedAtMs.value = null
+        _oldestQueuedTaskAtMs.value = null
+        _currentTaskAction.value = null
+        _taskQueueDepth.value = 0
+    }
+
+    fun updateAccessibilityProfileSnapshot(snapshot: AccessibilityProfileRuntimeSnapshot?) {
+        _accessibilityProfileSnapshot.value = snapshot
+    }
+
     fun setActiveVirtualDisplays(displayIds: Set<Int>) {
         _activeVirtualDisplayIds.value = displayIds.toSet()
     }
@@ -447,6 +639,15 @@ object ExecutorRuntimeState {
             _isKeepAliveActive.value ||
             _activeHandoff.value != null
 
+    /**
+     * 仅统计真正需要无障碍 ACTIVE_FULL 的活跃工作源（UI 交互任务、虚拟屏或密码主屏交接）；
+     * 纯查询只读任务的 isTaskExecuting / isKeepAliveActive 不在此列，避免锁死全量档。
+     */
+    fun hasActiveUiWork(): Boolean =
+        (_isUiTaskExecuting.value && !_uiTaskLeaseExpired.value) ||
+            _activeVirtualDisplayIds.value.isNotEmpty() ||
+            _activeHandoff.value != null
+
     fun updateConnectionState(state: ConnectionState, detail: String? = null) {
         if (_isPaused.value && state != ConnectionState.USER_PAUSED) {
             _connectionState.value = ConnectionState.USER_PAUSED
@@ -467,6 +668,7 @@ object ExecutorRuntimeState {
     fun unregisterAccessibilityService(service: MuseAccessibilityService) {
         if (accessibilityServiceRef?.get() === service) {
             accessibilityServiceRef = null
+            _accessibilityProfileSnapshot.value = null
         }
         _accessibilityConnected.value = false
     }
@@ -489,10 +691,27 @@ object ExecutorRuntimeState {
 
     fun updateForegroundWindow(packageName: String?, className: String?) {
         if (!packageName.isNullOrBlank()) {
+            val prev = foregroundPackage
             foregroundPackage = packageName
+            if (!prev.equals(packageName, ignoreCase = true) && className.isNullOrBlank()) {
+                foregroundClassName = null
+            }
         }
         if (!className.isNullOrBlank()) {
             foregroundClassName = className
+        }
+    }
+
+    /**
+     * 零订阅待机下按需现查主屏前台窗口后同步包名：
+     * 若前台包名已切换，清空陈旧的 foregroundClassName，避免旧应用敏感 Activity 残留误判。
+     */
+    fun syncLiveForegroundPackage(packageName: String?) {
+        val normalized = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val prev = foregroundPackage
+        foregroundPackage = normalized
+        if (!prev.equals(normalized, ignoreCase = true)) {
+            foregroundClassName = null
         }
     }
 
@@ -507,6 +726,20 @@ object ExecutorRuntimeState {
     }
 
     fun getDisplayWindow(displayId: Int): Pair<String?, String?>? = displayWindows[displayId]
+
+    fun findTrackedVirtualDisplayForPackage(packageName: String?): Int? {
+        val normalized = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val activeIds = _activeVirtualDisplayIds.value
+        if (activeIds.isEmpty()) return null
+        for (displayId in activeIds) {
+            if (displayId <= 0) continue
+            val trackedPkg = displayWindows[displayId]?.first?.trim()
+            if (!trackedPkg.isNullOrEmpty() && trackedPkg.equals(normalized, ignoreCase = true)) {
+                return displayId
+            }
+        }
+        return null
+    }
 
     fun clearDisplayWindow(displayId: Int) {
         if (displayId > 0) {

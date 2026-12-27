@@ -10,11 +10,20 @@ from .errors import ActionNotAllowedError, ERR_INVALID_PARAMS, ProtocolError
 PHASE1_READONLY_ACTIONS: frozenset[str] = frozenset(
     {
         "ui.tree",
+        "ui.capture",
         "apps.list",
         "device.status",
         "app.foreground",
         "battery.stats",
         "privacy.audit_report",
+        "notifications.list",
+        "settings.get",
+        "device.storage",
+        "apps.usage",
+        "device.processes",
+        "device.wifi",
+        "device.location",
+        "shell.readonly",
     }
 )
 
@@ -29,13 +38,14 @@ PHASE1_ALLOWED_ACTIONS: frozenset[str] = (
     PHASE1_READONLY_ACTIONS | PHASE1_RESERVED_SHIZUKU_ACTIONS
 )
 
-# Guarded Programs actions (v0.4.6+)
+# Guarded Programs actions (v0.4.6+; triggers added in Batch 3b)
 PROGRAM_ACTIONS: frozenset[str] = frozenset(
     {
         "program.save",
         "program.list",
         "program.run",
         "program.delete",
+        "program.trigger",
     }
 )
 
@@ -56,12 +66,29 @@ PHASE2_OPERATION_ACTIONS: frozenset[str] = frozenset(
         "ui.input",
         "ui.back",
         "ui.home",
+        "ui.global_action",
         "app.launch",
         "device.wake",
+        "media.control",
+        "device.torch",
+        "device.vibrate",
+        "device.tts",
         "app.freeze",
         "app.unfreeze",
         "app.hide",
         "app.unhide",
+        "app.force_stop",
+        "app.install",
+        "app.uninstall",
+        "app.clear_cache",
+        "file.list",
+        "file.read",
+        "file.write",
+        "file.delete",
+        "notifications.act",
+        "settings.set",
+        "appops.set",
+        "app.permission_set",
     }
 )
 
@@ -84,6 +111,24 @@ VIRTUAL_DISPLAY_ACTIONS: frozenset[str] = frozenset(
     }
 )
 
+# Batch 4 high-risk actions (independent local manual switch + per-call confirmation; opt-in)
+HIGH_RISK_ACTIONS: frozenset[str] = frozenset(
+    {
+        "shell.exec",
+        "data.sms_list",
+        "data.contacts",
+        "data.calendar",
+        "telephony.call",
+        "telephony.sms_send",
+        "device.camera_capture",
+        "device.mic_record",
+        "clipboard.get",
+        "clipboard.set",
+        "device.lock",
+        "device.wipe",
+    }
+)
+
 # Known mutating/operation actions explicitly blocked in Phase 1
 KNOWN_PHASE2_OPERATION_ACTIONS: frozenset[str] = frozenset(
     {
@@ -95,15 +140,26 @@ KNOWN_PHASE2_OPERATION_ACTIONS: frozenset[str] = frozenset(
         "ui.scroll",
         "ui.back",
         "ui.home",
+        "ui.global_action",
         "message.send",
         "file.delete",
         "file.write",
         "app.install",
         "app.uninstall",
+        "app.force_stop",
+        "app.clear_cache",
         "app.launch",
         "device.wake",
+        "media.control",
+        "device.torch",
+        "device.vibrate",
+        "device.tts",
         "app.stop",
         "settings.modify",
+        "settings.set",
+        "notifications.act",
+        "appops.set",
+        "app.permission_set",
         "shell.exec",
     }
 )
@@ -174,8 +230,9 @@ def evaluate_action(
     allow_handoff: bool = False,
     allow_operations: bool = False,
     allow_virtual_display: bool = False,
+    allow_high_risk: bool = False,
 ) -> ActionPolicyDecision:
-    """Evaluate action policy; optionally allows Guarded Programs, Handoff, Phase 2 operations, and Virtual Display actions."""
+    """Evaluate action policy; optionally allows Guarded Programs, Handoff, Phase 2 operations, Virtual Display, and Batch 4 high-risk actions."""
     if allow_program and isinstance(action, str) and action in PROGRAM_ACTIONS:
         return ActionPolicyDecision(action=action, requires_approval=False)
     if allow_handoff and isinstance(action, str) and action in HANDOFF_ACTIONS:
@@ -184,4 +241,6 @@ def evaluate_action(
         return ActionPolicyDecision(action=action, requires_approval=False)
     if allow_virtual_display and isinstance(action, str) and action in VIRTUAL_DISPLAY_ACTIONS:
         return ActionPolicyDecision(action=action, requires_approval=False)
+    if allow_high_risk and isinstance(action, str) and action in HIGH_RISK_ACTIONS:
+        return ActionPolicyDecision(action=action, requires_approval=True)
     return evaluate_phase1_action(action)

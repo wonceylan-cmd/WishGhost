@@ -734,6 +734,36 @@ internal class MuseShizukuServiceCore(
         )
     }
 
+    fun forceStopPackage(packageName: String?): String =
+        backend.forceStopPackage(packageName.orEmpty())
+
+    fun installApkFromPath(apkPath: String?, expectedPackageName: String?): String =
+        backend.installApkFromPath(apkPath.orEmpty(), expectedPackageName.orEmpty())
+
+    fun uninstallPackage(packageName: String?): String =
+        backend.uninstallPackage(packageName.orEmpty())
+
+    fun clearPackageCache(packageName: String?): String =
+        backend.clearPackageCache(packageName.orEmpty())
+
+    fun executeWhitelistedFileOp(requestJson: String?): String =
+        backend.executeWhitelistedFileOp(requestJson.orEmpty())
+
+    fun executeSystemSettingOp(requestJson: String?): String =
+        backend.executeSystemSettingOp(requestJson.orEmpty())
+
+    fun executePermissionOp(requestJson: String?): String =
+        backend.executePermissionOp(requestJson.orEmpty())
+
+    fun executeDiagnosticQuery(requestJson: String?): String =
+        backend.executeDiagnosticQuery(requestJson.orEmpty())
+
+    fun executeReadonlyShellTemplate(requestJson: String?): String =
+        backend.executeReadonlyShellTemplate(requestJson.orEmpty())
+
+    fun executeShellCommand(requestJson: String?): String =
+        backend.executeShellCommand(requestJson.orEmpty())
+
     internal fun wakeUpDeviceInternal(
         reason: String?,
         method: String?,

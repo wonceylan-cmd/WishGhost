@@ -23,6 +23,7 @@ import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.FocusedInputMetadata
 import io.github.wonceylan.wishghost.service.MainDisplayOverlayBounceOutcome
 import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
+import io.github.wonceylan.wishghost.service.TreeStageTimings
 import io.github.wonceylan.wishghost.service.UiBounds
 import io.github.wonceylan.wishghost.service.UiNodeSnapshot
 import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
@@ -329,6 +330,11 @@ internal fun VirtualDisplayActionHandlers.handleCapture(params: JsonObject): Act
 
 internal fun VirtualDisplayActionHandlers.handleTree(params: JsonObject): ActionExecutionOutcome {
     val action = "display.tree"
+    val treeStartedNs = System.nanoTime()
+    fun elapsedSinceStartMs(): Long = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+        (System.nanoTime() - treeStartedNs).coerceAtLeast(0L),
+    )
+
     val displayId = parseRequiredVirtualDisplayId(action, params)
         ?: return invalidDisplayIdOutcome(action, params)
 
@@ -364,99 +370,152 @@ internal fun VirtualDisplayActionHandlers.handleTree(params: JsonObject): Action
     } else {
         null
     }
+    val captureStartNs = System.nanoTime()
     val captureResult = if (reusedExpectTree != null) {
-        UiTreeCaptureResult.Success(reusedExpectTree)
+        UiTreeCaptureResult.Success(
+            payload = reusedExpectTree,
+            stageTimings = TreeStageTimings(reusedExpectTree = true),
+        )
     } else {
         displayTreeProvider(displayId, safeMax)
+    }
+    val captureWallMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+        (System.nanoTime() - captureStartNs).coerceAtLeast(0L),
+    )
+
+    val baseTimings = when (captureResult) {
+        is UiTreeCaptureResult.Success -> captureResult.stageTimings
+            ?: TreeStageTimings(nodeTraverseMs = captureWallMs, reusedExpectTree = reusedExpectTree != null)
+        is UiTreeCaptureResult.Blocked -> captureResult.stageTimings
+            ?: TreeStageTimings(nodeTraverseMs = captureWallMs)
     }
 
     var effectiveCaptureResult = captureResult
     var fallbackFailureInfo: UiAutomationTreeFallbackResult? = null
     var fallbackFailureReason: String? = null
     var fallbackFailureCode: String? = null
+    var fallbackAttemptedFlag = false
+    var fallbackMs = 0L
 
     if (effectiveCaptureResult is UiTreeCaptureResult.Blocked &&
         isNoAccessibilityWindowBlocked(effectiveCaptureResult)
     ) {
-        when (
-            val fbRes = runCatching {
-                shizukuOps.dumpDisplayTreeViaUiAutomation(
-                    displayId = displayId,
-                    maxNodes = safeMax,
-                    timeoutMs = UiAutomationTreeFallbackCore.DEFAULT_TIMEOUT_MS,
-                )
-            }.getOrElse { err ->
-                ShizukuOperationResult.Failure(
-                    code = ErrorCodes.ERR_ACTION_FAILED,
-                    message = "UiAutomation 兜底异常：${err.javaClass.simpleName}",
-                    status = io.github.wonceylan.wishghost.shizuku.ShizukuStatus.READY,
-                )
+        val elapsedBeforeFallbackMs = elapsedSinceStartMs()
+        val remainingForFallbackMs = (DISPLAY_TREE_FALLBACK_BUDGET_MS - elapsedBeforeFallbackMs)
+        if (remainingForFallbackMs >= DISPLAY_TREE_MIN_FALLBACK_BUDGET_MS) {
+            fallbackAttemptedFlag = true
+            val fallbackTimeoutMs = if (elapsedBeforeFallbackMs < 250L) {
+                UiAutomationTreeFallbackCore.DEFAULT_TIMEOUT_MS
+            } else {
+                remainingForFallbackMs
+                    .coerceIn(
+                        UiAutomationTreeFallbackCore.MIN_TIMEOUT_MS.toLong(),
+                        DISPLAY_TREE_FALLBACK_MAX_MS,
+                    )
+                    .toInt()
             }
-        ) {
-            is ShizukuOperationResult.Success -> {
-                val fb = fbRes.value
-                val fbPayload = fb.payload
-                if (fb.ok && fbPayload != null &&
-                    (fb.displayId != displayId || fb.displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID)
-                ) {
-                    val mismatchMsg = "UiAutomation 兜底返回的 displayId=${fb.displayId} 与目标 displayId=$displayId 不一致，已拒绝"
-                    fallbackFailureInfo = fb.copy(
-                        ok = false,
-                        errorCode = ErrorCodes.ERR_ACTION_FAILED,
-                        errorMessage = mismatchMsg,
-                        diagnostic = "display_id_mismatch(expected=$displayId,actual=${fb.displayId})",
-                    )
-                    fallbackFailureCode = ErrorCodes.ERR_ACTION_FAILED
-                    fallbackFailureReason = mismatchMsg
-                } else if (fb.ok && fbPayload != null) {
-                    val sanitized = UiTreeExtractor.validateAndSanitizeFallbackPayload(
-                        payload = fbPayload,
-                        isPaused = isPausedProvider(),
+            val fbStartNs = System.nanoTime()
+            when (
+                val fbRes = runCatching {
+                    shizukuOps.dumpDisplayTreeViaUiAutomation(
+                        displayId = displayId,
                         maxNodes = safeMax,
-                        source = UiAutomationTreeFallbackResult.SOURCE_UIAUTOMATION_FALLBACK,
+                        timeoutMs = fallbackTimeoutMs,
                     )
-                    effectiveCaptureResult = sanitized
-                    if (sanitized is UiTreeCaptureResult.Blocked) {
+                }.getOrElse { err ->
+                    ShizukuOperationResult.Failure(
+                        code = ErrorCodes.ERR_ACTION_FAILED,
+                        message = "UiAutomation 兜底异常：${err.javaClass.simpleName}",
+                        status = io.github.wonceylan.wishghost.shizuku.ShizukuStatus.READY,
+                    )
+                }
+            ) {
+                is ShizukuOperationResult.Success -> {
+                    val fb = fbRes.value
+                    val fbPayload = fb.payload
+                    if (fb.ok && fbPayload != null &&
+                        (fb.displayId != displayId || fb.displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID)
+                    ) {
+                        val mismatchMsg = "UiAutomation 兜底返回的 displayId=${fb.displayId} 与目标 displayId=$displayId 不一致，已拒绝"
                         fallbackFailureInfo = fb.copy(
                             ok = false,
-                            errorCode = sanitized.errorCode,
-                            errorMessage = sanitized.message,
+                            errorCode = ErrorCodes.ERR_ACTION_FAILED,
+                            errorMessage = mismatchMsg,
+                            diagnostic = "display_id_mismatch(expected=$displayId,actual=${fb.displayId})",
                         )
+                        fallbackFailureCode = ErrorCodes.ERR_ACTION_FAILED
+                        fallbackFailureReason = mismatchMsg
+                    } else if (fb.ok && fbPayload != null) {
+                        val sanitized = UiTreeExtractor.validateAndSanitizeFallbackPayload(
+                            payload = fbPayload,
+                            isPaused = isPausedProvider(),
+                            maxNodes = safeMax,
+                            source = UiAutomationTreeFallbackResult.SOURCE_UIAUTOMATION_FALLBACK,
+                        )
+                        effectiveCaptureResult = sanitized
+                        if (sanitized is UiTreeCaptureResult.Blocked) {
+                            fallbackFailureInfo = fb.copy(
+                                ok = false,
+                                errorCode = sanitized.errorCode,
+                                errorMessage = sanitized.message,
+                            )
+                        }
+                    } else {
+                        fallbackFailureInfo = fb
+                        val fbCode = fb.errorCode
+                        if (fbCode != null && isSecurityBlockedErrorCode(fbCode)) {
+                            effectiveCaptureResult = UiTreeCaptureResult.Blocked(
+                                errorCode = fbCode,
+                                message = fb.errorMessage ?: "UiAutomation 兜底命中安全边界限制",
+                            )
+                        } else {
+                            fallbackFailureCode = fbCode ?: ErrorCodes.ERR_ACTION_FAILED
+                            fallbackFailureReason = fb.errorMessage ?: fb.diagnostic ?: "uiautomation_fallback_failed"
+                        }
                     }
-                } else {
-                    fallbackFailureInfo = fb
-                    val fbCode = fb.errorCode
-                    if (fbCode != null && isSecurityBlockedErrorCode(fbCode)) {
+                }
+                is ShizukuOperationResult.Failure -> {
+                    if (isSecurityBlockedErrorCode(fbRes.code)) {
                         effectiveCaptureResult = UiTreeCaptureResult.Blocked(
-                            errorCode = fbCode,
-                            message = fb.errorMessage ?: "UiAutomation 兜底命中安全边界限制",
+                            errorCode = fbRes.code,
+                            message = fbRes.message,
                         )
                     } else {
-                        fallbackFailureCode = fbCode ?: ErrorCodes.ERR_ACTION_FAILED
-                        fallbackFailureReason = fb.errorMessage ?: fb.diagnostic ?: "uiautomation_fallback_failed"
+                        fallbackFailureCode = fbRes.code
+                        fallbackFailureReason = fbRes.message
                     }
                 }
             }
-            is ShizukuOperationResult.Failure -> {
-                if (isSecurityBlockedErrorCode(fbRes.code)) {
-                    effectiveCaptureResult = UiTreeCaptureResult.Blocked(
-                        errorCode = fbRes.code,
-                        message = fbRes.message,
-                    )
-                } else {
-                    fallbackFailureCode = fbRes.code
-                    fallbackFailureReason = fbRes.message
-                }
-            }
+            fallbackMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                (System.nanoTime() - fbStartNs).coerceAtLeast(0L),
+            )
+        } else {
+            fallbackFailureCode = ErrorCodes.ERR_RELAY_TIMEOUT
+            fallbackFailureReason = "budget_exhausted_before_fallback(${elapsedBeforeFallbackMs}ms)"
         }
     }
 
     return when (val finalCapture = effectiveCaptureResult) {
         is UiTreeCaptureResult.Blocked -> {
             val isSecurityBlocked = isSecurityBlockedErrorCode(finalCapture.errorCode)
-            val fallbackAttempted = fallbackFailureInfo != null || fallbackFailureReason != null
+            val fallbackAttempted = fallbackAttemptedFlag || fallbackFailureInfo != null || fallbackFailureReason != null
+            val finalTimings = baseTimings.copy(
+                fallbackMs = fallbackMs,
+                fallbackAttempted = fallbackAttempted,
+                totalExecMs = elapsedSinceStartMs(),
+            )
+            logTreeStageTimings(
+                displayId = displayId,
+                ok = false,
+                pkg = trackedWindow?.first,
+                nodes = 0,
+                degraded = false,
+                timings = finalTimings,
+                extra = "code=${finalCapture.errorCode}",
+            )
             val data = buildJsonObject {
                 put("display_id", displayId)
+                put("timing_ms", json.encodeToJsonElement(finalTimings))
                 if (isSecurityBlocked) {
                     put("blocked", true)
                     put("fused", finalCapture.errorCode == ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED)
@@ -490,7 +549,7 @@ internal fun VirtualDisplayActionHandlers.handleTree(params: JsonObject): Action
                 code = finalCapture.errorCode,
                 message = finalMessage,
                 data = data,
-                auditSummary = "display.tree 拦截：${finalCapture.errorCode} (display_id=$displayId$fallbackAuditSuffix)",
+                auditSummary = "display.tree 拦截：${finalCapture.errorCode} (display_id=$displayId$fallbackAuditSuffix, ${finalTimings.toCompactAuditString()})",
             )
         }
         is UiTreeCaptureResult.Success -> {
@@ -501,23 +560,119 @@ internal fun VirtualDisplayActionHandlers.handleTree(params: JsonObject): Action
                 diffRequested = diffParams.diffRequested,
             )
             val payload = queryResult.payload
-            val ocrAugment = OcrCoordinator.runTreeFallbackIfNeeded(
-                nodes = payload.nodes,
-                forceOcr = forceOcr,
-                ocrEngine = ocrEngine,
-                frameProvider = { acquireVirtualDisplayFrameForOcr(displayId) },
+            val elapsedBeforeOcrMs = elapsedSinceStartMs()
+            val ocrStartNs = System.nanoTime()
+            var ocrStatus: String? = null
+            var ocrTimedOut = false
+            val ocrAugment = if (!forceOcr &&
+                (payload.degraded == true || elapsedBeforeOcrMs >= DISPLAY_TREE_OCR_SKIP_BUDGET_MS)
+            ) {
+                ocrStatus = if (payload.degraded == true) "skipped_degraded" else "skipped_budget"
+                OcrCoordinator.TreeOcrAugmentResult(triggered = false)
+            } else {
+                val remainingOcrMs = (DISPLAY_TREE_TOTAL_BUDGET_MS - elapsedBeforeOcrMs)
+                    .coerceIn(0L, if (forceOcr) DISPLAY_TREE_FORCE_OCR_MAX_MS else DISPLAY_TREE_AUTO_OCR_MAX_MS)
+                if (remainingOcrMs < DISPLAY_TREE_MIN_OCR_BUDGET_MS && !forceOcr) {
+                    ocrStatus = "skipped_budget"
+                    OcrCoordinator.TreeOcrAugmentResult(triggered = false)
+                } else {
+                    val effectiveOcrBudgetMs = remainingOcrMs.coerceAtLeast(DISPLAY_TREE_MIN_OCR_BUDGET_MS)
+                    val boundedRes = runOcrBounded(effectiveOcrBudgetMs) {
+                        OcrCoordinator.runTreeFallbackIfNeeded(
+                            nodes = payload.nodes,
+                            forceOcr = forceOcr,
+                            ocrEngine = ocrEngine,
+                            frameProvider = { acquireVirtualDisplayFrameForOcr(displayId) },
+                        )
+                    }
+                    if (boundedRes == null) {
+                        ocrTimedOut = true
+                        ocrStatus = "timeout"
+                        OcrCoordinator.TreeOcrAugmentResult(
+                            triggered = true,
+                            triggerReason = if (forceOcr) "force_ocr" else "sparse_tree",
+                            engineName = ocrEngine?.engineName,
+                            errorMessage = "端侧 OCR 超出预算（${effectiveOcrBudgetMs}ms），已降级返回界面树",
+                        )
+                    } else {
+                        ocrStatus = if (boundedRes.triggered) {
+                            if (boundedRes.errorMessage != null) "failed" else "ok"
+                        } else {
+                            "not_needed"
+                        }
+                        boundedRes
+                    }
+                }
+            }
+            val ocrMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                (System.nanoTime() - ocrStartNs).coerceAtLeast(0L),
+            )
+
+            val effectiveQueryResult = if (ocrTimedOut && payload.degraded != true) {
+                queryResult.copy(
+                    payload = payload.copy(
+                        degraded = true,
+                        degradeReason = payload.degradeReason ?: "ocr_timeout",
+                    ),
+                )
+            } else {
+                queryResult
+            }
+            val effectivePayload = effectiveQueryResult.payload
+
+            val serStartNs = System.nanoTime()
+            val provisionalTimings = baseTimings.copy(
+                fallbackMs = fallbackMs,
+                fallbackAttempted = fallbackAttemptedFlag,
+                ocrMs = ocrMs,
+                ocrStatus = ocrStatus,
+                totalExecMs = elapsedSinceStartMs(),
             )
             val data = UiTreeResponseBuilder.buildNegotiatedResponseData(
-                result = queryResult,
+                result = effectiveQueryResult,
                 ocrAugment = ocrAugment,
                 acceptGzip = acceptGzip,
                 displayId = displayId,
+                stageTimings = provisionalTimings,
             )
-            val totalRedacted = payload.redactedCount + ocrAugment.redactedCount
-            val sourceSuffix = payload.source?.takeIf { it.isNotBlank() }?.let { ", source=$it" } ?: ""
+            val serializeMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                (System.nanoTime() - serStartNs).coerceAtLeast(0L),
+            )
+            val rawBytes = (data["raw_bytes"] as? JsonPrimitive)?.intOrNull
+            val gzBytes = (data["compressed_bytes"] as? JsonPrimitive)?.intOrNull
+            val finalTimings = provisionalTimings.copy(
+                serializeMs = serializeMs,
+                totalExecMs = elapsedSinceStartMs(),
+                rawBytes = rawBytes,
+                compressedBytes = gzBytes,
+            )
+            val finalData = buildJsonObject {
+                data.forEach { (k, v) ->
+                    if (k != "timing_ms") put(k, v)
+                }
+                put("timing_ms", json.encodeToJsonElement(finalTimings))
+            }
+
+            logTreeStageTimings(
+                displayId = displayId,
+                ok = true,
+                pkg = effectivePayload.packageName,
+                nodes = effectivePayload.nodeCount,
+                degraded = effectivePayload.degraded == true,
+                timings = finalTimings,
+                extra = "mode=${effectiveQueryResult.diffMode},gzip=$acceptGzip",
+            )
+
+            val totalRedacted = effectivePayload.redactedCount + ocrAugment.redactedCount
+            val sourceSuffix = effectivePayload.source?.takeIf { it.isNotBlank() }?.let { ", source=$it" } ?: ""
+            val degradedSuffix = if (effectivePayload.degraded == true) {
+                ", degraded=true(${effectivePayload.degradeReason ?: "partial"})"
+            } else {
+                ""
+            }
             val encodingSuffix = if (acceptGzip) {
-                val rawB = (data["raw_bytes"] as? JsonPrimitive)?.intOrNull ?: 0
-                val gzB = (data["compressed_bytes"] as? JsonPrimitive)?.intOrNull ?: 0
+                val rawB = rawBytes ?: 0
+                val gzB = gzBytes ?: 0
                 ", encoding=gzip(raw=$rawB,gz=$gzB)"
             } else {
                 ""
@@ -525,12 +680,61 @@ internal fun VirtualDisplayActionHandlers.handleTree(params: JsonObject): Action
             ActionExecutionOutcome(
                 ok = true,
                 code = ErrorCodes.OK,
-                message = "success",
+                message = if (effectivePayload.degraded == true) "degraded_partial" else "success",
                 redactedCount = totalRedacted,
-                data = data,
-                auditSummary = "display.tree 成功：display_id=$displayId, pkg=${payload.packageName ?: "unknown"}, nodes=${payload.nodeCount}, refs=${payload.refCount}, mode=${queryResult.diffMode}, redacted=$totalRedacted$sourceSuffix${ocrAugment.auditSuffix()}$encodingSuffix",
+                data = finalData,
+                auditSummary = "display.tree 成功：display_id=$displayId, pkg=${effectivePayload.packageName ?: "unknown"}, nodes=${effectivePayload.nodeCount}, refs=${effectivePayload.refCount}, mode=${effectiveQueryResult.diffMode}, redacted=$totalRedacted$sourceSuffix$degradedSuffix${ocrAugment.auditSuffix()}$encodingSuffix, ${finalTimings.toCompactAuditString()}",
             )
         }
+    }
+}
+
+private const val DISPLAY_TREE_TOTAL_BUDGET_MS = 4_300L
+private const val DISPLAY_TREE_FALLBACK_BUDGET_MS = 3_900L
+private const val DISPLAY_TREE_FALLBACK_MAX_MS = 1_500L
+private const val DISPLAY_TREE_MIN_FALLBACK_BUDGET_MS = 400L
+private const val DISPLAY_TREE_OCR_SKIP_BUDGET_MS = 2_200L
+private const val DISPLAY_TREE_AUTO_OCR_MAX_MS = 1_600L
+private const val DISPLAY_TREE_FORCE_OCR_MAX_MS = 3_500L
+private const val DISPLAY_TREE_MIN_OCR_BUDGET_MS = 400L
+
+private val displayTreeOcrExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
+    Thread(r, "MuseDisplayTreeOcr").apply { isDaemon = true }
+}
+
+private fun runOcrBounded(
+    timeoutMs: Long,
+    block: () -> OcrCoordinator.TreeOcrAugmentResult,
+): OcrCoordinator.TreeOcrAugmentResult? {
+    val future = displayTreeOcrExecutor.submit<OcrCoordinator.TreeOcrAugmentResult>(block)
+    return try {
+        future.get(timeoutMs.coerceAtLeast(200L), java.util.concurrent.TimeUnit.MILLISECONDS)
+    } catch (_: java.util.concurrent.TimeoutException) {
+        future.cancel(true)
+        null
+    } catch (_: InterruptedException) {
+        future.cancel(true)
+        Thread.currentThread().interrupt()
+        null
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun logTreeStageTimings(
+    displayId: Int,
+    ok: Boolean,
+    pkg: String?,
+    nodes: Int,
+    degraded: Boolean,
+    timings: TreeStageTimings,
+    extra: String,
+) {
+    runCatching {
+        android.util.Log.i(
+            "MuseTreeTiming",
+            "display.tree ok=$ok display_id=$displayId pkg=${pkg ?: "unknown"} nodes=$nodes degraded=$degraded $extra ${timings.toCompactAuditString()}",
+        )
     }
 }
 

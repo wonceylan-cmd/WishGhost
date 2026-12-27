@@ -35,6 +35,51 @@ data class UiNodeSnapshot(
 )
 
 @Serializable
+data class TreeStageTimings(
+    @SerialName("upgrade_wait_ms") val upgradeWaitMs: Long = 0L,
+    @SerialName("windows_fetch_ms") val windowsFetchMs: Long = 0L,
+    @SerialName("root_fetch_ms") val rootFetchMs: Long = 0L,
+    @SerialName("node_traverse_ms") val nodeTraverseMs: Long = 0L,
+    @SerialName("fallback_ms") val fallbackMs: Long = 0L,
+    @SerialName("ocr_ms") val ocrMs: Long = 0L,
+    @SerialName("serialize_ms") val serializeMs: Long = 0L,
+    @SerialName("total_exec_ms") val totalExecMs: Long = 0L,
+    @SerialName("window_count") val windowCount: Int = 0,
+    @SerialName("windows_checked") val windowsChecked: Int = 0,
+    @SerialName("child_ipc_calls") val childIpcCalls: Int = 0,
+    @SerialName("hit_deadline") val hitDeadline: Boolean = false,
+    @SerialName("cache_before") val cacheEnabledBefore: Boolean? = null,
+    @SerialName("cache_after") val cacheEnabledAfter: Boolean? = null,
+    @SerialName("reused_expect_tree") val reusedExpectTree: Boolean = false,
+    @SerialName("fallback_attempted") val fallbackAttempted: Boolean = false,
+    @SerialName("ocr_status") val ocrStatus: String? = null,
+    @SerialName("raw_bytes") val rawBytes: Int? = null,
+    @SerialName("compressed_bytes") val compressedBytes: Int? = null,
+) {
+    fun toCompactAuditString(): String = buildString(128) {
+        append("t=[up=").append(upgradeWaitMs)
+        append(",win=").append(windowsFetchMs)
+        append(",root=").append(rootFetchMs)
+        append(",trav=").append(nodeTraverseMs)
+        if (fallbackAttempted || fallbackMs > 0L) {
+            append(",fb=").append(fallbackMs)
+        }
+        if (ocrMs > 0L || ocrStatus != null) {
+            append(",ocr=").append(ocrMs)
+            if (ocrStatus != null) append('(').append(ocrStatus).append(')')
+        }
+        append(",ser=").append(serializeMs)
+        append(",tot=").append(totalExecMs).append("ms")
+        append(",ipc=").append(childIpcCalls)
+        if (hitDeadline) append(",dl=1")
+        if (cacheEnabledBefore != null || cacheEnabledAfter != null) {
+            append(",cache=").append(cacheEnabledBefore).append("->").append(cacheEnabledAfter)
+        }
+        append(']')
+    }
+}
+
+@Serializable
 data class UiTreePayload(
     @SerialName("package_name") val packageName: String?,
     @SerialName("activity_class") val activityClassName: String?,
@@ -46,14 +91,22 @@ data class UiTreePayload(
     @SerialName("ref_count") val refCount: Int = 0,
     @SerialName("snapshot_ts_ms") val snapshotTsMs: Long = 0L,
     val source: String? = null,
+    val degraded: Boolean? = null,
+    val partial: Boolean? = null,
+    @SerialName("degrade_reason") val degradeReason: String? = null,
 )
 
 sealed class UiTreeCaptureResult {
-    data class Success(val payload: UiTreePayload) : UiTreeCaptureResult()
+    data class Success(
+        val payload: UiTreePayload,
+        val stageTimings: TreeStageTimings? = null,
+    ) : UiTreeCaptureResult()
+
     data class Blocked(
         val errorCode: String,
         val message: String,
         val noAccessibilityWindow: Boolean = false,
+        val stageTimings: TreeStageTimings? = null,
     ) : UiTreeCaptureResult()
 }
 
@@ -460,6 +513,10 @@ object UiTreeExtractor {
         activityClassName: String?,
         isPaused: Boolean = false,
         maxNodes: Int = DEFAULT_MAX_NODES,
+        deadlineNs: Long? = null,
+        checkCancelled: () -> Unit = {},
+        onNodeCollected: ((UiNodeSnapshot) -> Unit)? = null,
+        onChildIpc: (() -> Unit)? = null,
     ): UiTreeCaptureResult {
         if (isPaused) {
             return UiTreeCaptureResult.Blocked(
@@ -499,76 +556,129 @@ object UiTreeExtractor {
 
         val queue = ArrayDeque<QueueItem>()
         queue.addLast(QueueItem(node = root, parentIndex = -1, shouldRelease = false))
+        var hitDeadline = false
 
-        while (queue.isNotEmpty()) {
-            val current = queue.removeFirst()
-            try {
-                if (collected.size >= safeMax) {
+        try {
+            while (queue.isNotEmpty()) {
+                checkCancelled()
+                if (Thread.currentThread().isInterrupted) {
+                    hitDeadline = true
                     truncated = true
-                    continue
+                    break
                 }
-
-                // 防御跨窗口嵌入：若子节点本身属于黑名单包名或执行器自身包名，整棵子树跳过并记脱敏
-                if (SecurityBlacklist.isPackageBlacklisted(current.node.packageName) ||
-                    SecurityBlacklist.isSelfPackage(current.node.packageName)
-                ) {
-                    totalRedactions++
-                    continue
+                if (deadlineNs != null && System.nanoTime() >= deadlineNs) {
+                    hitDeadline = true
+                    truncated = true
+                    break
                 }
+                val current = queue.removeFirst()
+                try {
+                    if (collected.size >= safeMax) {
+                        truncated = true
+                        continue
+                    }
 
-                val textResult = SensitiveDataRedactor.redactNodeText(
-                    value = current.node.text,
-                    isPassword = current.node.isPassword,
-                    viewIdResourceName = current.node.viewIdResourceName,
-                    hintText = current.node.hintText,
-                    className = current.node.className,
-                    isEditable = current.node.isEditable,
-                )
-                val descResult = SensitiveDataRedactor.redactNodeText(
-                    value = current.node.contentDescription,
-                    isPassword = current.node.isPassword,
-                    viewIdResourceName = current.node.viewIdResourceName,
-                    hintText = current.node.hintText,
-                    className = current.node.className,
-                    isEditable = current.node.isEditable,
-                )
+                    val node = current.node
+                    val nodePkg = node.packageName
+                    // 防御跨窗口嵌入：若子节点本身属于黑名单包名或执行器自身包名，整棵子树跳过并记脱敏
+                    if (SecurityBlacklist.isPackageBlacklisted(nodePkg) ||
+                        SecurityBlacklist.isSelfPackage(nodePkg)
+                    ) {
+                        totalRedactions++
+                        continue
+                    }
 
-                val nodeRedactions = textResult.redactedCount + descResult.redactedCount
-                totalRedactions += nodeRedactions
+                    val nodeClass = node.className
+                    val nodeViewId = node.viewIdResourceName
+                    val nodeHint = node.hintText
+                    val nodeIsPassword = node.isPassword
+                    val nodeIsEditable = node.isEditable
+                    val rawText = node.text
+                    val rawDesc = node.contentDescription
 
-                val myIndex = collected.size
-                collected.add(
-                    UiNodeSnapshot(
+                    val textResult = SensitiveDataRedactor.redactNodeText(
+                        value = rawText,
+                        isPassword = nodeIsPassword,
+                        viewIdResourceName = nodeViewId,
+                        hintText = nodeHint,
+                        className = nodeClass,
+                        isEditable = nodeIsEditable,
+                    )
+                    val descResult = SensitiveDataRedactor.redactNodeText(
+                        value = rawDesc,
+                        isPassword = nodeIsPassword,
+                        viewIdResourceName = nodeViewId,
+                        hintText = nodeHint,
+                        className = nodeClass,
+                        isEditable = nodeIsEditable,
+                    )
+
+                    val nodeRedactions = textResult.redactedCount + descResult.redactedCount
+                    totalRedactions += nodeRedactions
+
+                    val myIndex = collected.size
+                    val snapshot = UiNodeSnapshot(
                         index = myIndex,
                         parentIndex = current.parentIndex,
-                        className = current.node.className,
-                        viewId = current.node.viewIdResourceName,
+                        className = nodeClass,
+                        viewId = nodeViewId,
                         text = textResult.text,
                         contentDescription = descResult.text,
-                        bounds = current.node.bounds,
-                        clickable = current.node.isClickable,
-                        editable = current.node.isEditable,
-                        password = current.node.isPassword,
+                        bounds = node.bounds,
+                        clickable = node.isClickable,
+                        editable = nodeIsEditable,
+                        password = nodeIsPassword,
                         redacted = nodeRedactions > 0,
-                        scrollable = current.node.isScrollable,
-                        focused = current.node.isFocused,
-                    ),
-                )
+                        scrollable = node.isScrollable,
+                        focused = node.isFocused,
+                    )
+                    collected.add(snapshot)
+                    onNodeCollected?.invoke(snapshot)
 
-                val childTotal = current.node.childCount
-                for (i in 0 until childTotal) {
-                    if (collected.size + queue.size >= safeMax) {
-                        truncated = true
-                        break
+                    val childTotal = node.childCount
+                    for (i in 0 until childTotal) {
+                        if (Thread.currentThread().isInterrupted ||
+                            (deadlineNs != null && System.nanoTime() >= deadlineNs)
+                        ) {
+                            hitDeadline = true
+                            truncated = true
+                            break
+                        }
+                        if (collected.size + queue.size >= safeMax) {
+                            truncated = true
+                            break
+                        }
+                        onChildIpc?.invoke()
+                        val child = node.childAt(i) ?: continue
+                        queue.addLast(QueueItem(node = child, parentIndex = myIndex, shouldRelease = true))
                     }
-                    val child = current.node.childAt(i) ?: continue
-                    queue.addLast(QueueItem(node = child, parentIndex = myIndex, shouldRelease = true))
-                }
-            } finally {
-                if (current.shouldRelease) {
-                    current.node.release()
+                } finally {
+                    if (current.shouldRelease) {
+                        current.node.release()
+                    }
                 }
             }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val remaining = queue.removeFirst()
+                if (remaining.shouldRelease) {
+                    remaining.node.release()
+                }
+            }
+        }
+
+        val hasMeaningfulNode = collected.any { node ->
+            node.clickable ||
+                node.editable ||
+                !node.text.isNullOrBlank() ||
+                !node.contentDescription.isNullOrBlank()
+        }
+        if (hitDeadline && (collected.isEmpty() || (collected.size <= 2 && !hasMeaningfulNode))) {
+            return UiTreeCaptureResult.Blocked(
+                errorCode = ErrorCodes.ERR_ACTION_FAILED,
+                message = "读取界面树超时，未获取到有效节点",
+                noAccessibilityWindow = true,
+            )
         }
 
         val pageTitle = extractPageTitle(collected)
@@ -591,9 +701,88 @@ object UiTreeExtractor {
             truncated = truncated,
             redactedCount = totalRedactions,
             nodes = collected,
+            degraded = if (hitDeadline) true else null,
+            partial = if (hitDeadline) true else null,
+            degradeReason = if (hitDeadline) "traverse_deadline_exceeded" else null,
         )
         return UiTreeCaptureResult.Success(
             UiSnapshotProcessor.annotateTree(rawPayload),
+        )
+    }
+
+    /**
+     * 当底层无障碍遍历因单个 getChild(i) Binder IPC 卡顿而被外层硬超时中断时，
+     * 使用已安全采集的部分节点构造降级部分树（复用统一敏感标题校验、脱敏与指纹标注）。
+     */
+    fun buildDegradedPartialResult(
+        collectedNodes: List<UiNodeSnapshot>,
+        packageName: String?,
+        activityClassName: String?,
+        isPaused: Boolean = false,
+        degradeReason: String = "traverse_ipc_timeout",
+        source: String? = null,
+        stageTimings: TreeStageTimings? = null,
+    ): UiTreeCaptureResult {
+        if (isPaused) {
+            return UiTreeCaptureResult.Blocked(
+                errorCode = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                message = "执行器已处于一键停用状态，拒绝读取界面树",
+                stageTimings = stageTimings,
+            )
+        }
+        when (val guard = SecurityBlacklist.evaluateWindow(packageName, activityClassName)) {
+            is WindowGuardResult.Blocked -> {
+                return UiTreeCaptureResult.Blocked(
+                    errorCode = guard.code,
+                    message = guard.reason,
+                    stageTimings = stageTimings,
+                )
+            }
+            WindowGuardResult.Allowed -> Unit
+        }
+        val hasMeaningfulNode = collectedNodes.any { node ->
+            node.clickable ||
+                node.editable ||
+                !node.text.isNullOrBlank() ||
+                !node.contentDescription.isNullOrBlank()
+        }
+        if (collectedNodes.isEmpty() || (collectedNodes.size <= 2 && !hasMeaningfulNode)) {
+            return UiTreeCaptureResult.Blocked(
+                errorCode = ErrorCodes.ERR_ACTION_FAILED,
+                message = "读取界面树超时（$degradeReason），未获取到有效节点",
+                noAccessibilityWindow = true,
+                stageTimings = stageTimings,
+            )
+        }
+        val pageTitle = extractPageTitle(collectedNodes)
+        if (!pageTitle.isNullOrBlank()) {
+            when (val titleGuard = SecurityBlacklist.evaluateWindow(packageName, activityClassName, pageTitle)) {
+                is WindowGuardResult.Blocked -> {
+                    return UiTreeCaptureResult.Blocked(
+                        errorCode = titleGuard.code,
+                        message = titleGuard.reason,
+                        stageTimings = stageTimings,
+                    )
+                }
+                WindowGuardResult.Allowed -> Unit
+            }
+        }
+        val redactedCount = collectedNodes.count { it.redacted }
+        val payload = UiTreePayload(
+            packageName = packageName,
+            activityClassName = activityClassName,
+            nodeCount = collectedNodes.size,
+            truncated = true,
+            redactedCount = redactedCount,
+            nodes = collectedNodes,
+            source = source,
+            degraded = true,
+            partial = true,
+            degradeReason = degradeReason,
+        )
+        return UiTreeCaptureResult.Success(
+            payload = UiSnapshotProcessor.annotateTree(payload),
+            stageTimings = stageTimings,
         )
     }
 
@@ -755,6 +944,9 @@ object UiTreeExtractor {
             redactedCount = totalRedacted,
             nodes = sanitizedNodes,
             source = source,
+            degraded = payload.degraded,
+            partial = payload.partial,
+            degradeReason = payload.degradeReason,
         )
         return UiTreeCaptureResult.Success(
             UiSnapshotProcessor.annotateTree(normalized),

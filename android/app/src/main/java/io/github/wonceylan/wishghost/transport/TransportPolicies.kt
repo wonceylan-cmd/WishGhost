@@ -1,5 +1,11 @@
 package io.github.wonceylan.wishghost.transport
 
+import io.github.wonceylan.wishghost.config.RelayProfileNaming
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.longOrNull
 import java.net.URI
 import java.net.URLEncoder
 import kotlin.math.min
@@ -139,5 +145,327 @@ object RelayUrlBuilder {
 
         val authority = if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host
         return "wss://$authority$normalizedPath?$finalQuery"
+    }
+}
+
+/**
+ * 纯 JVM 可测的 WebSocket 响应回传与旧连接过滤策略：
+ * - 拒绝非当前 activeSocket 投递的消息，防止残留旧连接抢占 seq/taskMutex 后丢弃回包；
+ * - 使用规范化 URL 键比对中继身份（容忍尾部斜杠、默认端口与大小写差异）；
+ * - 若任务执行期间同中继发生瞬断重连，允许经已恢复的同中继 activeSocket 回传响应，避免脑端干等 65s 超时；
+ * - 跨中继故障切换后的旧中继响应不误发给新中继，改由双中继源中继一次性续传通道回传。
+ */
+internal object RelayResponseRoutingPolicy {
+    fun normalizeRelayKey(relayUrl: String?): String {
+        val trimmed = relayUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return RelayProfileNaming.normalizeRelayUrlKey(trimmed)
+    }
+
+    fun isSameRelay(originRelayUrl: String?, activeRelayUrl: String?): Boolean {
+        val originKey = normalizeRelayKey(originRelayUrl)
+        val activeKey = normalizeRelayKey(activeRelayUrl)
+        return originKey.isNotEmpty() && originKey == activeKey
+    }
+
+    fun shouldAcceptInboundMessage(
+        isSameAsActiveSocket: Boolean,
+        isStopped: Boolean,
+        isPaused: Boolean,
+    ): Boolean = isSameAsActiveSocket && !isStopped && !isPaused
+
+    fun shouldDeliverResponseOnActiveSocket(
+        isStopped: Boolean,
+        isPaused: Boolean,
+        isSameAsActiveSocket: Boolean,
+        hasConnectedActiveSocket: Boolean,
+        originRelayUrl: String,
+        activeRelayUrl: String?,
+    ): Boolean {
+        if (isStopped || isPaused) return false
+        if (isSameAsActiveSocket) return true
+        return hasConnectedActiveSocket && isSameRelay(originRelayUrl, activeRelayUrl)
+    }
+
+    fun shouldDeliverViaOriginRelayOneShot(
+        isStopped: Boolean,
+        isPaused: Boolean,
+        originRelayUrl: String,
+        activeRelayUrl: String?,
+        hasOriginProfileConfig: Boolean,
+    ): Boolean {
+        if (isStopped || isPaused || !hasOriginProfileConfig) return false
+        val originKey = normalizeRelayKey(originRelayUrl)
+        val activeKey = normalizeRelayKey(activeRelayUrl)
+        return originKey.isNotEmpty() && activeKey.isNotEmpty() && originKey != activeKey
+    }
+}
+
+internal enum class ResponseDeliveryRoute(val wireLabel: String) {
+    SAME_SOCKET("same_socket"),
+    RECONNECTED_ACTIVE("reconnected_active"),
+    ORIGIN_RELAY_ONESHOT("origin_relay_oneshot"),
+    QUEUED_PENDING("queued_pending"),
+    EXPIRED_DROPPED("expired_dropped"),
+    SEND_FAILED("send_failed"),
+}
+
+internal data class PendingResponseItem(
+    val taskId: String,
+    val originRelayUrl: String,
+    val originRelayKey: String,
+    val rawEnvelopeJson: String,
+    val envelopeBytes: Int,
+    val enqueuedAtMs: Long,
+    val expiresAtMs: Long,
+    val attempts: Int = 0,
+    val lastAttemptAtMs: Long = 0L,
+    val inFlightSocketId: Long? = null,
+)
+
+internal data class RecentSentResponseRecord(
+    val item: PendingResponseItem,
+    val sentSocketId: Long,
+    val sentAtMs: Long,
+)
+
+internal data class ResponseEnvelopeMeta(
+    val taskId: String,
+    val expiresAtMs: Long,
+)
+
+/**
+ * 纯 JVM 可测的任务响应发件箱与半开断连重发保护器：
+ * - 响应在断连/重连中不丢弃，入队待 onOpen 立即冲刷；
+ * - 响应发出后需经过队列清空发送确认（send confirmation）；失败或写超时立即触发重连并重发；
+ * - 确认后短暂保留在 recentSent 保护窗口（4s），若该 TCP 连接在窗口内发生半开崩溃（onFailure），
+ *   自动重新提升为待重发项，彻底解决“手机端成功但半开连接吞包导致脑端 65s 超时”问题；
+ * - 双中继故障切换场景保留 originRelayKey，由源中继一次性续传通道回传并在送达后移除。
+ */
+internal class PendingResponseOutbox(
+    private val maxPending: Int = MAX_PENDING_RESPONSES,
+    private val maxAttempts: Int = MAX_SEND_ATTEMPTS,
+    private val recentSentGuardWindowMs: Long = RECENT_SENT_RESEND_WINDOW_MS,
+    private val maxRecentSent: Int = MAX_RECENT_SENT_RECORDS,
+) {
+    private val lock = Any()
+    private val pending = LinkedHashMap<String, PendingResponseItem>()
+    private val recentSent = LinkedHashMap<String, RecentSentResponseRecord>()
+
+    fun enqueue(
+        taskId: String,
+        originRelayUrl: String,
+        rawEnvelopeJson: String,
+        expiresAtMs: Long,
+        nowMs: Long,
+    ): PendingResponseItem? = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        if (nowMs >= expiresAtMs) return@synchronized null
+        val normalizedKey = RelayResponseRoutingPolicy.normalizeRelayKey(originRelayUrl)
+        val item = PendingResponseItem(
+            taskId = taskId,
+            originRelayUrl = originRelayUrl,
+            originRelayKey = normalizedKey,
+            rawEnvelopeJson = rawEnvelopeJson,
+            envelopeBytes = rawEnvelopeJson.toByteArray(Charsets.UTF_8).size,
+            enqueuedAtMs = nowMs,
+            expiresAtMs = expiresAtMs,
+        )
+        recentSent.remove(taskId)
+        pending.remove(taskId)
+        while (pending.size >= maxPending.coerceAtLeast(1)) {
+            val oldestKey = pending.keys.firstOrNull() ?: break
+            pending.remove(oldestKey)
+        }
+        pending[taskId] = item
+        item
+    }
+
+    fun getPending(taskId: String, nowMs: Long): PendingResponseItem? = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        pending[taskId]
+    }
+
+    fun markAttemptStarted(taskId: String, socketId: Long, nowMs: Long): PendingResponseItem? = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val existing = pending[taskId] ?: return@synchronized null
+        if (existing.attempts >= maxAttempts) {
+            pending.remove(taskId)
+            return@synchronized null
+        }
+        val updated = existing.copy(
+            attempts = existing.attempts + 1,
+            lastAttemptAtMs = nowMs,
+            inFlightSocketId = socketId,
+        )
+        pending[taskId] = updated
+        updated
+    }
+
+    fun markConfirmed(
+        taskId: String,
+        socketId: Long,
+        nowMs: Long,
+        keepRecentGuard: Boolean = true,
+    ): PendingResponseItem? = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val removed = pending.remove(taskId) ?: return@synchronized null
+        if (keepRecentGuard && nowMs < removed.expiresAtMs && recentSentGuardWindowMs > 0L) {
+            recentSent.remove(taskId)
+            while (recentSent.size >= maxRecentSent.coerceAtLeast(1)) {
+                val oldestKey = recentSent.keys.firstOrNull() ?: break
+                recentSent.remove(oldestKey)
+            }
+            recentSent[taskId] = RecentSentResponseRecord(
+                item = removed.copy(inFlightSocketId = null),
+                sentSocketId = socketId,
+                sentAtMs = nowMs,
+            )
+        }
+        removed
+    }
+
+    fun markAttemptFailed(taskId: String, nowMs: Long): Boolean = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val existing = pending[taskId] ?: return@synchronized false
+        if (existing.attempts >= maxAttempts || nowMs >= existing.expiresAtMs) {
+            pending.remove(taskId)
+            return@synchronized false
+        }
+        pending[taskId] = existing.copy(inFlightSocketId = null)
+        true
+    }
+
+    /**
+     * 当指定 socketId 发生断连或 onFailure 时：
+     * 1. 清除该 socketId 上在途项的 inFlightSocketId；
+     * 2. 将 4s 保护窗口内经该死亡 socketId 发出但尚未过期且未超重试上限的响应重新提升回待发队列。
+     * 返回重新入队/恢复待发的响应数量。
+     */
+    fun onSocketFailed(socketId: Long, nowMs: Long): Int = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        var restored = 0
+        for ((k, item) in pending.entries.toList()) {
+            if (item.inFlightSocketId == socketId) {
+                if (item.attempts < maxAttempts && nowMs < item.expiresAtMs) {
+                    pending[k] = item.copy(inFlightSocketId = null)
+                    restored++
+                } else {
+                    pending.remove(k)
+                }
+            }
+        }
+        val iter = recentSent.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            val rec = entry.value
+            if (rec.sentSocketId == socketId) {
+                iter.remove()
+                val withinGuard = (nowMs - rec.sentAtMs) <= recentSentGuardWindowMs
+                if (withinGuard && nowMs < rec.item.expiresAtMs && rec.item.attempts < maxAttempts) {
+                    if (!pending.containsKey(rec.item.taskId)) {
+                        while (pending.size >= maxPending.coerceAtLeast(1)) {
+                            val oldestKey = pending.keys.firstOrNull() ?: break
+                            pending.remove(oldestKey)
+                        }
+                        pending[rec.item.taskId] = rec.item.copy(inFlightSocketId = null)
+                        restored++
+                    }
+                }
+            }
+        }
+        restored
+    }
+
+    fun pollDueForRelay(relayUrl: String?, nowMs: Long): List<PendingResponseItem> = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val targetKey = RelayResponseRoutingPolicy.normalizeRelayKey(relayUrl)
+        if (targetKey.isEmpty()) return@synchronized emptyList()
+        pending.values.filter {
+            it.originRelayKey == targetKey &&
+                it.inFlightSocketId == null &&
+                it.attempts < maxAttempts
+        }
+    }
+
+    fun pollCrossRelayDue(activeRelayUrl: String?, nowMs: Long): List<PendingResponseItem> = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val activeKey = RelayResponseRoutingPolicy.normalizeRelayKey(activeRelayUrl)
+        pending.values.filter {
+            it.originRelayKey.isNotEmpty() &&
+                it.originRelayKey != activeKey &&
+                it.inFlightSocketId == null &&
+                it.attempts < maxAttempts
+        }
+    }
+
+    fun hasPendingForRelay(relayUrl: String?, nowMs: Long): Boolean = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        val targetKey = RelayResponseRoutingPolicy.normalizeRelayKey(relayUrl)
+        if (targetKey.isEmpty()) return@synchronized false
+        pending.values.any { it.originRelayKey == targetKey && it.attempts < maxAttempts }
+    }
+
+    fun pendingCount(nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        pending.size
+    }
+
+    fun recentSentCount(nowMs: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+        pruneExpiredLocked(nowMs)
+        recentSent.size
+    }
+
+    fun clearAll() = synchronized(lock) {
+        pending.clear()
+        recentSent.clear()
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val pendingIter = pending.entries.iterator()
+        while (pendingIter.hasNext()) {
+            val item = pendingIter.next().value
+            if (nowMs >= item.expiresAtMs || item.attempts >= maxAttempts && item.inFlightSocketId == null) {
+                pendingIter.remove()
+            }
+        }
+        val recentIter = recentSent.entries.iterator()
+        while (recentIter.hasNext()) {
+            val rec = recentIter.next().value
+            if (nowMs >= rec.item.expiresAtMs || (nowMs - rec.sentAtMs) > recentSentGuardWindowMs) {
+                recentIter.remove()
+            }
+        }
+    }
+
+    companion object {
+        const val MAX_PENDING_RESPONSES = 32
+        const val MAX_SEND_ATTEMPTS = 5
+        const val RECENT_SENT_RESEND_WINDOW_MS = 4_000L
+        const val MAX_RECENT_SENT_RECORDS = 8
+        const val DEFAULT_FALLBACK_TTL_MS = 60_000L
+
+        private val metaJson = Json { ignoreUnknownKeys = true }
+
+        fun extractResponseEnvelopeMeta(
+            rawEnvelopeJson: String,
+            nowMs: Long = System.currentTimeMillis(),
+        ): ResponseEnvelopeMeta {
+            val obj = runCatching { metaJson.parseToJsonElement(rawEnvelopeJson) as? JsonObject }.getOrNull()
+            val taskId = (obj?.get("task_id") as? JsonPrimitive)?.contentOrNull
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: "resp-${nowMs}"
+            val expiresAtSec = (obj?.get("expires_at") as? JsonPrimitive)?.longOrNull
+            val expiresAtMs = if (expiresAtSec != null && expiresAtSec > 0L) {
+                minOf(expiresAtSec * 1_000L, nowMs + 300_000L)
+            } else {
+                nowMs + DEFAULT_FALLBACK_TTL_MS
+            }
+            return ResponseEnvelopeMeta(
+                taskId = taskId,
+                expiresAtMs = expiresAtMs,
+            )
+        }
     }
 }

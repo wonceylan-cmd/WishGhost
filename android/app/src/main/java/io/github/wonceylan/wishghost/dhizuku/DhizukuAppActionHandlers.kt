@@ -147,6 +147,56 @@ object AppManagementGuard {
         return WindowGuardResult.Allowed
     }
 
+    /**
+     * 卸载应用专项硬拒绝护栏（app.uninstall）：
+     * 在通用护栏基础上进一步硬拒绝全部系统应用（FLAG_SYSTEM / FLAG_UPDATED_SYSTEM_APP）
+     * 与 BoundaryPolicy.protectedUninstallKeywords 命中的受保护应用，统一返回 ERR_UNINSTALL_PROTECTED_BLOCKED。
+     */
+    fun evaluateUninstallTarget(target: AppTargetMetadata): WindowGuardResult {
+        val pkg = target.packageName.trim()
+        val lowerPkg = pkg.lowercase(Locale.US)
+        val lowerLabel = target.appLabel?.trim()?.lowercase(Locale.US).orEmpty()
+
+        if (SecurityBlacklist.isSelfPackage(pkg) || lowerPkg in protectedControllerPackages) {
+            return WindowGuardResult.Blocked(
+                code = ErrorCodes.ERR_UNINSTALL_PROTECTED_BLOCKED,
+                reason = "严禁卸载 WishGhost 自身或特权桥接组件：$pkg",
+            )
+        }
+
+        val protectedHit = BoundaryPolicy.protectedUninstallKeywords.firstOrNull { kw ->
+            val lowerKw = kw.lowercase(Locale.US)
+            lowerPkg.contains(lowerKw) || (lowerLabel.isNotEmpty() && lowerLabel.contains(lowerKw))
+        }
+        if (protectedHit != null) {
+            return WindowGuardResult.Blocked(
+                code = ErrorCodes.ERR_UNINSTALL_PROTECTED_BLOCKED,
+                reason = "目标应用命中受保护应用卸载硬拒绝规则（$protectedHit）：$pkg",
+            )
+        }
+
+        if (target.isSystem ||
+            target.isPersistent ||
+            target.uid == 1000 ||
+            target.uid == 1001 ||
+            lowerPkg in criticalSystemPackages ||
+            criticalSystemPackagePrefixes.any { lowerPkg.startsWith(it) }
+        ) {
+            return WindowGuardResult.Blocked(
+                code = ErrorCodes.ERR_UNINSTALL_PROTECTED_BLOCKED,
+                reason = "严禁卸载系统应用或核心系统组件：$pkg",
+            )
+        }
+
+        return when (val base = evaluateTarget("app.uninstall", target)) {
+            is WindowGuardResult.Blocked -> WindowGuardResult.Blocked(
+                code = ErrorCodes.ERR_UNINSTALL_PROTECTED_BLOCKED,
+                reason = base.reason,
+            )
+            WindowGuardResult.Allowed -> WindowGuardResult.Allowed
+        }
+    }
+
     private fun containsSensitivePackageToken(lowerPkg: String): Boolean {
         val segments = lowerPkg.split('.', '_', '-')
         return sensitivePackageTokens.any { token ->

@@ -67,6 +67,7 @@ class FakeBrainClient:
         allow_handoff: bool = False,
         allow_operations: bool = False,
         allow_virtual_display: bool = False,
+        allow_high_risk: bool = False,
     ) -> TaskResult:
         self.submit_calls.append(
             {
@@ -78,6 +79,7 @@ class FakeBrainClient:
                 "allow_handoff": allow_handoff,
                 "allow_operations": allow_operations,
                 "allow_virtual_display": allow_virtual_display,
+                "allow_high_risk": allow_high_risk,
             }
         )
         if self.raise_on_submit is not None:
@@ -115,17 +117,31 @@ class ToolRegistrationTests(unittest.TestCase):
             "app_foreground",
             "apps_list",
             "ui_tree",
+            "ui_capture",
             "ui_tap",
             "ui_long_press",
             "ui_swipe",
             "ui_input",
             "ui_back",
             "ui_home",
+            "ui_global_action",
+            "media_control",
+            "device_torch",
+            "device_vibrate",
+            "device_tts",
             "app_launch",
             "app_freeze",
             "app_unfreeze",
             "app_hide",
             "app_unhide",
+            "app_force_stop",
+            "app_install",
+            "app_uninstall",
+            "app_clear_cache",
+            "file_list",
+            "file_read",
+            "file_write",
+            "file_delete",
             "display_create",
             "display_destroy",
             "display_tree",
@@ -135,13 +151,14 @@ class ToolRegistrationTests(unittest.TestCase):
             "program_list",
             "program_run",
             "program_delete",
+            "program_trigger",
             "events_poll",
             "appops_query",
         }
         registered = set(self.registry.names)
         self.assertTrue(requested.issubset(registered))
         self.assertEqual(len(self.registry.names), len(TOOL_DEFINITIONS))
-        self.assertEqual(len(self.registry.names), 38)
+        self.assertEqual(len(self.registry.names), 77)
 
         for name in self.registry.names:
             self.assertRegex(name, r"^[a-z0-9_]+$")
@@ -150,10 +167,12 @@ class ToolRegistrationTests(unittest.TestCase):
         registered = set(self.registry.names)
         self.assertNotIn("update_install", registered)
         self.assertNotIn("token_rotate", registered)
+        self.assertNotIn("high_risk_toggle", registered)
+        self.assertNotIn("device_wipe_arm", registered)
 
     def test_tool_schemas_and_security_descriptions(self) -> None:
         tools = self.registry.list_tools()
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(tools), 77)
         for tool in tools:
             self.assertIn("name", tool)
             self.assertIn("description", tool)
@@ -659,7 +678,7 @@ class StdioJsonRpcProtocolTests(unittest.TestCase):
 
         # 3. tools/list
         self.assertEqual(lines[2]["id"], 3)
-        self.assertEqual(len(lines[2]["result"]["tools"]), 38)
+        self.assertEqual(len(lines[2]["result"]["tools"]), 77)
 
         # 4. tools/call device_status
         self.assertEqual(lines[3]["id"], 4)
@@ -722,6 +741,299 @@ class StdioJsonRpcProtocolTests(unittest.TestCase):
         with self.assertRaises(ProtocolError) as ctx:
             registry.call("device_wake", {"method": "keycode_power"}, client)
         self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
+
+    def test_batch1_mcp_tools_mapping_image_extraction_and_validation(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        # ui_capture returns text metadata + MCP image block
+        client.next_response = {
+            "ok": True,
+            "code": "OK",
+            "message": "success",
+            "data": {
+                "display_id": 0,
+                "mime_type": "image/jpeg",
+                "encoding": "base64",
+                "width": 720,
+                "height": 1600,
+                "byte_count": 4,
+                "image_base64": "/9j/AA==",
+            },
+        }
+        cap_out = registry.call("ui_capture", {"max_width": 720, "quality": 60}, client)
+        self.assertFalse(cap_out["isError"])
+        self.assertEqual(len(cap_out["content"]), 2)
+        self.assertEqual(cap_out["content"][1]["type"], "image")
+        self.assertEqual(cap_out["content"][1]["mimeType"], "image/jpeg")
+        self.assertEqual(cap_out["content"][1]["data"], "/9j/AA==")
+        self.assertEqual(client.submit_calls[0]["action"], "ui.capture")
+        self.assertEqual(client.submit_calls[0]["params"], {"max_width": 720, "quality": 60})
+        self.assertFalse(client.submit_calls[0]["allow_operations"])
+
+        client.next_response = {"ok": True, "code": "OK", "message": "success", "data": {}}
+        registry.call("ui_global_action", {"action": "quick_settings"}, client)
+        registry.call("media_control", {"command": "play_pause", "package_name": "com.example.music"}, client)
+        registry.call("device_torch", {"enabled": True}, client)
+        registry.call("device_vibrate", {"duration_ms": 500, "amplitude": 128}, client)
+        registry.call("device_tts", {"text": "测试朗读", "language": "zh-CN", "speech_rate": 1.1, "pitch": 1.0}, client)
+
+        self.assertEqual(client.submit_calls[1]["action"], "ui.global_action")
+        self.assertEqual(client.submit_calls[1]["params"], {"action": "quick_settings"})
+        self.assertTrue(client.submit_calls[1]["allow_operations"])
+
+        self.assertEqual(client.submit_calls[2]["action"], "media.control")
+        self.assertEqual(
+            client.submit_calls[2]["params"],
+            {"command": "play_pause", "package_name": "com.example.music"},
+        )
+        self.assertTrue(client.submit_calls[2]["allow_operations"])
+
+        self.assertEqual(client.submit_calls[3]["action"], "device.torch")
+        self.assertEqual(client.submit_calls[3]["params"], {"enabled": True})
+        self.assertTrue(client.submit_calls[3]["allow_operations"])
+
+        self.assertEqual(client.submit_calls[4]["action"], "device.vibrate")
+        self.assertEqual(client.submit_calls[4]["params"], {"duration_ms": 500, "amplitude": 128})
+        self.assertTrue(client.submit_calls[4]["allow_operations"])
+
+        self.assertEqual(client.submit_calls[5]["action"], "device.tts")
+        self.assertEqual(
+            client.submit_calls[5]["params"],
+            {"text": "测试朗读", "language": "zh-CN", "speech_rate": 1.1, "pitch": 1.0},
+        )
+        self.assertTrue(client.submit_calls[5]["allow_operations"])
+
+        # Strict validation errors
+        for tool_name, bad_args in (
+            ("ui_capture", {"quality": 101}),
+            ("ui_global_action", {"action": "unknown"}),
+            ("media_control", {"command": "fast_forward"}),
+            ("device_torch", {"enabled": "true"}),
+            ("device_vibrate", {"duration_ms": 5001}),
+            ("device_tts", {"text": ""}),
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                registry.call(tool_name, bad_args, client)
+            self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS, f"Expected ERR_INVALID_PARAMS for {tool_name}")
+
+    def test_batch2_mcp_tools_mapping_and_strict_validation(self) -> None:
+        import base64
+        import hashlib
+
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        sample = b"hello-wishghost-batch2"
+        sample_b64 = base64.b64encode(sample).decode("ascii")
+        sample_sha = hashlib.sha256(sample).hexdigest()
+
+        registry.call("app_force_stop", {"package_name": "com.example.demo"}, client)
+        registry.call(
+            "app_install",
+            {
+                "apk_path": "/sdcard/Download/demo.apk",
+                "expected_package_name": "com.example.demo",
+                "expected_sha256": sample_sha,
+                "channel": "auto",
+            },
+            client,
+        )
+        registry.call("app_uninstall", {"package_name": "com.example.demo", "channel": "dhizuku"}, client)
+        registry.call("app_clear_cache", {"package_name": "com.example.demo"}, client)
+        registry.call("file_list", {"path": "/sdcard/Download", "limit": 50}, client)
+        registry.call("file_read", {"path": "/sdcard/Download/a.txt", "offset": 0, "length": 4096}, client)
+        registry.call(
+            "file_write",
+            {
+                "path": "/sdcard/Download/out.txt",
+                "data_base64": sample_b64,
+                "total_size": len(sample),
+                "sha256": sample_sha,
+                "final": True,
+            },
+            client,
+        )
+        registry.call("file_delete", {"path": "/sdcard/Download/out.txt"}, client)
+
+        expected_actions = [
+            "app.force_stop",
+            "app.install",
+            "app.uninstall",
+            "app.clear_cache",
+            "file.list",
+            "file.read",
+            "file.write",
+            "file.delete",
+        ]
+        self.assertEqual([c["action"] for c in client.submit_calls], expected_actions)
+        self.assertTrue(all(c["allow_operations"] for c in client.submit_calls))
+
+        # Strict validation: remote APK bytes/URL rejected, traversal rejected, chunk cap enforced, clear_data rejected
+        for tool_name, bad_args in (
+            ("app_install", {"apk_path": "/sdcard/Download/a.apk", "apk_base64": "AAAA"}),
+            ("app_install", {"apk_path": "/sdcard/Download/../a.apk"}),
+            ("app_clear_cache", {"package_name": "com.example.demo", "clear_data": True}),
+            ("file_list", {"path": "/sdcard/Download/../etc"}),
+            ("file_read", {"path": "/sdcard/Download/a.bin", "length": 122881}),
+            ("file_write", {"path": "/sdcard/Download/a.bin", "data_base64": sample_b64, "final": True}),
+            ("file_delete", {"path": "relative.txt"}),
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                registry.call(tool_name, bad_args, client)
+            self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS, f"Expected ERR_INVALID_PARAMS for {tool_name}")
+
+    def test_batch3a_mcp_tools_mapping_and_strict_validation(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        registry.call("notifications_list", {"limit": 20, "include_ongoing": False}, client)
+        registry.call("notifications_act", {"key": "k1", "action": "reply", "reply_text": "收到"}, client)
+        registry.call(
+            "app_launch",
+            {"package_name": "com.example.app", "uri": "https://example.com/a", "extras": {"ref": "home"}},
+            client,
+        )
+        registry.call("settings_get", {"key": "brightness"}, client)
+        registry.call("settings_set", {"key": "airplane_mode", "value": False}, client)
+        registry.call(
+            "appops_set",
+            {"package_name": "com.example.app", "op": "READ_CLIPBOARD", "mode": "ignore"},
+            client,
+        )
+        registry.call(
+            "app_permission_set",
+            {"package_name": "com.example.app", "permission": "android.permission.CAMERA", "state": "revoke"},
+            client,
+        )
+        registry.call("device_storage", {}, client)
+        registry.call("apps_usage", {"hours": 24, "top_n": 10}, client)
+        registry.call("device_processes", {"limit": 50, "sort_by": "rss"}, client)
+        registry.call("device_wifi", {"include_scan": True, "limit": 20}, client)
+        registry.call("device_location", {"provider": "auto"}, client)
+        registry.call("shell_readonly", {"template": "getprop", "key": "ro.product.model"}, client)
+
+        expected_actions = [
+            "notifications.list",
+            "notifications.act",
+            "app.launch",
+            "settings.get",
+            "settings.set",
+            "appops.set",
+            "app.permission_set",
+            "device.storage",
+            "apps.usage",
+            "device.processes",
+            "device.wifi",
+            "device.location",
+            "shell.readonly",
+        ]
+        self.assertEqual([c["action"] for c in client.submit_calls], expected_actions)
+
+        # Strict validation errors (injection, raw command, sensitive extras, missing reply)
+        for tool_name, bad_args in (
+            ("notifications_act", {"key": "k1", "action": "reply"}),
+            ("app_launch", {"uri": "file:///etc/passwd"}),
+            ("app_launch", {"package_name": "com.example.app", "extras": {"password": "123"}}),
+            ("settings_set", {"key": "unknown_key", "value": True}),
+            ("appops_set", {"package_name": "com.example.app", "op": "CAMERA", "mode": "invalid"}),
+            ("app_permission_set", {"package_name": "com.example.app", "permission": "CAMERA", "state": "grant"}),
+            ("shell_readonly", {"template": "getprop", "command": "id"}),
+            ("shell_readonly", {"template": "ping", "host": "1.1.1.1;id"}),
+            ("shell_readonly", {"template": "dumpsys_service", "service": "clipboard"}),
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                registry.call(tool_name, bad_args, client)
+            self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS, f"Expected ERR_INVALID_PARAMS for {tool_name}")
+
+    def test_batch3b_program_trigger_mcp_tool(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        registry.call(
+            "program_trigger",
+            {
+                "op": "bind",
+                "program_name": "morning_routine",
+                "type": "schedule",
+                "config": {"mode": "daily", "hour": 8, "minute": 30},
+            },
+            client,
+        )
+        registry.call("program_trigger", {"op": "list", "program_name": "morning_routine"}, client)
+        registry.call("program_trigger", {"op": "enable", "trigger_id": "trg_1"}, client)
+        registry.call("program_trigger", {"op": "disable", "trigger_id": "trg_1"}, client)
+        registry.call("program_trigger", {"op": "delete", "trigger_id": "trg_1"}, client)
+
+        self.assertEqual([c["action"] for c in client.submit_calls], ["program.trigger"] * 5)
+        self.assertTrue(all(c["allow_program"] for c in client.submit_calls))
+        self.assertEqual(client.submit_calls[0]["params"]["op"], "bind")
+        self.assertEqual(client.submit_calls[0]["params"]["type"], "schedule")
+        self.assertNotIn("enabled", client.submit_calls[0]["params"])
+
+        for bad_args in (
+            {"op": "bind", "program_name": "p", "type": "schedule", "config": {"mode": "hourly"}},
+            {"op": "bind", "program_name": "p", "type": "notification", "config": {"package_name": "com.example.app", "keywords": []}},
+            {"op": "enable"},
+            {"op": "invalid_op"},
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                registry.call("program_trigger", bad_args, client)
+            self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS)
+
+    def test_batch4_high_risk_mcp_tools_mapping_and_guardrails(self) -> None:
+        client = FakeBrainClient()
+        registry = ToolRegistry()
+
+        registry.call("shell_exec", {"command": "id", "timeout_ms": 5000}, client)
+        registry.call("data_sms_list", {"box": "inbox", "limit": 10}, client)
+        registry.call("data_contacts", {"query": "Bob", "limit": 10}, client)
+        registry.call("data_calendar", {"start_ms": 1000, "end_ms": 2000}, client)
+        registry.call("telephony_call", {"phone_number": "13800138000"}, client)
+        registry.call("telephony_sms_send", {"phone_number": "13800138000", "message": "hello"}, client)
+        registry.call("device_camera_capture", {"facing": "back", "max_width": 720, "quality": 70}, client)
+        registry.call("device_mic_record", {"duration_sec": 15, "format": "m4a"}, client)
+        registry.call("clipboard_get", {}, client)
+        registry.call("clipboard_set", {"text": "copied", "sensitive": True}, client)
+        registry.call("device_lock", {}, client)
+        registry.call("device_wipe", {"reason": "test", "wipe_external_storage": False}, client)
+
+        self.assertEqual(
+            [c["action"] for c in client.submit_calls],
+            [
+                "shell.exec",
+                "data.sms_list",
+                "data.contacts",
+                "data.calendar",
+                "telephony.call",
+                "telephony.sms_send",
+                "device.camera_capture",
+                "device.mic_record",
+                "clipboard.get",
+                "clipboard.set",
+                "device.lock",
+                "device.wipe",
+            ],
+        )
+        self.assertTrue(all(c["allow_high_risk"] for c in client.submit_calls))
+
+        # Emergency number blocked at MCP layer too
+        with self.assertRaises(ProtocolError) as em_ctx:
+            registry.call("telephony_call", {"phone_number": "110"}, client)
+        self.assertEqual(em_ctx.exception.code, "ERR_EMERGENCY_CALL_BLOCKED")
+
+        # Parameter bounds and forbidden wipe bypass fields rejected
+        for tool_name, bad_args in (
+            ("shell_exec", {"command": "a" * 2049}),
+            ("data_sms_list", {"limit": 51}),
+            ("device_mic_record", {"duration_sec": 61}),
+            ("clipboard_set", {"text": "x" * 4097}),
+            ("device_wipe", {"auto_arm": True}),
+            ("device_wipe", {"passphrase": "123456"}),
+        ):
+            with self.assertRaises(ProtocolError) as ctx:
+                registry.call(tool_name, bad_args, client)
+            self.assertEqual(ctx.exception.code, ERR_INVALID_PARAMS, f"Expected ERR_INVALID_PARAMS for {tool_name}")
 
 
 if __name__ == "__main__":

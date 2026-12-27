@@ -296,6 +296,7 @@ object UiTreePruner {
         diffItemLimit: Int? = null,
         textMaxLen: Int? = null,
         compressionTruncated: Boolean = false,
+        stageTimings: TreeStageTimings? = null,
     ): JsonObject {
         val payload = result.payload
         val totalRedacted = payload.redactedCount + ocrAugment.redactedCount
@@ -309,6 +310,12 @@ object UiTreePruner {
             payload.packageName?.takeIf { it.isNotBlank() }?.let { put("package_name", it) }
             payload.activityClassName?.takeIf { it.isNotBlank() }?.let { put("activity_class", it) }
             payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
+            if (payload.degraded == true) put("degraded", true)
+            if (payload.partial == true) put("partial", true)
+            payload.degradeReason?.takeIf { it.isNotBlank() }?.let { put("degrade_reason", it) }
+            if (stageTimings != null) {
+                put("timing_ms", json.encodeToJsonElement(stageTimings))
+            }
 
             val effectiveNodes: List<UiNodeSnapshot>? = when (result.diffMode) {
                 UiSnapshotRegistry.DIFF_MODE_FULL -> {

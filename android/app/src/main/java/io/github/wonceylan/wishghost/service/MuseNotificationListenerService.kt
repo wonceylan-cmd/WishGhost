@@ -22,12 +22,24 @@ class MuseNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         val store = getOrCreateConfigStore()
+        val isPaused = store.isPaused()
+        val hasConfig = runCatching { store.load() != null }.getOrDefault(false)
         ExecutorRuntimeState.hydrateFromStorage(
-            paused = store.isPaused(),
-            followSleeping = store.isFollowSleeping(),
+            paused = isPaused,
+            followSleeping = if (hasConfig && !isPaused) false else store.isFollowSleeping(),
             lastMuseSeenMs = store.getLastMuseSeenMs(),
         )
         ExecutorRuntimeState.registerNotificationListenerService(this)
+        if (ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = hasConfig,
+                isPaused = isPaused,
+                isServiceRunning = ExecutorRuntimeState.isForegroundServiceRunning.value,
+            )
+        ) {
+            store.setFollowSleeping(false)
+            ExecutorRuntimeState.markFollowStandby(System.currentTimeMillis())
+            runCatching { ExecutorForegroundService.startOrRefresh(this) }
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -45,10 +57,16 @@ class MuseNotificationListenerService : NotificationListenerService() {
         if (ExecutorRuntimeState.isPaused.value) return
 
         val pkg = sbn.packageName?.trim()
+        if (pkg.isNullOrEmpty() || NotificationFilterPolicy.isPermanentlyBlocked(pkg)) {
+            return
+        }
         val whitelist = getOrCreateWhitelistStore().getWhitelist()
-        // 前置拦截：在读取任何通知内容前先核验黑名单与白名单；不通过直接丢弃不记录不上传
         val decision = NotificationFilterPolicy.evaluatePackage(pkg, whitelist)
-        if (decision !is NotificationFilterDecision.Allow) {
+        val allowEventForward = decision is NotificationFilterDecision.Allow
+        val triggerHook = ExecutorRuntimeState.programTriggerRuntimeHook
+        val allowTriggerMatch = triggerHook?.hasEnabledNotificationTriggerForPackage(pkg) == true
+        // 前置拦截：在读取任何通知内容前先核验黑名单、上报白名单与已启用触发器；均不命中则直接丢弃
+        if (!allowEventForward && !allowTriggerMatch) {
             return
         }
 
@@ -65,15 +83,27 @@ class MuseNotificationListenerService : NotificationListenerService() {
             ?.takeIf { it.isNotBlank() }
         val tickerText = notification.tickerText?.toString()?.takeIf { it.isNotBlank() }
         val text = bigText ?: plainText ?: subText ?: tickerText
+        val nowMs = System.currentTimeMillis()
 
-        ExecutorRuntimeState.notificationEventReporterHook?.onNotificationPosted(
-            packageName = decision.packageName,
-            title = title,
-            text = text,
-            postTime = sbn.postTime,
-            isOngoing = sbn.isOngoing,
-            receivedAtMs = System.currentTimeMillis(),
-        )
+        if (allowEventForward) {
+            ExecutorRuntimeState.notificationEventReporterHook?.onNotificationPosted(
+                packageName = (decision as NotificationFilterDecision.Allow).packageName,
+                title = title,
+                text = text,
+                postTime = sbn.postTime,
+                isOngoing = sbn.isOngoing,
+                receivedAtMs = nowMs,
+            )
+        }
+        if (allowTriggerMatch) {
+            triggerHook?.onNotificationPosted(
+                packageName = pkg,
+                title = title,
+                text = text,
+                isOngoing = sbn.isOngoing,
+                nowMs = nowMs,
+            )
+        }
     }
 
     private fun getOrCreateWhitelistStore(): SharedPrefsNotificationWhitelistStore {

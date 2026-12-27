@@ -11,12 +11,21 @@ class ActionPolicyTest {
     fun `allows phase 1 read-only whitelist actions`() {
         val allowed = listOf(
             "ui.tree",
+            "ui.capture",
             "apps.list",
             "device.status",
             "app.foreground",
             "appops.query",
             "battery.stats",
             "privacy.audit_report",
+            "notifications.list",
+            "settings.get",
+            "device.storage",
+            "apps.usage",
+            "device.processes",
+            "device.wifi",
+            "device.location",
+            "shell.readonly",
         )
         allowed.forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
@@ -35,8 +44,13 @@ class ActionPolicyTest {
             "ui.input",
             "ui.back",
             "ui.home",
+            "ui.global_action",
             "app.launch",
             "device.wake",
+            "media.control",
+            "device.torch",
+            "device.vibrate",
+            "device.tts",
         )
         allowedOperations.forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
@@ -93,7 +107,7 @@ class ActionPolicyTest {
 
     @Test
     fun `allows guarded program actions regardless of remote flag`() {
-        listOf("program.save", "program.list", "program.run", "program.delete").forEach { action ->
+        listOf("program.save", "program.list", "program.run", "program.delete", "program.trigger").forEach { action ->
             val decision = ActionPolicy.evaluate(
                 action = action,
                 remoteRequiresApproval = true,
@@ -118,14 +132,53 @@ class ActionPolicyTest {
     }
 
     @Test
+    fun `allows batch2 file transfer and app lifecycle actions regardless of remote flag`() {
+        listOf("file.list", "file.read", "file.write", "file.delete").forEach { action ->
+            val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
+            assertTrue("Expected AllowFileTransfer for $action", decision is PolicyDecision.AllowFileTransfer)
+            assertFalse("Expected localRequiresApproval=false for $action", decision.localRequiresApproval)
+        }
+        listOf("app.force_stop", "app.install", "app.uninstall", "app.clear_cache").forEach { action ->
+            val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
+            assertTrue("Expected AllowAppLifecycle for $action", decision is PolicyDecision.AllowAppLifecycle)
+            assertFalse("Expected localRequiresApproval=false for $action", decision.localRequiresApproval)
+        }
+        listOf("notifications.act", "settings.set", "appops.set", "app.permission_set").forEach { action ->
+            val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = true, isPaused = false)
+            assertTrue("Expected AllowSystemControl for $action", decision is PolicyDecision.AllowSystemControl)
+            assertFalse("Expected localRequiresApproval=false for $action", decision.localRequiresApproval)
+        }
+        listOf(
+            "shell.exec",
+            "data.sms_list",
+            "data.contacts",
+            "data.calendar",
+            "telephony.call",
+            "telephony.sms_send",
+            "device.camera_capture",
+            "device.mic_record",
+            "clipboard.get",
+            "clipboard.set",
+            "device.lock",
+            "device.wipe",
+        ).forEach { action ->
+            val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = false, isPaused = false)
+            assertTrue("Expected AllowHighRisk for $action", decision is PolicyDecision.AllowHighRisk)
+            assertTrue("Expected localRequiresApproval=true for $action", decision.localRequiresApproval)
+        }
+    }
+
+    @Test
     fun `rejects unknown or unapproved actions with ERR_UNSUPPORTED_ACTION regardless of remote flag`() {
         val unsupported = listOf(
             "message.send",
-            "file.delete",
-            "app.install",
             "settings.modify",
             "display.unknown",
             "custom.unknown",
+            "high_risk.toggle",
+            "device.wipe_arm",
+            "wipe.arm",
+            "control.high_risk_switch",
         )
         unsupported.forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = false, isPaused = false)
@@ -138,7 +191,7 @@ class ActionPolicyTest {
 
     @Test
     fun `degrades unimplemented appops and shizuku actions to ERR_SHIZUKU_INACTIVE`() {
-        listOf("appops.set", "shizuku.status", "shizuku.exec").forEach { action ->
+        listOf("appops.reset", "shizuku.status", "shizuku.exec").forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, remoteRequiresApproval = false, isPaused = false)
             assertTrue(decision is PolicyDecision.Reject)
             val reject = decision as PolicyDecision.Reject
@@ -149,7 +202,7 @@ class ActionPolicyTest {
 
     @Test
     fun `pause switch preempts read-only and operation actions`() {
-        listOf("device.status", "appops.query", "battery.stats", "privacy.audit_report", "ui.tap", "app.launch", "app.freeze", "app.unfreeze", "app.hide", "app.unhide", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete").forEach { action ->
+        listOf("device.status", "ui.capture", "appops.query", "battery.stats", "privacy.audit_report", "ui.tap", "ui.global_action", "media.control", "device.torch", "device.vibrate", "device.tts", "app.launch", "app.freeze", "app.unfreeze", "app.hide", "app.unhide", "display.create", "display.tasks", "display.switch", "display.long_press", "display.input", "display.tree", "update.install", "token.rotate", "program.save", "program.list", "program.run", "program.delete", "program.trigger").forEach { action ->
             val decision = ActionPolicy.evaluate(action = action, isPaused = true)
             assertTrue("Expected Reject when paused for $action", decision is PolicyDecision.Reject)
             assertEquals(ErrorCodes.ERR_EXECUTOR_PAUSED, (decision as PolicyDecision.Reject).errorCode)
@@ -162,6 +215,157 @@ class ActionPolicyTest {
             val decision = ActionPolicy.evaluate(action = invalid)
             assertTrue(decision is PolicyDecision.Reject)
             assertEquals(ErrorCodes.ERR_INVALID_PARAMS, (decision as PolicyDecision.Reject).errorCode)
+        }
+    }
+
+    @Test
+    fun `requiresUiAccessibility grants ACTIVE_FULL only to UI and virtual display actions`() {
+        val pureQueriesAndNonUi = listOf(
+            "device.status",
+            "apps.list",
+            "app.foreground",
+            "appops.query",
+            "battery.stats",
+            "privacy.audit_report",
+            "program.save",
+            "program.list",
+            "program.delete",
+            "program.trigger",
+            "update.install",
+            "token.rotate",
+            "handoff.resume",
+            "app.freeze",
+            "app.unfreeze",
+            "app.hide",
+            "app.unhide",
+            "app.force_stop",
+            "app.install",
+            "app.uninstall",
+            "app.clear_cache",
+            "file.list",
+            "file.read",
+            "file.write",
+            "file.delete",
+            "media.control",
+            "device.torch",
+            "device.vibrate",
+            "device.tts",
+            "notifications.list",
+            "notifications.act",
+            "settings.get",
+            "settings.set",
+            "appops.set",
+            "app.permission_set",
+            "device.storage",
+            "apps.usage",
+            "device.processes",
+            "device.wifi",
+            "device.location",
+            "shell.readonly",
+            "unknown.action",
+        )
+        pureQueriesAndNonUi.forEach { action ->
+            assertFalse("Expected non-UI action not to require ACTIVE_FULL: $action", ActionPolicy.requiresUiAccessibility(action))
+        }
+
+        val uiAndDisplayActions = listOf(
+            "ui.tree",
+            "ui.capture",
+            "ui.tap",
+            "ui.tap_text_ocr",
+            "ui.long_press",
+            "ui.swipe",
+            "ui.input",
+            "ui.back",
+            "ui.home",
+            "ui.global_action",
+            "app.launch",
+            "device.wake",
+            "display.create",
+            "display.destroy",
+            "display.launch",
+            "display.tasks",
+            "display.switch",
+            "display.tap",
+            "display.tap_text_ocr",
+            "display.long_press",
+            "display.swipe",
+            "display.input",
+            "display.key",
+            "display.capture",
+            "display.tree",
+            "program.run",
+        )
+        uiAndDisplayActions.forEach { action ->
+            assertTrue("Expected UI action to require ACTIVE_FULL: $action", ActionPolicy.requiresUiAccessibility(action))
+        }
+    }
+
+    @Test
+    fun `requiresMainScreenForegroundGuard covers main-screen UI actions and excludes display, wake, and query actions`() {
+        val guardedMainScreenActions = listOf(
+            "ui.tree",
+            "ui.capture",
+            "ui.tap",
+            "ui.tap_text_ocr",
+            "ui.long_press",
+            "ui.swipe",
+            "ui.input",
+            "ui.back",
+            "ui.home",
+            "ui.global_action",
+            "app.launch",
+        )
+        guardedMainScreenActions.forEach { action ->
+            assertTrue(
+                "Expected main-screen action to require live foreground guard: $action",
+                ActionPolicy.requiresMainScreenForegroundGuard(action),
+            )
+        }
+
+        val exemptActions = listOf(
+            "device.status",
+            "apps.list",
+            "app.foreground",
+            "appops.query",
+            "battery.stats",
+            "privacy.audit_report",
+            "device.wake",
+            "media.control",
+            "device.torch",
+            "device.vibrate",
+            "device.tts",
+            "display.create",
+            "display.destroy",
+            "display.tap",
+            "display.tree",
+            "program.save",
+            "program.list",
+            "program.run",
+            "program.delete",
+            "update.install",
+            "token.rotate",
+            "handoff.resume",
+            "app.freeze",
+            "notifications.list",
+            "notifications.act",
+            "settings.get",
+            "settings.set",
+            "appops.set",
+            "app.permission_set",
+            "device.storage",
+            "apps.usage",
+            "device.processes",
+            "device.wifi",
+            "device.location",
+            "shell.readonly",
+            "unknown.action",
+        )
+        exemptActions.forEach { action ->
+            assertFalse(
+                "Expected action not to be blocked by main-screen foreground guard: $action",
+                ActionPolicy.requiresMainScreenForegroundGuard(action),
+            )
         }
     }
 }

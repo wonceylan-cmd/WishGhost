@@ -39,6 +39,12 @@ enum class SensitiveActionCategory(
     FINANCIAL("financial", "支付/转账"),
     SETTINGS_CHANGE("settings_change", "系统设置变更"),
     PHONE_CALL("phone_call", "拨打电话"),
+    SHELL_EXEC("shell_exec", "执行 Shell 命令"),
+    PERSONAL_DATA("personal_data", "读取个人数据"),
+    SMS_SEND("sms_send", "发送短信"),
+    SENSOR_CAPTURE("sensor_capture", "相机/麦克风采集"),
+    CLIPBOARD_ACCESS("clipboard_access", "剪贴板读写"),
+    DEVICE_ADMIN("device_admin", "设备锁屏/擦除"),
 }
 
 /**
@@ -231,6 +237,7 @@ data class SensitiveConfirmationRequest(
     val timeoutMs: Long = SensitiveConfirmationPolicy.DEFAULT_CONFIRM_TIMEOUT_MS,
     val category: SensitiveActionCategory = SensitiveConfirmationPolicy.classifyKeyword(matchedKeyword),
     val detail: String? = null,
+    val requiredPassphrase: String? = null,
 )
 
 /**
@@ -789,6 +796,156 @@ class SensitiveConfirmationGate(
             }
             SensitiveConfirmationOutcome.UNAVAILABLE -> {
                 val auditSummary = "$action 本地确认弹窗不可用，直接拒绝（$displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_CONFIRM_UNAVAILABLE, true, auditSummary)
+                ConfirmationGateDecision.Rejected(
+                    errorCode = ErrorCodes.ERR_CONFIRM_UNAVAILABLE,
+                    message = "无法在主屏展示本地确认弹窗，已拒绝执行敏感操作 $action",
+                    stats = stats,
+                    auditSummary = auditSummary,
+                )
+            }
+        }
+    }
+
+    /**
+     * 显式敏感动作强制本地确认入口（用于 file.delete / app.install / app.uninstall / app.clear_cache 等确认档动作）：
+     * - 不受普通“敏感词本地确认”开关关闭影响，默认不允许低风险白名单或会话免弹跳过；
+     * - 息屏/锁屏/弹窗不可用时直接拒绝（ERR_CONFIRM_UNAVAILABLE），用户拒绝返回 ERR_USER_DENIED，超时返回 ERR_CONFIRM_TIMEOUT；
+     * - 审计日志只记录动作、类别、目标标识与确认计数，不记录文件内容等敏感正文。
+     */
+    fun confirmExplicitSensitiveAction(
+        action: String,
+        displayId: Int = 0,
+        packageName: String? = null,
+        category: SensitiveActionCategory,
+        targetLabel: String,
+        detail: String,
+        matchedKeyword: String = action,
+        allowLowRiskWhitelist: Boolean = false,
+        allowSessionGrant: Boolean = false,
+        requiredPassphrase: String? = null,
+    ): ConfirmationGateDecision {
+        val displayTag = if (displayId > 0) "display_id=$displayId" else "main_display"
+        val normalizedPkg = packageName?.trim().orEmpty()
+
+        if (allowLowRiskWhitelist &&
+            normalizedPkg.isNotEmpty() &&
+            LowRiskConfirmWhitelistPolicy.isWhitelisted(normalizedPkg, lowRiskWhitelistProvider())
+        ) {
+            val stats = auditTracker.recordWhitelistBypass()
+            val tag = stats.toAuditTag()
+            val auditSummary = "$action 低风险白名单免弹窗放行（pkg=$normalizedPkg, cat=${category.wireName}, $displayTag, $tag）"
+            auditLogger?.invoke("confirm.sensitive", ErrorCodes.OK, false, auditSummary)
+            return ConfirmationGateDecision.BypassedByWhitelist(
+                packageName = normalizedPkg,
+                category = category,
+                stats = stats,
+                auditTag = tag,
+            )
+        }
+
+        if (allowSessionGrant && normalizedPkg.isNotEmpty()) {
+            val validSessionGrant = sessionGrantManager?.findValidGrant(
+                displayId = displayId,
+                packageName = normalizedPkg,
+                category = category,
+            )
+            if (validSessionGrant != null) {
+                val stats = auditTracker.recordSessionGrantBypass()
+                val tag = stats.toAuditTag()
+                val auditSummary = "$action 会话级授权免弹窗放行（pkg=$normalizedPkg, cat=${category.wireName}, $displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.OK, false, auditSummary)
+                return ConfirmationGateDecision.BypassedBySessionGrant(
+                    packageName = normalizedPkg,
+                    category = category,
+                    stats = stats,
+                    auditTag = tag,
+                )
+            }
+        }
+
+        auditTracker.recordRequest()
+
+        val outcome = if (!screenCanPromptProvider()) {
+            SensitiveConfirmationOutcome.SCREEN_LOCKED_OR_OFF
+        } else {
+            val resolvedAppName = if (normalizedPkg.isNotEmpty()) {
+                appNameResolver(normalizedPkg)
+            } else {
+                "WishGhost 本地安全确认"
+            }
+            val request = SensitiveConfirmationRequest(
+                action = action,
+                displayId = displayId,
+                appName = resolvedAppName,
+                packageName = normalizedPkg.ifEmpty { null },
+                buttonLabel = SensitiveConfirmationPolicy.resolveDisplayButtonLabel(targetLabel),
+                matchedKeyword = matchedKeyword,
+                timeoutMs = timeoutMs,
+                category = category,
+                detail = detail,
+                requiredPassphrase = requiredPassphrase,
+            )
+            onConfirmationActiveChanged?.invoke(true)
+            try {
+                runCatching { prompter.requestConfirmation(request) }
+                    .getOrDefault(SensitiveConfirmationOutcome.UNAVAILABLE)
+            } finally {
+                onConfirmationActiveChanged?.invoke(false)
+            }
+        }
+
+        val stats = auditTracker.recordOutcome(outcome)
+        val tag = stats.toAuditTag()
+
+        return when (outcome) {
+            SensitiveConfirmationOutcome.APPROVED -> {
+                if (allowSessionGrant && normalizedPkg.isNotEmpty()) {
+                    sessionGrantManager?.grant(
+                        displayId = displayId,
+                        packageName = normalizedPkg,
+                        category = category,
+                    )
+                }
+                val auditSummary = "$action 敏感操作本地确认通过（cat=${category.wireName}, $displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.OK, true, auditSummary)
+                ConfirmationGateDecision.Approved(
+                    stats = stats,
+                    auditTag = tag,
+                )
+            }
+            SensitiveConfirmationOutcome.DENIED -> {
+                val auditSummary = "$action 敏感操作用户拒绝（cat=${category.wireName}, $displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_USER_DENIED, true, auditSummary)
+                ConfirmationGateDecision.Rejected(
+                    errorCode = ErrorCodes.ERR_USER_DENIED,
+                    message = "用户在本地确认弹窗中拒绝执行敏感操作 $action",
+                    stats = stats,
+                    auditSummary = auditSummary,
+                )
+            }
+            SensitiveConfirmationOutcome.TIMEOUT -> {
+                val auditSummary = "$action 敏感操作确认超时自动拒绝（cat=${category.wireName}, $displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_CONFIRM_TIMEOUT, true, auditSummary)
+                ConfirmationGateDecision.Rejected(
+                    errorCode = ErrorCodes.ERR_CONFIRM_TIMEOUT,
+                    message = "敏感操作 $action 本地确认超过 ${timeoutMs / 1000L} 秒未响应，已自动拒绝",
+                    stats = stats,
+                    auditSummary = auditSummary,
+                )
+            }
+            SensitiveConfirmationOutcome.SCREEN_LOCKED_OR_OFF -> {
+                val auditSummary = "$action 息屏/锁屏无法弹窗确认，直接拒绝（cat=${category.wireName}, $displayTag, $tag）"
+                auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_CONFIRM_UNAVAILABLE, true, auditSummary)
+                ConfirmationGateDecision.Rejected(
+                    errorCode = ErrorCodes.ERR_CONFIRM_UNAVAILABLE,
+                    message = "手机当前处于息屏或锁屏状态，无法在主屏弹出确认窗口，已拒绝执行敏感操作 $action",
+                    stats = stats,
+                    auditSummary = auditSummary,
+                )
+            }
+            SensitiveConfirmationOutcome.UNAVAILABLE -> {
+                val auditSummary = "$action 本地确认弹窗不可用，直接拒绝（cat=${category.wireName}, $displayTag, $tag）"
                 auditLogger?.invoke("confirm.sensitive", ErrorCodes.ERR_CONFIRM_UNAVAILABLE, true, auditSummary)
                 ConfirmationGateDecision.Rejected(
                     errorCode = ErrorCodes.ERR_CONFIRM_UNAVAILABLE,

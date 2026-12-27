@@ -234,4 +234,176 @@ class TransportPoliciesTest {
             c1.connectionPool.evictAll()
         }
     }
+
+    @Test
+    fun `RelayResponseRoutingPolicy drops stale socket messages and reroutes response on same-relay reconnect only`() {
+        // 1. Stale/closing socket messages must be rejected before touching seq/taskMutex
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldAcceptInboundMessage(
+                isSameAsActiveSocket = false,
+                isStopped = false,
+                isPaused = false,
+            ),
+        )
+        assertTrue(
+            RelayResponseRoutingPolicy.shouldAcceptInboundMessage(
+                isSameAsActiveSocket = true,
+                isStopped = false,
+                isPaused = false,
+            ),
+        )
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldAcceptInboundMessage(
+                isSameAsActiveSocket = true,
+                isStopped = false,
+                isPaused = true,
+            ),
+        )
+
+        // 2. Response delivery: same socket allowed; reconnected same-relay active socket allowed; cross-relay blocked
+        assertTrue(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = false,
+                isSameAsActiveSocket = true,
+                hasConnectedActiveSocket = true,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            ),
+        )
+        assertTrue(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = false,
+                isSameAsActiveSocket = false,
+                hasConnectedActiveSocket = true,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            ),
+        )
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = false,
+                isSameAsActiveSocket = false,
+                hasConnectedActiveSocket = true,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://backup-relay.example.invalid:9443/v1/ws",
+            ),
+        )
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = false,
+                isSameAsActiveSocket = false,
+                hasConnectedActiveSocket = false,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            ),
+        )
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = true,
+                isSameAsActiveSocket = true,
+                hasConnectedActiveSocket = true,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            ),
+        )
+
+        // 3. Normalized URL equivalence (case, default :443 port, trailing slash, default /v1/ws)
+        assertTrue(
+            RelayResponseRoutingPolicy.shouldDeliverResponseOnActiveSocket(
+                isStopped = false,
+                isPaused = false,
+                isSameAsActiveSocket = false,
+                hasConnectedActiveSocket = true,
+                originRelayUrl = "wss://cf-relay.example.invalid",
+                activeRelayUrl = "WSS://CF-RELAY.EXAMPLE.INVALID:443/v1/ws/",
+            ),
+        )
+
+        // 4. Dual-relay failover triggers origin-relay one-shot resumption only when origin != active
+        assertTrue(
+            RelayResponseRoutingPolicy.shouldDeliverViaOriginRelayOneShot(
+                isStopped = false,
+                isPaused = false,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://backup-relay.example.invalid:9443/v1/ws",
+                hasOriginProfileConfig = true,
+            ),
+        )
+        assertFalse(
+            RelayResponseRoutingPolicy.shouldDeliverViaOriginRelayOneShot(
+                isStopped = false,
+                isPaused = false,
+                originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+                activeRelayUrl = "wss://cf-relay.example.invalid",
+                hasOriginProfileConfig = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `PendingResponseOutbox queues across reconnect, rescues half-open failures, and routes dual-relay cross-profile`() {
+        val outbox = PendingResponseOutbox(
+            maxPending = 8,
+            maxAttempts = 3,
+            recentSentGuardWindowMs = 4_000L,
+        )
+        val t0 = 1_700_000_000_000L
+        val rawResp = """{"v":1,"msg_type":"task.response","task_id":"task-resp-001","seq":7,"expires_at":1700000060}"""
+        val meta = PendingResponseOutbox.extractResponseEnvelopeMeta(rawResp, t0)
+        assertEquals("task-resp-001", meta.taskId)
+        assertEquals(1_700_000_060_000L, meta.expiresAtMs)
+
+        // 1. Enqueue while disconnected -> polled on same-relay reconnect (normalized URL)
+        val enqueued = outbox.enqueue(
+            taskId = meta.taskId,
+            originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            rawEnvelopeJson = rawResp,
+            expiresAtMs = meta.expiresAtMs,
+            nowMs = t0,
+        )
+        assertTrue(enqueued != null)
+        assertEquals(1, outbox.pendingCount(t0))
+        val due = outbox.pollDueForRelay("WSS://CF-RELAY.EXAMPLE.INVALID:443", t0 + 500L)
+        assertEquals(1, due.size)
+        assertEquals("task-resp-001", due[0].taskId)
+
+        // 2. Send started & confirmed on socketId=10 -> moves to recentSent guard
+        val attempt1 = outbox.markAttemptStarted("task-resp-001", socketId = 10L, nowMs = t0 + 600L)
+        assertEquals(1, attempt1?.attempts)
+        outbox.markConfirmed("task-resp-001", socketId = 10L, nowMs = t0 + 700L)
+        assertEquals(0, outbox.pendingCount(t0 + 700L))
+        assertEquals(1, outbox.recentSentCount(t0 + 700L))
+
+        // 3. Half-open TCP death on socketId=10 within 4s window -> automatically promoted back to pending!
+        val restored = outbox.onSocketFailed(socketId = 10L, nowMs = t0 + 2_500L)
+        assertEquals(1, restored)
+        assertEquals(1, outbox.pendingCount(t0 + 2_500L))
+
+        // 4. Dual-relay failover to backup relay -> pollCrossRelayDue surfaces item for origin-relay one-shot
+        val crossDue = outbox.pollCrossRelayDue("wss://backup-relay.example.invalid:9443/v1/ws", t0 + 2_600L)
+        assertEquals(1, crossDue.size)
+        assertEquals("task-resp-001", crossDue[0].taskId)
+
+        // 5. After confirming without guard (one-shot), item is permanently cleared
+        outbox.markAttemptStarted("task-resp-001", socketId = 11L, nowMs = t0 + 2_700L)
+        outbox.markConfirmed("task-resp-001", socketId = 11L, nowMs = t0 + 2_800L, keepRecentGuard = false)
+        assertEquals(0, outbox.pendingCount(t0 + 2_800L))
+        assertEquals(0, outbox.recentSentCount(t0 + 2_800L))
+
+        // 6. Expiry drops stale pending responses automatically
+        outbox.enqueue(
+            taskId = "task-exp-002",
+            originRelayUrl = "wss://cf-relay.example.invalid/v1/ws",
+            rawEnvelopeJson = rawResp,
+            expiresAtMs = t0 + 5_000L,
+            nowMs = t0 + 3_000L,
+        )
+        assertEquals(1, outbox.pendingCount(t0 + 4_000L))
+        assertEquals(0, outbox.pendingCount(t0 + 5_001L))
+    }
 }

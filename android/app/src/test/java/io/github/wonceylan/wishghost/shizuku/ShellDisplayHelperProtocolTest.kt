@@ -258,6 +258,16 @@ class ShellDisplayHelperProtocolTest {
             override fun detachMirrorOverlaySurface(displayId: Int): Boolean = false
             override fun getServiceVersion(): Int = ShizukuServiceContract.USER_SERVICE_VERSION
             override fun getCapabilities(): Array<String> = ShizukuServiceContract.SUPPORTED_CAPABILITIES.toTypedArray()
+            override fun forceStopPackage(packageName: String?): String = """{"ok":true,"code":"OK","verifiedStopped":true,"remainingPids":[]}"""
+            override fun installApkFromPath(apkPath: String?, expectedPackageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun uninstallPackage(packageName: String?): String = """{"ok":true,"code":"OK"}"""
+            override fun clearPackageCache(packageName: String?): String = """{"ok":true,"code":"OK","dataPreserved":true}"""
+            override fun executeWhitelistedFileOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeSystemSettingOp(requestJson: String?): String = """{"ok":false,"code":"ERR_UNSUPPORTED_ON_DEVICE"}"""
+            override fun executePermissionOp(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeDiagnosticQuery(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeReadonlyShellTemplate(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
+            override fun executeShellCommand(requestJson: String?): String = """{"ok":false,"code":"ERR_ACTION_FAILED"}"""
         }
 
         val bridge = ShizukuServiceBridge(

@@ -246,6 +246,36 @@ interface VirtualDisplayBackend {
             diagnostic = "not_implemented",
         )
 
+    fun forceStopPackage(packageName: String): String =
+        ShizukuAppLifecycleExecutorCore().forceStopPackageJson(packageName)
+
+    fun installApkFromPath(apkPath: String, expectedPackageName: String): String =
+        ShizukuAppLifecycleExecutorCore().installApkFromPathJson(apkPath, expectedPackageName)
+
+    fun uninstallPackage(packageName: String): String =
+        ShizukuAppLifecycleExecutorCore().uninstallPackageJson(packageName)
+
+    fun clearPackageCache(packageName: String): String =
+        ShizukuAppLifecycleExecutorCore().clearPackageCacheJson(packageName)
+
+    fun executeWhitelistedFileOp(requestJson: String): String =
+        ShizukuAppLifecycleExecutorCore().executeWhitelistedFileOpJson(requestJson)
+
+    fun executeSystemSettingOp(requestJson: String): String =
+        ShizukuSystemControlExecutorCore().executeSystemSettingOpJson(requestJson)
+
+    fun executePermissionOp(requestJson: String): String =
+        ShizukuSystemControlExecutorCore().executePermissionOpJson(requestJson)
+
+    fun executeDiagnosticQuery(requestJson: String): String =
+        ShizukuSystemControlExecutorCore().executeDiagnosticQueryJson(requestJson)
+
+    fun executeReadonlyShellTemplate(requestJson: String): String =
+        ShizukuSystemControlExecutorCore().executeReadonlyShellTemplateJson(requestJson)
+
+    fun executeShellCommand(requestJson: String): String =
+        ShizukuShellExecExecutorCore().executeShellCommandJson(requestJson)
+
     fun shutdown()
 }
 

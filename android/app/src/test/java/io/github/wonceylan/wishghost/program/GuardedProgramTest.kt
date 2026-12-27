@@ -1503,4 +1503,133 @@ class GuardedProgramTest {
         assertTrue(uiChangedRes.ok)
         assertEquals("UI change after expect must trigger re-capture in action", 2, captureCalls)
     }
+
+    @Test
+    fun `program_run checks deadline before each step, during expect wait, and during inter-step delay`() {
+        var nowMs = 5_000_000L
+        val dispatchedSteps = mutableListOf<String>()
+        val auditLog = InMemoryAuditLog()
+
+        val handlers = ProgramActionHandlers(
+            store = InMemoryGuardedProgramStore(),
+            stepActionDispatcher = { action, _ ->
+                dispatchedSteps.add(action)
+                nowMs += 3_000L
+                ActionExecutionOutcome(ok = true, code = ErrorCodes.OK, message = "success")
+            },
+            isPausedProvider = { false },
+            uiTreeProvider = {
+                UiTreeCaptureResult.Success(makeTree(texts = listOf("加载中")))
+            },
+            auditLogger = { tId, act, code, reqApproval, redacted, sum ->
+                auditLog.append(tId, act, code, reqApproval, redacted, sum, nowMs / 1000L)
+            },
+            nowMsProvider = { nowMs },
+            nowSecProvider = { nowMs / 1000L },
+            sleepMs = { duration -> nowMs += duration },
+            expectPollIntervalMs = 200L,
+        )
+
+        // 1. 3 步程序总 deadline=5000ms：第 1 步耗 3000ms、第 2 步耗 3000ms -> 第 3 步前检测到超期立即中止
+        val stepDeadlineRes = handlers.executeProgramAction(
+            taskId = "t-prog-deadline-steps",
+            action = "program.run",
+            params = buildJsonObject {
+                put(
+                    "program",
+                    buildJsonObject {
+                        put("name", "three_step_deadline")
+                        put(
+                            "steps",
+                            buildJsonArray {
+                                add(buildJsonObject { put("action", "ui.tap"); put("params", buildJsonObject { put("x", 1); put("y", 1) }) })
+                                add(buildJsonObject { put("action", "ui.back"); put("params", buildJsonObject {}) })
+                                add(buildJsonObject { put("action", "ui.home"); put("params", buildJsonObject {}) })
+                            },
+                        )
+                    },
+                )
+            },
+            deadlineAtMs = nowMs + 5_000L,
+        )
+        assertFalse(stepDeadlineRes.ok)
+        assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, stepDeadlineRes.code)
+        assertEquals(listOf("ui.tap", "ui.back"), dispatchedSteps)
+        assertEquals(2, (stepDeadlineRes.data["completed_steps"] as? JsonPrimitive)?.intOrNull)
+        assertEquals("ui.home", (stepDeadlineRes.data["failed_action"] as? JsonPrimitive)?.contentOrNull)
+        assertTrue(auditLog.entries.any { it.taskId == "t-prog-deadline-steps" && it.resultCode == ErrorCodes.ERR_RELAY_TIMEOUT })
+
+        // 2. expect 等待超时受 run deadline 裁剪：expect.timeout_ms=10000 但 run deadline=600ms -> 600ms 停止且不派发步骤
+        dispatchedSteps.clear()
+        val expectStartMs = nowMs
+        val expectDeadlineRes = handlers.executeProgramAction(
+            taskId = "t-prog-deadline-expect",
+            action = "program.run",
+            params = buildJsonObject {
+                put(
+                    "program",
+                    buildJsonObject {
+                        put("name", "expect_deadline_test")
+                        put(
+                            "steps",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("action", "ui.tap")
+                                        put("params", buildJsonObject { put("x", 1); put("y", 1) })
+                                        put(
+                                            "expect",
+                                            buildJsonObject {
+                                                put("text", "永远不会出现的文本")
+                                                put("timeout_ms", 10_000)
+                                            },
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+            deadlineAtMs = expectStartMs + 600L,
+        )
+        assertFalse(expectDeadlineRes.ok)
+        assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, expectDeadlineRes.code)
+        assertTrue("Action must never be dispatched after expect hits run deadline", dispatchedSteps.isEmpty())
+        assertEquals(600L, nowMs - expectStartMs)
+
+        // 3. 步间 delay 受 run deadline 裁剪：delay_ms=5000 但 run deadline 仅剩 500ms -> 及时中止且不执行第 2 步
+        dispatchedSteps.clear()
+        val delayStartMs = nowMs
+        val delayDeadlineRes = handlers.executeProgramAction(
+            taskId = "t-prog-deadline-delay",
+            action = "program.run",
+            params = buildJsonObject {
+                put(
+                    "program",
+                    buildJsonObject {
+                        put("name", "inter_step_delay_deadline")
+                        put(
+                            "steps",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("action", "ui.tap")
+                                        put("params", buildJsonObject { put("x", 1); put("y", 1) })
+                                        put("delay_ms", 5_000)
+                                    },
+                                )
+                                add(buildJsonObject { put("action", "ui.home"); put("params", buildJsonObject {}) })
+                            },
+                        )
+                    },
+                )
+            },
+            deadlineAtMs = delayStartMs + 3_500L,
+        )
+        assertFalse(delayDeadlineRes.ok)
+        assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, delayDeadlineRes.code)
+        assertEquals(listOf("ui.tap"), dispatchedSteps)
+        assertEquals(3_500L, nowMs - delayStartMs)
+    }
 }

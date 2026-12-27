@@ -6,6 +6,7 @@ import android.content.Intent
 import io.github.wonceylan.wishghost.audit.SqliteAuditLogStore
 import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
 import io.github.wonceylan.wishghost.guard.ErrorCodes
+import io.github.wonceylan.wishghost.program.AndroidProgramTriggerAlarmBackend
 
 /**
  * 应用覆盖安装（MY_PACKAGE_REPLACED）与系统开机完成（BOOT_COMPLETED）广播接收器：
@@ -17,7 +18,10 @@ class ExecutorStartupReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context?, intent: Intent?) {
         if (context == null || intent == null) return
         val action = intent.action ?: return
-        if (action != Intent.ACTION_MY_PACKAGE_REPLACED && action != Intent.ACTION_BOOT_COMPLETED) {
+        if (action != Intent.ACTION_MY_PACKAGE_REPLACED &&
+            action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_USER_UNLOCKED
+        ) {
             return
         }
 
@@ -53,10 +57,16 @@ class ExecutorStartupReceiver : BroadcastReceiver() {
             ExecutorRuntimeState.markFollowStandby(System.currentTimeMillis())
         }
 
-        val eventTag = if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
-            "startup.package_replaced"
+        val eventTag = when (action) {
+            Intent.ACTION_MY_PACKAGE_REPLACED -> "startup.package_replaced"
+            Intent.ACTION_USER_UNLOCKED -> "startup.user_unlocked"
+            else -> "startup.boot_completed"
+        }
+
+        val restoredAlarms = if (!isPaused) {
+            runCatching { AndroidProgramTriggerAlarmBackend.restoreAllFromDisk(appContext) }.getOrDefault(0)
         } else {
-            "startup.boot_completed"
+            0
         }
 
         if (!decision.shouldStartForegroundService) {
@@ -67,7 +77,7 @@ class ExecutorStartupReceiver : BroadcastReceiver() {
                 summary = if (isPaused) {
                     "收到 $action，当前处于一键停用状态，保留停用不自动连接"
                 } else {
-                    "收到 $action，尚未配对，跳过自动启动连接服务"
+                    "收到 $action，尚未配对，跳过自动启动连接服务（已恢复定时触发器=$restoredAlarms）"
                 },
             )
             return

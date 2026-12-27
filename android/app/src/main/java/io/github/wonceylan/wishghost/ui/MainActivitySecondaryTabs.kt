@@ -208,6 +208,51 @@ internal fun MainActivity.buildPermissionsTab(): LinearLayout {
     dhizukuCard.addView(uninstallProtectRow)
     container.addView(dhizukuCard)
 
+    // 1.7 应用安装/卸载/清缓存本地手动开关（默认关闭；与危险权限五开关完全独立，开启后仍须逐次经主屏确认档）
+    val appPkgOpsCard = createCard("应用安装 / 卸载 / 清缓存（本地手动开关）")
+    val appPkgOpsRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = createPillDrawable(Palette.BG_SUBTLE, Palette.BORDER_HAIRLINE, 12)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+    val appPkgOpsCol = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(10)
+        }
+    }
+    appPkgOpsCol.addView(
+        TextView(this).apply {
+            text = "允许远程发起应用安装/卸载/清缓存"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Palette.TEXT_PRIMARY)
+        },
+    )
+    appPkgOpsCol.addView(
+        TextView(this).apply {
+            text = "默认关闭，仅限本人在手机手动开启。开启后 app.install（仅白名单本地 APK）/ app.uninstall / app.clear_cache 仍须逐次通过主屏确认弹窗；系统、自身、受保护应用与远程 APK 字节直装永不放宽。"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextColor(Palette.TEXT_MUTED)
+            setPadding(0, dp(2), 0, 0)
+        },
+    )
+    appPackageOpsSwitch = createStyledSwitch(Palette.BRAND).apply {
+        isChecked = configStore.isAppPackageOpsEnabled()
+        setOnCheckedChangeListener { _, isChecked ->
+            if (suppressAppPackageOpsListener) return@setOnCheckedChangeListener
+            onAppPackageOpsToggled(isChecked)
+        }
+    }
+    appPkgOpsRow.addView(appPkgOpsCol)
+    appPkgOpsRow.addView(appPackageOpsSwitch)
+    appPkgOpsCard.addView(appPkgOpsRow)
+    container.addView(appPkgOpsCard)
+
+    // 1.75 第四批高风险能力独立本地手动开关（6 类独立默认关 + device.wipe 本地预武装）
+    container.addView(buildHighRiskSwitchesCard())
+
     // 1.8 危险权限手动开关（默认全关，拨开即生效）
     container.addView(buildDangerousPermissionSwitchesCard())
 

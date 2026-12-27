@@ -195,6 +195,11 @@ class MainActivity : ComponentActivity() {
     internal lateinit var dhizukuPermHintView: TextView
     internal lateinit var dhizukuAuthBtn: Button
     internal lateinit var uninstallProtectSwitch: Switch
+    internal lateinit var appPackageOpsSwitch: Switch
+    internal val highRiskSwitchRows = LinkedHashMap<io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch, HighRiskSwitchRowViews>()
+    internal lateinit var wipeArmStatusView: TextView
+    internal lateinit var wipeArmBtn: Button
+    internal lateinit var wipeDisarmBtn: Button
     internal lateinit var notificationWhitelistSummaryView: TextView
     internal lateinit var notificationWhitelistListView: TextView
     internal lateinit var notificationWhitelistInput: EditText
@@ -225,6 +230,8 @@ class MainActivity : ComponentActivity() {
     internal var suppressPauseListener = false
     internal var suppressSensitiveConfirmListener = false
     internal var suppressUninstallProtectListener = false
+    internal var suppressAppPackageOpsListener = false
+    internal var suppressHighRiskSwitchListeners = false
     internal var suppressDangerousSwitchListeners = false
     internal var suppressMirrorSwitchListener = false
     internal var suppressAutoFailoverListener = false
@@ -304,6 +311,8 @@ class MainActivity : ComponentActivity() {
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
             relayBundle = configStore.loadBundle(),
             autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
+            appPackageOpsEnabled = configStore.isAppPackageOpsEnabled(),
+            highRiskSwitches = configStore.highRiskSwitchSnapshot(),
         )
         ShizukuManager.initialize(this)
         DhizukuManager.initialize(this)
@@ -334,6 +343,8 @@ class MainActivity : ComponentActivity() {
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
             relayBundle = configStore.loadBundle(),
             autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
+            appPackageOpsEnabled = configStore.isAppPackageOpsEnabled(),
+            highRiskSwitches = configStore.highRiskSwitchSnapshot(),
         )
         ensureConnectionServiceStartedOnOpen()
         dangerousPermissionSwitchStore.reloadFromStorage()
@@ -459,5 +470,7 @@ class MainActivity : ComponentActivity() {
     internal fun isDhizukuPermStatusViewInitialized(): Boolean = ::dhizukuPermStatusView.isInitialized
     internal fun isDhizukuAuthBtnInitialized(): Boolean = ::dhizukuAuthBtn.isInitialized
     internal fun isUninstallProtectSwitchInitialized(): Boolean = ::uninstallProtectSwitch.isInitialized
+    internal fun isAppPackageOpsSwitchInitialized(): Boolean = ::appPackageOpsSwitch.isInitialized
+    internal fun isWipeArmViewsInitialized(): Boolean = ::wipeArmStatusView.isInitialized && ::wipeArmBtn.isInitialized && ::wipeDisarmBtn.isInitialized
     internal fun isQrSelfCheckInitialized(): Boolean = ::qrSelfCheckContainer.isInitialized
 }

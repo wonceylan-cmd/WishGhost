@@ -54,6 +54,24 @@ interface DhizukuPrivilegedBackend {
         expectedPackageName: String,
         requestedVersionName: String,
     ): DhizukuSilentInstallPayload
+    fun silentUninstallPackage(packageName: String): DhizukuSilentInstallPayload =
+        DhizukuSilentInstallPayload(
+            ok = false,
+            status = "not_implemented",
+            message = "当前后端未实现静默卸载",
+        )
+    fun lockNow(): DhizukuSilentInstallPayload =
+        DhizukuSilentInstallPayload(
+            ok = false,
+            status = "not_implemented",
+            message = "当前后端未实现锁屏",
+        )
+    fun wipeData(flags: Int): DhizukuSilentInstallPayload =
+        DhizukuSilentInstallPayload(
+            ok = false,
+            status = "not_implemented",
+            message = "当前后端未实现设备擦除",
+        )
 }
 
 /**
@@ -148,6 +166,55 @@ class MuseDhizukuServiceCore(
         }
         val payload = runCatching {
             backend.silentInstallApk(apkStream, apkSizeBytes, pkg, versionName)
+        }.getOrElse { err ->
+            DhizukuSilentInstallPayload(
+                ok = false,
+                status = "failed",
+                message = err.message ?: err.javaClass.simpleName,
+            )
+        }
+        return json.encodeToString(payload)
+    }
+
+    fun silentUninstallPackageJson(packageName: String?): String {
+        val pkg = packageName?.trim().orEmpty()
+        if (pkg.isEmpty()) {
+            return json.encodeToString(
+                DhizukuSilentInstallPayload(
+                    ok = false,
+                    status = "invalid_params",
+                    message = "静默卸载参数非法",
+                ),
+            )
+        }
+        val payload = runCatching {
+            backend.silentUninstallPackage(pkg)
+        }.getOrElse { err ->
+            DhizukuSilentInstallPayload(
+                ok = false,
+                status = "failed",
+                message = err.message ?: err.javaClass.simpleName,
+            )
+        }
+        return json.encodeToString(payload)
+    }
+
+    fun lockNowJson(): String {
+        val payload = runCatching {
+            backend.lockNow()
+        }.getOrElse { err ->
+            DhizukuSilentInstallPayload(
+                ok = false,
+                status = "failed",
+                message = err.message ?: err.javaClass.simpleName,
+            )
+        }
+        return json.encodeToString(payload)
+    }
+
+    fun wipeDataJson(flags: Int): String {
+        val payload = runCatching {
+            backend.wipeData(flags)
         }.getOrElse { err ->
             DhizukuSilentInstallPayload(
                 ok = false,
@@ -357,6 +424,110 @@ class AndroidDhizukuPrivilegedBackend(
         }
     }
 
+    override fun silentUninstallPackage(packageName: String): DhizukuSilentInstallPayload {
+        requireDpmAndAdmin()
+        val packageInstaller = context.packageManager.packageInstaller
+        val callbackAction = "io.github.wonceylan.wishghost.dhizuku.UNINSTALL_RESULT.${UUID.randomUUID()}"
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<DhizukuSilentInstallPayload?>()
+        var receiverRegistered = false
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                if (intent == null) return
+                val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, Int.MIN_VALUE)
+                if (status == Int.MIN_VALUE) return
+                val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                val payload = when (status) {
+                    PackageInstaller.STATUS_SUCCESS -> DhizukuSilentInstallPayload(
+                        ok = true,
+                        status = "silent_uninstalled",
+                        message = "Dhizuku 静默卸载成功 ($packageName)",
+                    )
+                    else -> DhizukuSilentInstallPayload(
+                        ok = false,
+                        status = "failed",
+                        message = msg?.takeIf { it.isNotBlank() } ?: "Dhizuku 静默卸载失败(status=$status)",
+                    )
+                }
+                resultRef.compareAndSet(null, payload)
+                latch.countDown()
+            }
+        }
+
+        return try {
+            val filter = IntentFilter(callbackAction)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                context.registerReceiver(receiver, filter)
+            }
+            receiverRegistered = true
+
+            val callbackIntent = Intent(callbackAction).setPackage(context.packageName)
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val statusReceiver = PendingIntent.getBroadcast(
+                context,
+                packageName.hashCode(),
+                callbackIntent,
+                piFlags,
+            )
+            packageInstaller.uninstall(packageName, statusReceiver.intentSender)
+            val completed = latch.await(SILENT_INSTALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            if (!completed) {
+                DhizukuSilentInstallPayload(
+                    ok = false,
+                    status = "timeout",
+                    message = "Dhizuku 静默卸载等待结果超时",
+                )
+            } else {
+                resultRef.get() ?: DhizukuSilentInstallPayload(
+                    ok = false,
+                    status = "unknown",
+                    message = "Dhizuku 静默卸载未返回明确结果",
+                )
+            }
+        } catch (e: Exception) {
+            DhizukuSilentInstallPayload(
+                ok = false,
+                status = "failed",
+                message = "Dhizuku 静默卸载异常：${e.message ?: e.javaClass.simpleName}",
+            )
+        } finally {
+            if (receiverRegistered) {
+                runCatching { context.unregisterReceiver(receiver) }
+            }
+        }
+    }
+
+    override fun lockNow(): DhizukuSilentInstallPayload {
+        val (dpm, _) = requireDpmAndAdmin()
+        dpm.lockNow()
+        return DhizukuSilentInstallPayload(
+            ok = true,
+            status = "locked",
+            message = "Dhizuku DevicePolicyManager.lockNow 已执行",
+        )
+    }
+
+    override fun wipeData(flags: Int): DhizukuSilentInstallPayload {
+        val (dpm, _) = requireDpmAndAdmin()
+        // 仅允许标准标志位（0 或 WIPE_EXTERNAL_STORAGE），绝不传入破坏 FRP 的标志
+        val safeFlags = flags and DevicePolicyManager.WIPE_EXTERNAL_STORAGE
+        @Suppress("DEPRECATION")
+        dpm.wipeData(safeFlags)
+        return DhizukuSilentInstallPayload(
+            ok = true,
+            status = "wipe_triggered",
+            message = "Dhizuku DevicePolicyManager.wipeData 已提交",
+        )
+    }
+
     companion object {
         private const val SILENT_INSTALL_TIMEOUT_MS = 25_000L
     }
@@ -414,4 +585,11 @@ class MuseDhizukuUserService(
             core.silentInstallApkJson(input, apkSizeBytes, expectedPackageName, requestedVersionName)
         }
     }
+
+    override fun silentUninstallPackage(packageName: String?): String =
+        core.silentUninstallPackageJson(packageName)
+
+    override fun lockNow(): String = core.lockNowJson()
+
+    override fun wipeData(flags: Int): String = core.wipeDataJson(flags)
 }

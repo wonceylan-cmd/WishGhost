@@ -166,6 +166,30 @@ internal fun MainActivity.onSensitiveConfirmToggled(enabled: Boolean) {
     refreshAllUi()
 }
 
+internal fun MainActivity.onAppPackageOpsToggled(enabled: Boolean) {
+    configStore.setAppPackageOpsEnabled(enabled)
+    ExecutorRuntimeState.setAppPackageOpsEnabled(enabled)
+    auditStore.append(
+        taskId = "local-ui",
+        action = "control.app_package_ops",
+        resultCode = ErrorCodes.OK,
+        localRequiresApproval = false,
+        summary = if (enabled) {
+            "用户在手机控制台手动开启应用安装/卸载/清缓存开关（执行时仍强制走主屏确认档与白名单/受保护硬拒绝）"
+        } else {
+            "用户在手机控制台手动关闭应用安装/卸载/清缓存开关"
+        },
+    )
+    showToast(
+        if (enabled) {
+            "已开启应用安装/卸载/清缓存（仍须逐次主屏确认）"
+        } else {
+            "已关闭应用安装/卸载/清缓存"
+        },
+    )
+    refreshAllUi()
+}
+
 internal fun MainActivity.importPairingConfig() {
     val raw = pairingJsonInput.text?.toString().orEmpty()
     when (val parsed = PairingConfigParser.parseAndValidate(raw)) {

@@ -350,6 +350,13 @@ internal fun MainActivity.refreshStatusViewsOnly() {
         suppressUninstallProtectListener = false
     }
 
+    if (isAppPackageOpsSwitchInitialized()) {
+        suppressAppPackageOpsListener = true
+        appPackageOpsSwitch.isChecked = configStore.isAppPackageOpsEnabled()
+        suppressAppPackageOpsListener = false
+    }
+
+    refreshHighRiskSwitchesUi()
     refreshDangerousPermissionSwitches()
     refreshMirrorSwitchCard()
     refreshRelayProfileCard()

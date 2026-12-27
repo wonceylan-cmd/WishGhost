@@ -118,7 +118,7 @@ The brain stays outside, the keys stay on the phone, the work happens on the sec
 
 ![Safety boundary](docs/assets/safety-boundary.en.svg)
 
-The agent's brain can live anywhere. The phone dials out to your blind relay, which sees ciphertext only. Every dangerous decision is made on the phone: four local tiers — allow, confirm, hand off to you, hard refusal — plus 5 dangerous-permission switches, all off by default, flippable only by hand on the device, never remotely. 462 unit tests and CI guard this line on every change.
+The agent's brain can live anywhere. The phone dials out to your blind relay, which sees ciphertext only. Every dangerous decision is made on the phone: four local tiers — allow, confirm, hand off to you, hard refusal — plus 5 dangerous-permission switches and 6 independent high-risk capability switches, all off by default, flippable only by hand on the device, never remotely. 565 Android unit tests and CI guard this line on every change.
 
 | Tier | Meaning | Example |
 | --- | --- | --- |
@@ -214,7 +214,7 @@ With Dhizuku present, WishGhost can silently overwrite-install, freeze/hide apps
 
 ### Engineering guards
 
-462 unit tests cover policy decisions, QR pairing, dual-relay failover, privacy audit, tree-reading fallback, wake-up and lifecycle. CI runs tests, build and secret scanning on every change.
+565 Android unit tests, 51 `brain-client` tests, and 24 `mcp-server` tests cover policy decisions, QR pairing, dual-relay failover, privacy audit, tree-reading fallback, wake-up, lifecycle, Batches 1–4 feature expansion, control-flow programs/triggers, and high-risk gates. CI runs tests, build and secret scanning on every change.
 
 </details>
 

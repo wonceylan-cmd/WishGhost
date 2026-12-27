@@ -1,6 +1,7 @@
 package io.github.wonceylan.wishghost.service
 
 import android.app.ActivityOptions
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -29,6 +30,9 @@ import io.github.wonceylan.wishghost.dhizuku.DhizukuOperationResult
 import io.github.wonceylan.wishghost.dhizuku.DhizukuStatus
 import io.github.wonceylan.wishghost.executor.AndroidOperationActionExecutor
 import io.github.wonceylan.wishghost.executor.AndroidReadOnlyActionExecutor
+import io.github.wonceylan.wishghost.executor.AppLifecycleActionHandlers
+import io.github.wonceylan.wishghost.executor.FileTransferActionHandlers
+import io.github.wonceylan.wishghost.executor.SystemControlActionHandlers
 import io.github.wonceylan.wishghost.executor.TaskExecutionEngine
 import io.github.wonceylan.wishghost.executor.TokenRotationActionHandlers
 import io.github.wonceylan.wishghost.executor.VirtualDisplayActionHandlers
@@ -51,7 +55,11 @@ import io.github.wonceylan.wishghost.mirror.RelayMirrorSinkFactory
 import io.github.wonceylan.wishghost.mirror.SharedPrefsMirrorSwitchStore
 import io.github.wonceylan.wishghost.mirror.ShizukuMirrorSessionBackend
 import io.github.wonceylan.wishghost.ocr.MlKitChineseOcrEngine
+import io.github.wonceylan.wishghost.program.AndroidProgramTriggerAlarmBackend
+import io.github.wonceylan.wishghost.program.EncryptedProgramTriggerEventSender
 import io.github.wonceylan.wishghost.program.FileGuardedProgramStore
+import io.github.wonceylan.wishghost.program.FileProgramTriggerStore
+import io.github.wonceylan.wishghost.program.ProgramTriggerCoordinator
 import io.github.wonceylan.wishghost.shizuku.DestroyAllStatus
 import io.github.wonceylan.wishghost.shizuku.ShizukuManager
 import io.github.wonceylan.wishghost.shizuku.ShizukuOperationResult
@@ -103,11 +111,15 @@ class ExecutorForegroundService : Service() {
     private lateinit var hybridMirrorBackend: HybridMirrorSessionBackend<android.view.Surface>
     private lateinit var mirrorSwitchCoordinator: MirrorSwitchCoordinator
     private var dangerousSwitchAuditLoggerRef: ((String, String, Boolean, String) -> Unit)? = null
+    private var runtimeAuditLogHookRef: ((String, String, String, String) -> Unit)? = null
     private lateinit var sensitiveConfirmGate: SensitiveConfirmationGate
     private lateinit var notificationEventReporter: NotificationEventReporter
     private lateinit var powerManager: PowerManager
     private lateinit var keepAliveController: TaskKeepAliveController
     private lateinit var passwordHandoffCoordinator: PasswordHandoffCoordinator
+    private lateinit var programStore: FileGuardedProgramStore
+    private lateinit var programTriggerStore: FileProgramTriggerStore
+    private lateinit var programTriggerCoordinator: ProgramTriggerCoordinator
     private lateinit var ocrEngine: MlKitChineseOcrEngine
     private lateinit var virtualDisplayHandlers: VirtualDisplayActionHandlers
 
@@ -131,6 +143,20 @@ class ExecutorForegroundService : Service() {
         super.onCreate()
         configStore = EncryptedPairingConfigStore(this)
         auditStore = SqliteAuditLogStore(this)
+        val runtimeAuditHook: (String, String, String, String) -> Unit =
+            { taskId, action, resultCode, summary ->
+                runCatching {
+                    auditStore.append(
+                        taskId = taskId,
+                        action = action,
+                        resultCode = resultCode,
+                        localRequiresApproval = false,
+                        summary = summary,
+                    )
+                }
+            }
+        runtimeAuditLogHookRef = runtimeAuditHook
+        ExecutorRuntimeState.auditLogHook = runtimeAuditHook
         phoneKeys = AndroidKeystorePhoneKeyProvider(this)
         replayStore = SharedPrefsReplayStore(this)
         eventSeqStore = SharedPrefsEventSeqStore(this)
@@ -415,6 +441,17 @@ class ExecutorForegroundService : Service() {
             onConnectionFailure = { reason, hasNetwork ->
                 relayFailoverCoordinator.onConnectionFailure(reason, hasNetwork)
             },
+            relayProfileLookupProvider = { normalizedKey ->
+                val bundle = configStore.loadBundle()
+                if (bundle != null) {
+                    val idx = bundle.profiles.indexOfFirst { profile ->
+                        io.github.wonceylan.wishghost.config.RelayProfileNaming.normalizeRelayUrlKey(profile.relayUrl) == normalizedKey
+                    }
+                    if (idx >= 0) bundle.pairingConfigAt(idx) else null
+                } else {
+                    null
+                }
+            },
         )
 
         passwordHandoffCoordinator = PasswordHandoffCoordinator(
@@ -447,6 +484,52 @@ class ExecutorForegroundService : Service() {
         )
 
         ocrEngine = MlKitChineseOcrEngine()
+
+        programStore = FileGuardedProgramStore(AndroidProgramTriggerAlarmBackend.programStoreDir(this))
+        programTriggerStore = FileProgramTriggerStore(AndroidProgramTriggerAlarmBackend.triggerStoreDir(this))
+        programTriggerCoordinator = ProgramTriggerCoordinator(
+            programStore = programStore,
+            triggerStore = programTriggerStore,
+            alarmBackend = AndroidProgramTriggerAlarmBackend(this),
+            eventSender = EncryptedProgramTriggerEventSender(
+                configProvider = { configStore.load() },
+                phoneKeys = phoneKeys,
+                eventSeqStore = eventSeqStore,
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+                envelopeSender = { rawEnvelopeJson ->
+                    if (::relayClient.isInitialized) relayClient.sendEnvelope(rawEnvelopeJson) else false
+                },
+                canSendProvider = {
+                    ::relayClient.isInitialized && relayClient.isConnected()
+                },
+            ),
+            isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            auditLogger = { tId, act, resCode, reqApproval, redacted, sum ->
+                runCatching {
+                    auditStore.append(
+                        taskId = tId,
+                        action = act,
+                        resultCode = resCode,
+                        localRequiresApproval = reqApproval,
+                        redactedCount = redacted,
+                        summary = sum,
+                    )
+                }
+            },
+            programRunner = { tId, progName, progArgs, trigVars ->
+                kotlinx.coroutines.runBlocking {
+                    taskEngine.executeTriggeredProgram(
+                        taskId = tId,
+                        programName = progName,
+                        args = progArgs,
+                        triggerContextVars = trigVars,
+                    )
+                }
+            },
+            asyncDispatcher = { block ->
+                serviceScope.launch(Dispatchers.IO) { block() }
+            },
+        )
 
         virtualDisplayHandlers = VirtualDisplayActionHandlers(
             onVirtualDisplayCreated = { displayId ->
@@ -502,9 +585,26 @@ class ExecutorForegroundService : Service() {
             ),
             onTaskExecutionStateChanged = { executing ->
                 ExecutorRuntimeState.setTaskExecuting(executing)
+                FollowModePolicy.renewStandbyOnTaskActivity(
+                    isPaused = ExecutorRuntimeState.isPaused.value || configStore.isPaused(),
+                    followModeState = ExecutorRuntimeState.followModeState.value,
+                    nowMs = System.currentTimeMillis(),
+                    markFollowStandby = { ts -> ExecutorRuntimeState.markFollowStandby(ts) },
+                )
                 if (!executing) {
                     ExecutorRuntimeState.relayTransportHook?.onKeepAliveStateChanged()
                 }
+            },
+            onUiTaskExecutionStateChanged = { uiExecuting ->
+                ExecutorRuntimeState.setUiTaskExecuting(uiExecuting)
+            },
+            onQueueStatusChanged = { currentAction, queueDepth ->
+                ExecutorRuntimeState.updateTaskQueueState(
+                    currentAction = currentAction,
+                    queueDepth = queueDepth,
+                    activeTaskStartedAtMs = taskEngine.activeTaskStartedAtMs(),
+                    oldestQueuedTaskAtMs = taskEngine.oldestQueuedTaskAtMs(),
+                )
             },
             virtualDisplayExecutor = virtualDisplayHandlers,
             selfUpdateExecutor = SelfUpdateActionHandlers.createAndroid(
@@ -527,12 +627,44 @@ class ExecutorForegroundService : Service() {
                 },
                 isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
             ),
-            programStore = FileGuardedProgramStore(File(filesDir, "guarded_programs")),
+            programStore = programStore,
+            programTriggerCoordinator = programTriggerCoordinator,
             passwordHandoffCoordinator = passwordHandoffCoordinator,
             dhizukuAppExecutor = DhizukuAppActionHandlers.createAndroid(
                 context = this,
                 isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
             ),
+            fileTransferExecutor = FileTransferActionHandlers.createAndroid(
+                context = this,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            ),
+            appLifecycleExecutor = AppLifecycleActionHandlers.createAndroid(
+                context = this,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                isAppPackageOpsEnabledProvider = {
+                    ExecutorRuntimeState.appPackageOpsEnabled.value && configStore.isAppPackageOpsEnabled()
+                },
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            ),
+            systemControlExecutor = SystemControlActionHandlers.createAndroid(
+                context = this,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            ),
+            highRiskExecutor = io.github.wonceylan.wishghost.executor.HighRiskActionHandlers.createAndroid(
+                context = this,
+                sensitiveConfirmGate = sensitiveConfirmGate,
+                switchEnabledProvider = { category ->
+                    ExecutorRuntimeState.isHighRiskSwitchEnabled(category) &&
+                        configStore.isHighRiskSwitchEnabled(category)
+                },
+                wipeArmManager = ExecutorRuntimeState.wipeArmStateManager,
+                isPausedProvider = { ExecutorRuntimeState.isPaused.value || configStore.isPaused() },
+            ),
+            foregroundWindowInspector = {
+                ExecutorRuntimeState.currentAccessibilityService()?.inspectForegroundWindow()
+            },
         )
         uiChangeReporter = UiChangeEventReporter(
             configProvider = { configStore.load() },
@@ -562,6 +694,7 @@ class ExecutorForegroundService : Service() {
         ExecutorRuntimeState.uiEventReporterHook = uiChangeReporter
         ExecutorRuntimeState.notificationEventReporterHook = notificationEventReporter
         ExecutorRuntimeState.passwordHandoffCoordinator = passwordHandoffCoordinator
+        ExecutorRuntimeState.programTriggerRuntimeHook = programTriggerCoordinator
         ExecutorRuntimeState.setForegroundServiceRunning(true)
         ExecutorRuntimeState.hydrateFromStorage(
             paused = configStore.isPaused(),
@@ -570,13 +703,17 @@ class ExecutorForegroundService : Service() {
             sensitiveConfirmEnabled = configStore.isSensitiveConfirmEnabled(),
             relayBundle = configStore.loadBundle(),
             autoFailoverEnabled = configStore.isAutoFailoverEnabled(),
+            appPackageOpsEnabled = configStore.isAppPackageOpsEnabled(),
+            highRiskSwitches = configStore.highRiskSwitchSnapshot(),
         )
 
         ensureNotificationChannel()
         ShizukuManager.addUserServiceLostListener(shizukuUserServiceLostListener)
         ShizukuManager.initialize(this)
         DhizukuManager.initialize(this)
+        prewarmShizukuUserServiceAsync()
         syncDhizukuUninstallProtectionAsync()
+        runCatching { programTriggerCoordinator.restoreScheduledAlarms() }
         ensureBackgroundWatchers()
     }
 
@@ -728,6 +865,12 @@ class ExecutorForegroundService : Service() {
             ACTION_HANDOFF_RESUME -> {
                 passwordHandoffCoordinator.resumeHandoff("notification")
             }
+            ACTION_PROGRAM_TRIGGER_ALARM -> {
+                val triggerId = intent.getStringExtra(EXTRA_TRIGGER_ID)?.trim()
+                if (!triggerId.isNullOrEmpty() && ::programTriggerCoordinator.isInitialized) {
+                    programTriggerCoordinator.onAlarmFired(triggerId, System.currentTimeMillis())
+                }
+            }
             ACTION_MIRROR_ENABLE -> {
                 serviceScope.launch(Dispatchers.IO) {
                     if (::mirrorSwitchCoordinator.isInitialized) {
@@ -802,6 +945,9 @@ class ExecutorForegroundService : Service() {
                 if (ExecutorRuntimeState.notificationEventReporterHook === notificationEventReporter) {
                     ExecutorRuntimeState.notificationEventReporterHook = null
                 }
+                if (ExecutorRuntimeState.programTriggerRuntimeHook === programTriggerCoordinator) {
+                    ExecutorRuntimeState.programTriggerRuntimeHook = null
+                }
                 uiChangeReporter.shutdown()
                 notificationEventReporter.shutdown()
                 ExecutorRuntimeState.setForegroundServiceRunning(false)
@@ -872,6 +1018,41 @@ class ExecutorForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val paused = ExecutorRuntimeState.isPaused.value || configStore.isPaused()
+        val hasConfig = runCatching { configStore.load() != null }.getOrDefault(false)
+        if (paused || !hasConfig || isStoppingForFollowSleep) {
+            return
+        }
+        // ColorOS 划掉最近任务卡片后系统常延迟/忽略 START_STICKY：注册一次性 2 秒后自恢复（零轮询）
+        runCatching {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return@runCatching
+            val restartIntent = Intent(applicationContext, ExecutorForegroundService::class.java)
+                .setAction(ACTION_START_OR_REFRESH)
+            val pi = PendingIntent.getForegroundService(
+                applicationContext,
+                REQ_TASK_REMOVED_RECOVERY,
+                restartIntent,
+                PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val triggerAt = android.os.SystemClock.elapsedRealtime() + TASK_REMOVED_RECOVERY_DELAY_MS
+            alarmManager.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi)
+        }
+    }
+
+    private fun prewarmShizukuUserServiceAsync() {
+        serviceScope.launch(Dispatchers.IO) {
+            runCatching {
+                if (ShizukuManager.refreshStatus(this@ExecutorForegroundService) == ShizukuStatus.READY &&
+                    !ShizukuManager.state.value.isUserServiceBound
+                ) {
+                    ShizukuManager.bindUserService(this@ExecutorForegroundService)
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         followModeCheckJob?.cancel()
         notificationObserverJob?.cancel()
@@ -891,6 +1072,7 @@ class ExecutorForegroundService : Service() {
         }
         ExecutorRuntimeState.setForegroundServiceRunning(false)
         ExecutorRuntimeState.setTaskExecuting(false)
+        ExecutorRuntimeState.setUiTaskExecuting(false)
         if (ExecutorRuntimeState.relayTransportHook === relayClient) {
             ExecutorRuntimeState.relayTransportHook = null
         }
@@ -905,6 +1087,11 @@ class ExecutorForegroundService : Service() {
         }
         if (ExecutorRuntimeState.passwordHandoffCoordinator === passwordHandoffCoordinator) {
             ExecutorRuntimeState.passwordHandoffCoordinator = null
+        }
+        if (::programTriggerCoordinator.isInitialized &&
+            ExecutorRuntimeState.programTriggerRuntimeHook === programTriggerCoordinator
+        ) {
+            ExecutorRuntimeState.programTriggerRuntimeHook = null
         }
         passwordHandoffCoordinator.cancelForPause()
         updateHandoffNotification(null)
@@ -921,6 +1108,7 @@ class ExecutorForegroundService : Service() {
             DhizukuManager.unbindUserService(this)
         }
         relayClient.shutdown()
+        taskEngine.shutdown()
         ocrEngine.close()
         serviceScope.cancel()
         if (::dangerousPermissionSwitchStore.isInitialized) {
@@ -932,6 +1120,10 @@ class ExecutorForegroundService : Service() {
         if (DangerousPermissionSwitches.auditLogger === dangerousSwitchAuditLoggerRef) {
             DangerousPermissionSwitches.auditLogger = null
         }
+        if (ExecutorRuntimeState.auditLogHook === runtimeAuditLogHookRef) {
+            ExecutorRuntimeState.auditLogHook = null
+        }
+        runtimeAuditLogHookRef = null
         auditStore.close()
         super.onDestroy()
     }
@@ -1095,21 +1287,31 @@ class ExecutorForegroundService : Service() {
         if (isStoppingForFollowSleep) return
         if (ExecutorRuntimeState.isPaused.value || configStore.isPaused()) return
         if (ExecutorRuntimeState.followModeState.value != FollowModeState.STANDBY) return
+        // 待机零订阅（WAKE_ONLY eventTypes=0）下禁止 30 分钟跟随休眠停服，避免无自动唤醒路径导致永久断连
+        val wakeOnlyEventTypes = AccessibilityServiceProfilePolicy.specFor(
+            AccessibilityServiceProfile.WAKE_ONLY,
+        ).eventTypes
+        if (!FollowModePolicy.shouldAllowAutoFollowSleep(wakeOnlyEventTypes)) {
+            return
+        }
 
         val nowMs = System.currentTimeMillis()
         val a11yService = ExecutorRuntimeState.currentAccessibilityService()
-        val museInForegroundNow = powerManager.isInteractive && (
-            a11yService?.isMuseCurrentlyInForeground() == true ||
-                (a11yService == null && FollowModePolicy.isMusePackage(ExecutorRuntimeState.foregroundPackage))
-            )
-        if (museInForegroundNow) {
-            ExecutorRuntimeState.recordMuseSeen(nowMs)
-            configStore.setLastMuseSeenMs(nowMs)
-            return
+        val activeProfile = a11yService?.currentActiveProfile()
+            ?: AccessibilityServiceProfilePolicy.resolveCurrentDesiredProfile()
+        // 零订阅待机下禁止 60 秒轮询回退 rootInActiveWindow 或依赖陈旧包名续期，跟随待命续期只靠任务或显式唤醒
+        if (FollowModePolicy.shouldCheckForegroundInIdleTimeout(activeProfile) && powerManager.isInteractive) {
+            val museInForegroundNow = FollowModePolicy.isMusePackage(ExecutorRuntimeState.foregroundPackage)
+            if (museInForegroundNow) {
+                ExecutorRuntimeState.recordMuseSeen(nowMs)
+                configStore.setLastMuseSeenMs(nowMs)
+                return
+            }
         }
 
         val isTaskExecuting = taskEngine.isExecutingTask() || ExecutorRuntimeState.isTaskExecuting.value
         val hasActiveVirtualDisplay = ExecutorRuntimeState.hasActiveVirtualDisplay()
+        val hasActiveHandoff = ExecutorRuntimeState.activeHandoff.value != null
         val shouldSleep = FollowModePolicy.shouldEnterFollowSleep(
             nowMs = nowMs,
             lastMuseSeenMs = ExecutorRuntimeState.lastMuseSeenMs.value,
@@ -1117,6 +1319,7 @@ class ExecutorForegroundService : Service() {
             isPaused = ExecutorRuntimeState.isPaused.value || configStore.isPaused(),
             isTaskExecuting = isTaskExecuting,
             hasActiveVirtualDisplay = hasActiveVirtualDisplay,
+            hasActiveHandoff = hasActiveHandoff,
         )
         if (shouldSleep) {
             enterFollowSleep()
@@ -1139,6 +1342,11 @@ class ExecutorForegroundService : Service() {
         }
         if (ExecutorRuntimeState.notificationEventReporterHook === notificationEventReporter) {
             ExecutorRuntimeState.notificationEventReporterHook = null
+        }
+        if (::programTriggerCoordinator.isInitialized &&
+            ExecutorRuntimeState.programTriggerRuntimeHook === programTriggerCoordinator
+        ) {
+            ExecutorRuntimeState.programTriggerRuntimeHook = null
         }
         uiChangeReporter.shutdown()
         notificationEventReporter.shutdown()
@@ -1441,9 +1649,11 @@ class ExecutorForegroundService : Service() {
         const val ACTION_MIRROR_ENABLE = "io.github.wonceylan.wishghost.action.MIRROR_ENABLE"
         const val ACTION_MIRROR_DISABLE = "io.github.wonceylan.wishghost.action.MIRROR_DISABLE"
         const val ACTION_MIRROR_SYNC = "io.github.wonceylan.wishghost.action.MIRROR_SYNC"
+        const val ACTION_PROGRAM_TRIGGER_ALARM = "io.github.wonceylan.wishghost.action.PROGRAM_TRIGGER_ALARM"
         const val ACTION_STOP_SERVICE = "io.github.wonceylan.wishghost.action.STOP_SERVICE"
         const val EXTRA_MIRROR_REASON = "mirror_reason"
         const val EXTRA_RELAY_PROFILE_INDEX = "relay_profile_index"
+        const val EXTRA_TRIGGER_ID = "trigger_id"
 
         private const val REQ_OPEN_UI = 2001
         private const val REQ_TOGGLE_PAUSE = 2002
@@ -1452,6 +1662,8 @@ class ExecutorForegroundService : Service() {
         private const val REQ_MIRROR_OPEN_UI = 2005
         private const val REQ_MIRROR_DISABLE = 2006
         private const val REQ_RELAY_SWITCH_OPEN_UI = 2007
+        private const val REQ_TASK_REMOVED_RECOVERY = 2008
+        private const val TASK_REMOVED_RECOVERY_DELAY_MS = 2_000L
 
         fun startOrRefresh(context: Context) {
             val intent = Intent(context, ExecutorForegroundService::class.java)
@@ -1518,6 +1730,13 @@ class ExecutorForegroundService : Service() {
         fun sendMirrorSync(context: Context) {
             val intent = Intent(context, ExecutorForegroundService::class.java)
                 .setAction(ACTION_MIRROR_SYNC)
+            context.startForegroundService(intent)
+        }
+
+        fun fireProgramTriggerAlarm(context: Context, triggerId: String) {
+            val intent = Intent(context, ExecutorForegroundService::class.java)
+                .setAction(ACTION_PROGRAM_TRIGGER_ALARM)
+                .putExtra(EXTRA_TRIGGER_ID, triggerId)
             context.startForegroundService(intent)
         }
     }

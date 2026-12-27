@@ -370,6 +370,32 @@ class EncryptedPairingConfigStore internal constructor(
         kv.edit { putBoolean(KEY_UNINSTALL_PROTECTION_ENABLED, enabled) }
     }
 
+    /**
+     * 应用安装/卸载/清缓存本地手动开关（默认关闭；仅限用户在手机端 MainActivity 手动拨动，
+     * 严禁暴露任何远端或 MCP 开关控制动作；开启后仍须逐次经主屏确认档弹窗放行）。
+     */
+    fun isAppPackageOpsEnabled(): Boolean = kv.getBoolean(KEY_APP_PACKAGE_OPS_ENABLED, false)
+
+    fun setAppPackageOpsEnabled(enabled: Boolean) {
+        kv.edit { putBoolean(KEY_APP_PACKAGE_OPS_ENABLED, enabled) }
+    }
+
+    /**
+     * 第四批高风险能力独立本地手动开关（全部默认关闭，仅限手机端 MainActivity 手动拨动，无远端控制面）。
+     */
+    fun isHighRiskSwitchEnabled(category: io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch): Boolean =
+        kv.getBoolean(category.prefsKey, false)
+
+    fun setHighRiskSwitchEnabled(
+        category: io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch,
+        enabled: Boolean,
+    ) {
+        kv.edit { putBoolean(category.prefsKey, enabled) }
+    }
+
+    fun highRiskSwitchSnapshot(): Map<io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch, Boolean> =
+        io.github.wonceylan.wishghost.guard.HighRiskCapabilitySwitch.entries.associateWith { isHighRiskSwitchEnabled(it) }
+
     private fun persistBundleLocked(bundle: RelayProfileBundle, syncLegacyKey: Boolean) {
         val encryptedBundle = cipher.encrypt(RelayProfileBundleCodec.toJson(bundle))
         val encryptedLegacy = if (syncLegacyKey) {
@@ -397,5 +423,6 @@ class EncryptedPairingConfigStore internal constructor(
         private const val KEY_FOLLOW_SLEEPING = "follow_sleeping"
         private const val KEY_SENSITIVE_CONFIRM_ENABLED = "sensitive_confirm_enabled"
         private const val KEY_UNINSTALL_PROTECTION_ENABLED = "dhizuku_uninstall_protection_enabled"
+        private const val KEY_APP_PACKAGE_OPS_ENABLED = "app_package_ops_enabled_v1"
     }
 }

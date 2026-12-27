@@ -155,17 +155,44 @@ AAD = UTF8(
 }
 ```
 
-### 5.3 技能回放（Guarded Programs，v0.4.6 新增）
+### 5.3 技能回放（Guarded Programs，v0.4.6 新增；第三批下半升级控制流与本地触发器）
 
-允许将多步操作打包为带前置条件守卫（`expect`）与参数占位（`{{param}}`）的 JSON 程序，在手机执行器本地确定性逐步执行并持久化为可回放技能。
+允许将多步操作打包为带前置条件守卫（`expect`）、控制流（`wait_for` / `if` / `loop` / `set_var`）、变量与参数占位（`{{param}}` / `{{var}}`）、单步失败策略（`on_fail`）及本地触发器（`program.trigger`）的 JSON 程序，在手机执行器本地确定性逐步执行并持久化为可回放技能。旧版线性程序定义完全向后兼容，所有新增字段均为可选。
 
-#### 新增动作列表
+#### 动作列表
 | 动作 (`action`) | 说明 |
 | :--- | :--- |
-| `program.save` | 校验并持久化保存程序至手机本地（`name`、`description`、`params`、`steps`），记录 `created_at_sec` 与 `updated_at_sec`。 |
-| `program.list` | 列出已保存程序元数据（`name`、`description`、`created_at_sec`、`updated_at_sec`、`step_count`、参数声明）。**绝不回传 `default_value` 或任何敏感参数值**。 |
+| `program.save` | 校验并持久化保存程序至手机本地（`name`、`description`、`params`、`variables`、`steps`、`max_total_steps`、`max_duration_ms`），记录 `created_at_sec` 与 `updated_at_sec`。 |
+| `program.list` | 列出已保存程序元数据（`name`、`description`、`created_at_sec`、`updated_at_sec`、`step_count`、参数声明、控制流/条件摘要 `control_flow`、触发器摘要 `triggers`）。**绝不回传 `default_value`、敏感参数值或触发器参数明文**。 |
 | `program.run` | 按已保存 `name` 回放，或直接下发内联 `program` 执行（支持 `save_on_success: true` 在全部步骤成功后自动保存）。运行时传入 `args` 替换 `{{param}}`，缺参直接返回 `ERR_MISSING_PARAM` 且不执行任何步骤。 |
-| `program.delete` | 按 `name` 删除已保存程序；不存在返回 `ERR_PROGRAM_NOT_FOUND`。 |
+| `program.delete` | 按 `name` 删除已保存程序，并自动联动删除其绑定的全部触发器与系统 `AlarmManager` 定时任务；不存在返回 `ERR_PROGRAM_NOT_FOUND`。 |
+| `program.trigger` | 绑定与管理本地触发器：`op` 支持 `bind` / `list` / `delete` / `enable` / `disable`。支持三类触发器：`schedule`（`AlarmManager` 一次性 `once` / 每日 `daily`，重启后自动恢复）、`notification`（包名 + 关键词匹配现有通知监听，前置黑名单拒绝与 OTP 屏蔽）、`app_open`（无障碍前台变化，仅在已有任务/监听活跃时判定，待机零轮询）。触发器**默认关闭（`enabled=false`）**，本地持久化，触发执行写审计并经既有 `event.notification` 事件通道（`payload.event="program_triggered"`，免改中继）上报脑端。 |
+
+#### 控制流步骤与硬封顶约束
+1. **`wait_for`**：等待 `text`/`ref`/`view_id`/`package_name`/`fingerprint` 出现，支持 `timeout_ms`（`0..30000`，默认 `5000`）与 `on_timeout`（`stop` / `skip` / `goto:<label>`）或 `timeout_goto`；超时且策略为 `stop` 时返回 `ERR_WAIT_TIMEOUT`；黑名单或一键停用始终立即硬停。
+2. **`if`**：支持 UI 条件（`ui_exists` / `ui_not_exists`，按 `text`/`ref`/`view_id`/`package_name`/`fingerprint` 判定）与变量条件（`var` + `op`: `equals`/`not_equals`/`contains`/`gt`/`gte`/`lt`/`lte`/`truthy`/`falsy`/`exists`/`not_exists`），按 `then_goto` / `else_goto` 跳转到指定 `label` / 索引 / `next` / `end` / `fail`。
+3. **`loop`**：支持内联子步骤块（`steps`，最大嵌套 2 层）或 `goto` 回跳两种模式，强制要求 `max_iterations` / `count` 在 `1..20` 范围内（硬封顶），可选 `while` / `until` 条件、循环计数变量 `var`（并维护 `_loop_index`）及 `on_limit`（`continue` / `fail` -> `ERR_PROGRAM_LIMIT_EXCEEDED`）。
+4. **变量与失败策略**：支持顶层 `variables`、`set_var`（`value` / `increment`）、步骤 `save_as` / `save_field` 与动态 `{{var}}` 引用；每步可选 `on_fail: "stop" | "skip"`（默认 `"stop"`），但安全硬拒绝、一键停用、用户拒绝确认、总超时与硬封顶错误绝不允许被 `skip` 跳过。
+5. **硬封顶（防死循环与待机耗电）**：静态步骤总数 `<= 50`、单次运行动态总步数 `max_total_steps` 硬上限 `100`、单循环次数硬上限 `20`、程序总时长 `max_duration_ms` 硬上限 `180,000 ms`（默认 `120,000 ms`）、触发器总数上限 `20`（单程序上限 `8`）、触发器冷却 `cooldown_sec` 下限 `10s`（默认 `60s`）。
+
+#### 触发执行主动事件（经 `event.notification` 通道）
+为在不改动盲中继 `/v1/events` 白名单的前提下直达脑端，触发器执行完成/失败后复用了外层 `msg_type = "event.notification"` 加密信封（共享 `EventSeqStore`），内层载荷通过 `event = "program_triggered"` 区分：
+```json
+{
+  "event": "program_triggered",
+  "trigger_id": "trg-0123456789ab",
+  "trigger_type": "schedule",
+  "program_name": "morning_check",
+  "task_id": "trg-run-0123456789abcdef",
+  "phase": "completed",
+  "ok": true,
+  "code": "OK",
+  "duration_ms": 1240,
+  "triggered_at_ms": 1766800000000,
+  "matched_package": null,
+  "summary": "trigger=trg-0123456789ab(schedule) -> program=morning_check completed(OK) in 1240ms"
+}
+```
 
 #### JSON 程序结构示例
 ```json
@@ -263,6 +290,73 @@ AAD = UTF8(
 2. **本地脱敏与零上传**：OCR 图像仅在内存中临时处理并在 `finally` 立即回收，绝不写磁盘、绝不上传；所有 OCR 输出文本在返回与候选展示前均强制经 `SensitiveDataRedactor` 对验证码/银行卡号/身份证号/明文 Token 打码（`[REDACTED]`）并计入 `redacted_count`。
 3. **三档安全闸门同样生效**：黑名单/敏感 Activity 熔断、支付/密码/验证码硬拒绝（`ERR_SENSITIVE_NODE_BLOCKED`，含脱敏块硬拒绝）及敏感词主屏本地弹窗确认（`ERR_USER_DENIED` / `ERR_CONFIRM_TIMEOUT` / `ERR_CONFIRM_UNAVAILABLE`）全程强制生效；本地审计日志仅记录触发原因、块数量、匹配类型与脱敏计数，绝不落盘敏感正文。
 
+### 5.6 第一批扩展远程动作（主屏截图、全局动作、媒体与硬件控制，v0.6.13+）
+
+全部复用现有加密信封通道，不引入任何新第三方依赖，且均受一键停用（`ERR_EXECUTOR_PAUSED`）与本地哈希链审计约束：
+
+| 动作 (`action`) | 类别 | 参数 (`params`) | 安全与边界说明 |
+| :--- | :--- | :--- | :--- |
+| `ui.capture` | 只读 | `max_width` (`1..8192`, 默认 `720`), `quality` (`1..100`, 默认 `70`) | 经无障碍 `takeScreenshot`（API 30+）返回 Base64 JPEG，按 `CaptureEnvelopeBudget` 自适应降档至信封预算内；前台命中黑名单/敏感 Activity/敏感设置页/可见密码输入框或 `FLAG_SECURE` 黑帧时硬拒绝，与 `ui.tree` 融合拦截口径一致；审计仅记尺寸与字节数。 |
+| `ui.global_action` | 受控操作 | `action` (`notifications` \| `quick_settings` \| `recents` \| `split_screen` \| `lock_screen` \| `power_dialog`) | 经无障碍 `performGlobalAction` 执行；前台命中安全黑名单/敏感页时硬拒绝，确认档走本地确认闸门；机型或系统版本不支持时返回 `ERR_UNSUPPORTED_ON_DEVICE`。 |
+| `media.control` | 受控操作 | `command` (`play_pause` \| `next` \| `previous` \| `stop`), 可选 `package_name` | 经 `MediaSessionManager.getActiveSessions`（绑定 `MuseNotificationListenerService`）控制活跃媒体会话；通知监听未授权返回 `ERR_NOTIFICATION_LISTENER_INACTIVE`；无活跃会话返回 `ERR_NO_ACTIVE_MEDIA_SESSION`（绝不假成功）。 |
+| `device.torch` | 受控操作 | `enabled` (`bool`, 必填) | 经 `CameraManager.setTorchMode` 开关闪光灯；无闪光灯硬件返回 `ERR_UNSUPPORTED_ON_DEVICE`，相机被占用返回 `ERR_DEVICE_BUSY`。 |
+| `device.vibrate` | 受控操作 | `duration_ms` (`1..5000`, 默认 `200`), 可选 `amplitude` (`1..255`) | 经 `VibratorManager`/`Vibrator` 触发有上限单次震动；无震动马达返回 `ERR_UNSUPPORTED_ON_DEVICE`。 |
+| `device.tts` | 受控操作 | `text` (`1..500` 字符, 必填), 可选 `language` / `speech_rate` (`0.25..4.0`) / `pitch` (`0.25..4.0`) | 经系统 `TextToSpeech` 本地朗读：严格按需懒初始化、待机零开销、用完在 `finally` 立即 `stop()+shutdown()` 释放；审计仅记字符长度与耗时，绝不落盘朗读正文。 |
+
+### 5.7 第二批扩展远程动作（强停应用、白名单文件导入导出、应用安装/卸载/清缓存，v0.6.13+）
+
+全部复用现有加密信封通道，零新增第三方依赖，严格维持现有危险权限五开关与安全黑名单口径不变，并全部记入本地哈希链审计：
+
+| 动作 (`action`) | 类别 | 参数 (`params`) | 安全护栏与校验口径 |
+| :--- | :--- | :--- | :--- |
+| `app.force_stop` | 应用生命周期 | `package_name` (必填) | 经 Shizuku shell 身份执行 `am force-stop`；护栏与 `app.freeze` 一致（自身/Dhizuku/Shizuku/系统关键/付款银行钱包密码敏感应用硬拒绝）；强停后经 `ps`/`pidof` 回读进程状态验证（最多 3 次短轮询），仍有进程存活或无法回读时绝不假成功；Shizuku 不可用明确返回 `ERR_SHIZUKU_INACTIVE`。 |
+| `file.list` | 白名单文件 | `path` (必填), 可选 `limit` (`1..500`, 默认 `200`), `include_hidden` (`bool`) | 仅允许 `/sdcard/Download`、`/sdcard/Documents`、`/sdcard/DCIM`、`/sdcard/Pictures` 及 WishGhost 自身外部目录；词法拦截 `..`/`.`/控制字符，物理 `toRealPath()`+逐级 `isSymbolicLink()` 防符号链接逃逸；白名单外硬拒绝 `ERR_PATH_NOT_ALLOWED`；审计仅记路径与条目数。 |
+| `file.read` | 白名单文件 | `path` (必填), 可选 `offset` (`>=0`, 默认 `0`), `length` (`1..122880`, 默认 `122880`) | 单片上限 `122,880 B`（`120 KiB`），对齐 `256 KiB` 信封预算（双重 Base64 + JSON 元数据 + GCM Tag 后外层信封约 `223 KiB`，留足 ~39 KiB 余量）；返回 `data_base64`、`total_size`、`chunk_sha256`、全文件 `sha256`、`eof`、`next_offset` 供脑端拼装校验；读出文件上限 `100 MiB`；审计仅记路径/偏移/大小/哈希，不记内容。 |
+| `file.write` | 白名单文件 | `path` (必填), `data_base64` (必填), 可选 `offset` (`>=0`), `upload_id` (多片必填), `total_size` (`0..52428800`), `sha256` (`final=true` 必填), `chunk_sha256`, `final` (默认 `true`), `overwrite` (默认 `true`) | 仅白名单目录，单文件写入上限 `50 MiB`，单片上限 `120 KiB`；先写入同父目录 `.wishghost-tmp-<id>.part` 临时文件，`final=true` 时校验总大小与全文件 `sha256` 后原子改名落盘（失败或哈希不符立即删除临时文件并返回 `ERR_HASH_MISMATCH`）；严禁覆盖系统/其他应用私有文件/目录/符号链接；审计仅记路径/大小/哈希，不记内容。 |
+| `file.delete` | 白名单文件 | `path` (必填) | 仅允许删除白名单内单个普通文件（禁止目录、白名单根目录与符号链接），强制走主屏本地敏感确认档（不受普通敏感词开关/白名单/会话免弹豁免，拒绝/超时/锁屏返回对应确认错误）；审计记路径/大小/哈希。 |
+| `app.install` | 应用生命周期（手动开关+确认档） | `apk_path` (必填, 白名单内 `.apk`), 可选 `expected_package_name`, `expected_sha256`, `channel` (`auto`\|`dhizuku`\|`shizuku`) | 必须同时满足：本地独立手动开关开启（默认关，否则 `ERR_APP_MANAGEMENT_DISABLED`）+ 主屏逐次确认档；**远程 APK 字节/URL 直装及白名单外路径硬拒绝 `ERR_UNKNOWN_SOURCE_INSTALL_BLOCKED`**；自身包硬拒绝（继续走 `update.install` 原护栏）；敏感/受保护/系统关键包硬拒绝；经 Dhizuku/Shizuku 静默安装后回读系统包名、版本号与签名证书校验，不假成功。 |
+| `app.uninstall` | 应用生命周期（手动开关+确认档） | `package_name` (必填), 可选 `channel` (`auto`\|`dhizuku`\|`shizuku`) | 必须满足本地独立手动开关开启 + 主屏逐次确认档；自身/Dhizuku/Shizuku/受保护应用/全部系统应用/黑名单应用硬拒绝 `ERR_UNINSTALL_PROTECTED_BLOCKED`；卸载后回读确认包已移除，不假成功。 |
+| `app.clear_cache` | 应用生命周期（手动开关+确认档） | `package_name` (必填) | 必须满足本地独立手动开关开启 + 主屏逐次确认档；护栏与 `freeze` 一致；**仅清缓存不清数据**（经 Shizuku `IPackageManager.deleteApplicationCacheFilesAsUser` + 外部 `cache` 子目录清理，绝不调用 `pm clear`，传 `clear_data`/`include_data` 参数直接拒绝）。 |
+
+### 5.8 第三批上半扩展远程动作（通知交互、深链启动、系统开关、权限改写、只读诊断、只读 Shell 白名单，v0.6.13+）
+
+全部复用现有加密信封通道，零新增依赖，AIDL 契约升级 `17 -> 18`（新增方法 `42..45`），危险权限五开关与黑名单口径不变，全链路记入哈希链审计：
+
+| 动作 (`action`) | 类别 | 参数 (`params`) | 安全护栏、通道与降级口径 |
+| :--- | :--- | :--- | :--- |
+| `notifications.list` | 只读 | 可选 `package_name`、`limit` (`1..100`, 默认 `50`)、`include_ongoing` (默认 `true`) | 经 `MuseNotificationListenerService.activeNotifications` 读取；未授权/未绑定返回 `ERR_NOTIFICATION_LISTENER_INACTIVE`；黑名单包硬丢弃（查询黑名单包返 `ERR_BLACKLISTED_PACKAGE`）；标题与正文按现有通知队列脱敏截断口径处理，**验证码类通知直接隐藏正文**（`text=""`, `otp_suppressed=true`）；审计仅记计数。 |
+| `notifications.act` | 系统控制 | `key` (必填), `action` (`dismiss`\|`open`\|`action_button`\|`reply`), 可选 `action_index`, `action_title`, `reply_text` (`1..500`) | 经 `MuseNotificationListenerService` 执行；未授权返 `ERR_NOTIFICATION_LISTENER_INACTIVE`，通知不存在返 `ERR_NOTIFICATION_NOT_FOUND`，黑名单应用硬拒绝；不可清除通知 `dismiss` 明确报错不假成功；**快捷回复（`reply`）及敏感词按钮强制走本地敏感确认档**；审计不记回复正文或通知内容。 |
+| `app.launch`（扩展） | 受控操作 | 可选 `package_name`、`uri`、`activity_name`、`extras` (字符串键值 `<=20` 条) | 仅允许 `ACTION_VIEW` 深链与显式 Activity（禁止任意 `intent_action` 与 `file`/`content`/`javascript`/`data`/`intent`/`tel`/`sms`/支付 scheme）；启动前校验解析落点及所有深链候选应用黑名单与敏感 Activity；**`extras` 禁止传入密码/验证码/凭证/Token 类键名**（`ERR_SENSITIVE_NODE_BLOCKED`）；审计不记 extras 值。 |
+| `settings.get` | 只读 | 可选 `key` / `keys` / `stream`（省略读全量白名单） | 白名单项：`brightness`、`brightness_mode`、`volume`（`volume_media`/`volume_ring`/`volume_alarm`/`volume_notification`）、`auto_rotate`、`dnd`、`wifi`、`bluetooth`、`location`、`airplane_mode`；优先 Android 结构化 API，缺失时按需兜底 Shizuku `settings get`。 |
+| `settings.set` | 系统控制 | `key` (必填), `value` (必填), 可选 `stream`, `disable_auto` | 逐项使用可行通道（`AudioManager`/`NotificationManager`/`Settings.System`/Shizuku shell）并在写后强制回读验证；通道不可用返 `ERR_SHIZUKU_INACTIVE`，机型/ROM 不支持或回读未生效返 `ERR_UNSUPPORTED_ON_DEVICE`（绝不假成功）；高影响项（`airplane_mode`/`wifi`/`bluetooth`/`location`/`dnd`）强制走本地确认档。 |
+| `appops.set` | 系统控制（确认档） | `package_name`, `op`, `mode` (`allow`\|`ignore`\|`deny`\|`default`\|`foreground`) | 经 Shizuku `cmd appops set` 执行后以 `cmd appops get` 回读验证；自身包/Dhizuku/Shizuku/系统关键/敏感应用硬拒绝，禁止放行提权类 op（`ERR_PRIVILEGE_ESCALATION_BLOCKED`），强制走本地确认档。 |
+| `app.permission_set` | 系统控制（确认档） | `package_name`, `permission` (`android.permission.*` 运行时白名单), `state` (`grant`\|`revoke`) | 经 Shizuku `pm grant/revoke` 执行后以 `dumpsys package` + `PackageManager.checkPermission` 双重回读验证；自身包/系统关键/敏感应用及非运行时特权权限硬拒绝，强制走本地确认档。 |
+| `device.storage` | 只读诊断 | `{}` | 经 `StatFs` 读取 `/data`、外部存储、`/system` 分区容量与可用空间，零特殊权限。 |
+| `apps.usage` | 只读诊断 | 可选 `hours` (`1..720`), `top_n` (`1..100`), `package_name` | 优先 Android `UsageStatsManager` + `NetworkStatsManager`（需已授 `PACKAGE_USAGE_STATS`），否则降级 Shizuku `dumpsys usagestats`（标明 `network_stats_available=false`）；二者均不可用明确返 `ERR_PERMISSION_DENIED` 不偷开权限。 |
+| `device.processes` | 只读诊断 | 可选 `package_name`, `limit` (`1..300`), `sort_by` (`rss`\|`pid`\|`name`) | 经 Shizuku `ps -A -o PID,PPID,USER,RSS,STAT,NAME`（兜底 `PID,NAME`）读取进程列表，不采集命令行参数防泄露；Shizuku 不可用返 `ERR_SHIZUKU_INACTIVE`。 |
+| `device.wifi` | 只读诊断 | 可选 `include_scan` (默认 `true`), `limit` (`1..100`) | 优先 Shizuku `cmd wifi status`/`dumpsys wifi` 兜底 `WifiManager`/`ConnectivityManager`；**强制对所有 SSID 与 BSSID 脱敏打码**，绝不主动开启 WiFi 或触发 `startScan()`；审计不记 SSID/BSSID。 |
+| `device.location` | 只读诊断 | 可选 `provider` (`auto`\|`fused`\|`gps`\|`network`\|`passive`) | 仅读取系统缓存的 `getLastKnownLocation`；**未授定位权限明确返 `ERR_PERMISSION_DENIED`、系统定位关闭明确报错，绝不自动申请权限或偷开定位**；审计严禁记录经纬度。 |
+| `shell.readonly` | 只读白名单 | `template` (`dumpsys_service`\|`settings_get`\|`pm_list`\|`getprop`\|`ping`) + 模板专用参数，可选 `timeout_ms` (`1000..10000`), `max_output_bytes` (`256..65536`) | 经 Shizuku `ProcessBuilder(argv)` 执行预置只读模板；**严禁任意命令字符串拼接或元字符/选项注入**（`ERR_TEMPLATE_NOT_ALLOWED`/`ERR_INVALID_PARAMS`）；输出经敏感信息脱敏与字节/超时双上限截断；审计仅记模板名、退出码与字节数，绝不记输出正文。 |
+
+### 5.9 第四批高风险能力扩展（独立本地手动开关 + 逐次确认档，v0.6.13+）
+
+全部复用现有加密信封通道，零新增依赖；Shizuku AIDL 契约升级 `18 -> 19`（新增方法 `46: executeShellCommand`），Dhizuku AIDL 末尾追加 `lockNow` / `wipeData`；不改变既有五类危险权限开关口径与黑名单策略。**总原则：6 类独立本地手动开关全部默认关闭、仅手机主屏 UI 可拨、无任何远端/MCP 开关或武装控制面（调用远端控制动作一律 `ERR_UNSUPPORTED_ACTION`）；开关开启后每次调用仍强制逐次弹出手机主屏确认档（不受低风险白名单、会话免弹或普通敏感词开关豁免）；审计绝不记录敏感正文；自身包、紧急呼叫、受保护卸载、未知来源 APK 直装永不放宽。**
+
+| 动作 (`action`) | 独立开关（默认关） | 参数 (`params`) | 安全护栏、确认档、脱敏与审计口径 |
+| :--- | :--- | :--- | :--- |
+| `shell.exec` | `shell_exec` | `command` (`1..2048`), 可选 `timeout_ms` (`1000..30000`, 默认 `10000`), `max_output_bytes` (`256..65536`, 默认 `16384`) | 经 Shizuku UserService 执行受限 Shell；**禁止后台常驻（`&`/`nohup`/`setsid`/`screen`/`tmux`/`crontab`）与交互式命令（`sh`/`bash`/`su`/`vi`/`top`/`less`/`tail -f`/无 `-d` 的 `logcat`/`nc -l`）**（`ERR_COMMAND_NOT_ALLOWED`）；硬拦截 `pm install`/自身包篡改卸载/紧急拨号/shell 擦除；逐次主屏确认；输出经 `SensitiveDataRedactor` 脱敏，回读 exit code；**审计仅记命令 SHA-256 哈希、长度、退出码与字节数，绝不记原文敏感段**。 |
+| `data.sms_list` | `personal_data` | 可选 `box` (`all`\|`inbox`\|`sent`), `since_ms`, `limit` (`1..50`, 默认 `20`), `offset` (`0..10000`) | 经系统 `Telephony.Sms` ContentProvider 只读查询；须已手动授 `READ_SMS`，未授直接返 `ERR_PERMISSION_DENIED`（绝不偷开）；逐次主屏确认；号码脱敏、验证码正文屏蔽（`[OTP_REDACTED]`）、正文脱敏截断（`<=200`）；**审计仅记返回条数与脱敏计数**。 |
+| `data.contacts` | `personal_data` | 可选 `query` (`<=64`), `limit` (`1..50`, 默认 `20`), `offset` (`0..10000`) | 经系统 `ContactsContract` ContentProvider 只读查询；须已手动授 `READ_CONTACTS`（未授返 `ERR_PERMISSION_DENIED`）；逐次主屏确认；电话与邮箱全部脱敏打码、每联系人最多 5 项；**审计仅记计数**。 |
+| `data.calendar` | `personal_data` | 可选 `start_ms`, `end_ms` (跨度 `<=365d`), `limit` (`1..50`, 默认 `20`), `offset` (`0..10000`) | 经系统 `CalendarContract.Events` ContentProvider 只读查询；须已手动授 `READ_CALENDAR`（未授返 `ERR_PERMISSION_DENIED`）；逐次主屏确认；标题/描述/地点经脱敏与长度截断；**审计仅记计数**。 |
+| `telephony.call` | `telephony` | `phone_number` (必填, `3..20` 位数字，禁 `*`/`#` USSD) | **紧急号码（110/119/120/122/911/112/999/000 及系统 `isEmergencyNumber` 等）最高优先级永不放宽硬拒绝 `ERR_EMERGENCY_CALL_BLOCKED`**；须 `telephony` 开关开启 + 已授 `CALL_PHONE` + 逐次主屏确认；经 `TelecomManager`/`ACTION_CALL` 外呼；**审计仅记脱敏号码**。 |
+| `telephony.sms_send` | `telephony` | `phone_number` (必填), `message` (`1..500`) | 紧急号码同样硬拒绝 `ERR_EMERGENCY_CALL_BLOCKED`；须 `telephony` 开关开启 + 已授 `SEND_SMS` + 逐次主屏确认；经 `SmsManager` 发送并校验系统发送回执；**审计仅记脱敏号码、正文长度与哈希，绝不记正文**。 |
+| `device.camera_capture` | `sensor_capture` | 可选 `facing` (`back`\|`front`), `max_width` (`1..8192`, 默认 `1080`), `quality` (`1..100`, 默认 `75`) | 须 `sensor_capture` 开关开启 + 已授 `CAMERA` + **亮屏未锁屏**（息屏/锁屏硬拒绝 `ERR_SCREEN_LOCKED_OR_OFF`）+ 逐次主屏确认；标准 Camera2 拍照（系统隐私指示灯不绕过），内存自适应压缩遵循 `ui.capture` 同口径信封预算不落盘；**审计仅记镜头、尺寸与字节数**。 |
+| `device.mic_record` | `sensor_capture` | `duration_sec` (`1..60` 硬上限), 可选 `format` (`m4a`\|`3gp`) | 须 `sensor_capture` 开关开启 + 已授 `RECORD_AUDIO` + 逐次主屏确认；标准 `MediaRecorder` 限时录音（系统麦克风指示灯不绕过），落盘于应用白名单外部目录 `recordings/` 并返回路径与 SHA-256 供 `file.read` 分片取回；**审计仅记时长、格式、字节数与哈希**。 |
+| `clipboard.get` | `clipboard` | `{}` | 须 `clipboard` 开关开启 + **WishGhost 处于前台**（后台受 Android 10+ 限制明确返 `ERR_CLIPBOARD_BACKGROUND_RESTRICTED`，绝不做钩子绕过系统限制）+ 逐次主屏确认；读取结果自动屏蔽验证码并脱敏截断（`<=8192`）；**审计仅记长度与脱敏计数**。 |
+| `clipboard.set` | `clipboard` | `text` (`<=4096`), 可选 `label` (`1..64`), `sensitive` (bool) | 须 `clipboard` 开关开启 + 逐次主屏确认；长度硬上限 `4096` 字符；**审计仅记长度与哈希，绝不记正文**。 |
+| `device.lock` | `device_admin` | `{}` | 须 `device_admin` 开关开启 + 逐次主屏确认；依次尝试 Dhizuku `DevicePolicyManager.lockNow`、无障碍 `GLOBAL_ACTION_LOCK_SCREEN`、Shizuku `KEYCODE_SLEEP`（均不可用返 `ERR_UNSUPPORTED_ON_DEVICE`，不假成功）；审计记通道。 |
+| `device.wipe` | `device_admin` + **本地 UI 时效预武装** | 可选 `reason` (`1..128`), `wipe_external_storage` (默认 `false`) | **双重默认关闭**：(1) `device_admin` 开关关时硬拒绝 `ERR_HIGH_RISK_SWITCH_DISABLED`；(2) 未在手机主屏 UI 预先手动武装（限时 5 分钟、重启归零、无远端武装接口）或已过期时硬拒绝 `ERR_WIPE_NOT_ARMED`，**远程单方永远不能触发擦除**；(3) 到达后仍须在主屏弹窗手工输入本地生成的 6 位二次确认口令，任一拒绝/超时/失败立即撤防，单次消费后经 Dhizuku `wipeData` 提交；**审计绝不记录口令明文**。 |
+
 ---
 
 ## 6. 连接与心跳状态机（手机端）
@@ -339,9 +433,33 @@ AAD = UTF8(
 | `ERR_PROGRAM_NOT_FOUND` | 技能回放层 | 未找到指定名称的已保存 Guarded Program |
 | `ERR_EXPECT_FAILED` | 技能回放层 | 程序步骤的 `expect` 前置条件不符（或超时未满足），已立即停步 |
 | `ERR_MISSING_PARAM` | 技能回放层 | 程序运行时缺少必需的 `{{param}}` 参数，已拒绝执行 |
+| `ERR_WAIT_TIMEOUT` | 技能回放层 | `wait_for` 步骤在 `timeout_ms` 内未匹配目标界面条件且超时策略为 `stop` |
+| `ERR_PROGRAM_LIMIT_EXCEEDED` | 技能回放层 | 程序执行触达总步数（`<=100`）、单循环次数（`<=20`）或运行变量上限硬封顶 |
+| `ERR_TRIGGER_NOT_FOUND` | 技能触发器层 | `program.trigger` 指定的 `trigger_id` 不存在 |
+| `ERR_TRIGGER_LIMIT_EXCEEDED` | 技能触发器层 | 触发器数量超出硬上限（设备总上限 `20`、单程序上限 `8`） |
 | `ERR_HANDOFF_TIMEOUT` | 密码交接层 | 等待用户在主屏填写密码/验证码超时，未恢复原任务 |
 | `ERR_OCR_AMBIGUOUS_MATCH` | 端侧 OCR 层 | OCR 命中多个候选文本块，拒绝盲点并返回已脱敏候选列表 |
 | `ERR_OCR_UNAVAILABLE` | 端侧 OCR 层 | 端侧 OCR 引擎不可用、截图帧采集失败或本地识别异常 |
+| `ERR_SECURE_WINDOW_SUSPECTED` | 安全窗口层 | 截图检测到 `FLAG_SECURE` 系统拒绝或纯黑安全帧，已拒绝返回图像 |
+| `ERR_UNSUPPORTED_ON_DEVICE` | 能力层 | 当前机型硬件、系统版本或 ROM 不支持目标能力（如全局动作、闪光灯、震动马达、API < 30 无障碍截图、本地 TTS 不可用） |
+| `ERR_NO_ACTIVE_MEDIA_SESSION` | 媒体控制层 | 当前无活跃媒体会话（或目标包名无活跃会话），明确拒绝而非假成功 |
+| `ERR_NOTIFICATION_LISTENER_INACTIVE` | 媒体控制层 | 系统通知使用权未授权，无法查询或控制活跃媒体会话 |
+| `ERR_UNINSTALL_PROTECTED_BLOCKED` | 边界/应用管理层 | 试图卸载 WishGhost 自身、Shizuku/Dhizuku、受保护组件、系统应用或黑名单应用，硬拒绝 |
+| `ERR_UNKNOWN_SOURCE_INSTALL_BLOCKED` | 边界/应用管理层 | 试图通过远程 APK 字节/URL 或白名单外路径直装未知来源 APK，硬拒绝（永不放宽） |
+| `ERR_PATH_NOT_ALLOWED` | 文件白名单层 | 文件路径不在白名单目录内、包含 `..`/`.`/非法字符或命中符号链接逃逸，硬拒绝 |
+| `ERR_FILE_NOT_FOUND` | 文件白名单层 | 白名单内目标文件或目录不存在 |
+| `ERR_FILE_TOO_LARGE` | 文件白名单层 | 文件总大小或分片大小超出允许上限（写入 `50 MiB` / 读出 `100 MiB` / 单片 `120 KiB`） |
+| `ERR_HASH_MISMATCH` | 文件白名单层 | `file.write` 或 `app.install` 的 SHA-256 校验不匹配（临时文件已删除） |
+| `ERR_APP_MANAGEMENT_DISABLED` | 应用生命周期层 | 手机端「应用安装/卸载/清缓存」独立本地手动开关未开启（默认关闭） |
+| `ERR_PERMISSION_DENIED` | 权限/诊断层 | 目标能力所需的系统或运行时权限未授予（如 `device.location` 定位权限、`apps.usage` 使用情况权限，绝不自动申请或偷开） |
+| `ERR_NOTIFICATION_NOT_FOUND` | 通知交互层 | `notifications.act` 指定的活跃通知 `key` 不存在或已被清除 |
+| `ERR_TEMPLATE_NOT_ALLOWED` | 只读 Shell 层 | `shell.readonly` 请求了未预置的命令模板、非白名单服务/键名或企图传入任意命令字符串 |
+| `ERR_EMERGENCY_CALL_BLOCKED` | 边界/通信层 | 试图向紧急号码（110/119/120/122/911/112/999/000 等）发起拨号、发短信或经 Shell 呼叫，永不放宽硬拒绝 |
+| `ERR_HIGH_RISK_SWITCH_DISABLED` | 高风险开关层 | 对应第四批高风险能力独立本地手动开关未开启（默认关闭，仅手机 UI 可拨） |
+| `ERR_COMMAND_NOT_ALLOWED` | 完整 Shell 层 | `shell.exec` 命中长度超限、后台常驻（`&`/`nohup`/`setsid`/`screen`/`tmux`）、交互式命令或危险破坏拦截 |
+| `ERR_SCREEN_LOCKED_OR_OFF` | 传感器采集层 | 手机处于息屏或锁屏状态，拒绝 `device.camera_capture` 等需前台亮屏确认的操作 |
+| `ERR_CLIPBOARD_BACKGROUND_RESTRICTED` | 剪贴板层 | 受 Android 10+ 后台剪贴板访问限制，`clipboard.get` 需 WishGhost 处于前台（绝不绕过系统限制） |
+| `ERR_WIPE_NOT_ARMED` | 设备管理层 | `device.wipe` 未在手机本地 UI 预先手动武装或 5 分钟武装已过期/已撤防（远程单方永不能触发擦除） |
 | `ERR_RELAY_TIMEOUT` | 客户端/中继 | 等待响应超过指定超时或中继 60s TTL |
 
 ---

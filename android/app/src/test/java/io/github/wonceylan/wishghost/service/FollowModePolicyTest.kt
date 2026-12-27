@@ -250,4 +250,152 @@ class FollowModePolicyTest {
         ExecutorRuntimeState.setPaused(false)
         ExecutorRuntimeState.markFollowStandby(0L)
     }
+
+    @Test
+    fun `zero-subscription standby disables 60s foreground polling and renews standby only via tasks or explicit wake`() {
+        // 1. Only ACTIVE_FULL allows foreground check in idle timeout; all zero-subscription profiles disable it
+        assertFalse(FollowModePolicy.shouldCheckForegroundInIdleTimeout(AccessibilityServiceProfile.SUSPENDED))
+        assertFalse(FollowModePolicy.shouldCheckForegroundInIdleTimeout(AccessibilityServiceProfile.WAKE_ONLY))
+        assertFalse(FollowModePolicy.shouldCheckForegroundInIdleTimeout(AccessibilityServiceProfile.IDLE_LIGHT))
+        assertTrue(FollowModePolicy.shouldCheckForegroundInIdleTimeout(AccessibilityServiceProfile.ACTIVE_FULL))
+
+        // 2. Task execution renews standbyStartedAtMs when STANDBY and not paused
+        var standbyMs = 1_700_000_000_000L
+        val taskFinishedAtMs = standbyMs + 25L * 60L * 1000L // 25m after initial wake
+
+        // Paused or SLEEPING must NOT renew
+        assertFalse(
+            FollowModePolicy.renewStandbyOnTaskActivity(
+                isPaused = true,
+                followModeState = FollowModeState.PAUSED,
+                nowMs = taskFinishedAtMs,
+                markFollowStandby = { standbyMs = it },
+            ),
+        )
+        assertFalse(
+            FollowModePolicy.renewStandbyOnTaskActivity(
+                isPaused = false,
+                followModeState = FollowModeState.SLEEPING,
+                nowMs = taskFinishedAtMs,
+                markFollowStandby = { standbyMs = it },
+            ),
+        )
+        assertEquals(1_700_000_000_000L, standbyMs)
+
+        // STANDBY + not paused renews standby timestamp cleanly without touching lastMuseSeenMs
+        assertTrue(
+            FollowModePolicy.renewStandbyOnTaskActivity(
+                isPaused = false,
+                followModeState = FollowModeState.STANDBY,
+                nowMs = taskFinishedAtMs,
+                markFollowStandby = { standbyMs = it },
+            ),
+        )
+        assertEquals(taskFinishedAtMs, standbyMs)
+
+        // At T=31m (6m after last task, lastMuseSeenMs=0): MUST NOT sleep because task renewed standby
+        assertFalse(
+            FollowModePolicy.shouldEnterFollowSleep(
+                nowMs = 1_700_000_000_000L + 31L * 60L * 1000L,
+                lastMuseSeenMs = 0L,
+                standbyStartedAtMs = standbyMs,
+                isPaused = false,
+                isTaskExecuting = false,
+            ),
+        )
+
+        // At T=55m+1ms (30m+1ms after last task, no further task or explicit wake): enters follow sleep cleanly
+        assertTrue(
+            FollowModePolicy.shouldEnterFollowSleep(
+                nowMs = taskFinishedAtMs + FollowModePolicy.FOLLOW_SLEEP_TIMEOUT_MS + 1L,
+                lastMuseSeenMs = 0L,
+                standbyStartedAtMs = standbyMs,
+                isPaused = false,
+                isTaskExecuting = false,
+            ),
+        )
+
+        // Active handoff blocks follow sleep
+        assertFalse(
+            FollowModePolicy.shouldEnterFollowSleep(
+                nowMs = taskFinishedAtMs + FollowModePolicy.FOLLOW_SLEEP_TIMEOUT_MS + 60_000L,
+                lastMuseSeenMs = 0L,
+                standbyStartedAtMs = standbyMs,
+                isPaused = false,
+                isTaskExecuting = false,
+                hasActiveVirtualDisplay = false,
+                hasActiveHandoff = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `zero-subscription WAKE_ONLY disables auto follow-sleep and self-recovery policy guards pause and pairing`() {
+        val wakeSpec = AccessibilityServiceProfilePolicy.specFor(AccessibilityServiceProfile.WAKE_ONLY)
+        assertEquals(0, wakeSpec.eventTypes)
+        assertFalse(FollowModePolicy.shouldAllowAutoFollowSleep(wakeSpec.eventTypes))
+        assertTrue(FollowModePolicy.shouldAllowAutoFollowSleep(32))
+
+        // Self-recovery on ColorOS process restart: only when paired, not paused, and FGS not running
+        assertTrue(
+            ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = true,
+                isPaused = false,
+                isServiceRunning = false,
+            ),
+        )
+        assertFalse(
+            ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = false,
+                isPaused = false,
+                isServiceRunning = false,
+            ),
+        )
+        assertFalse(
+            ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = true,
+                isPaused = true,
+                isServiceRunning = false,
+            ),
+        )
+        assertFalse(
+            ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = true,
+                isPaused = false,
+                isServiceRunning = true,
+            ),
+        )
+
+        // USER_UNLOCKED triggers startup recovery when paired and not paused
+        val unlocked = FollowModePolicy.evaluateStartupBroadcast(
+            action = FollowModePolicy.ACTION_USER_UNLOCKED,
+            hasPairingConfig = true,
+            isPaused = false,
+        )
+        assertTrue(unlocked.shouldHandle)
+        assertTrue(unlocked.shouldResetFollowSleep)
+        assertTrue(unlocked.shouldRestoreStandby)
+        assertTrue(unlocked.shouldStartForegroundService)
+
+        // Runtime disconnect, reconnect & oldest task age diagnostics
+        ExecutorRuntimeState.resetDiagnosticsForTest()
+        try {
+            ExecutorRuntimeState.recordDisconnect("SocketTimeoutException", timestampMs = 1_700_000_500_000L)
+            assertEquals(1_700_000_500_000L, ExecutorRuntimeState.lastDisconnectAtMs.value)
+            assertEquals("SocketTimeoutException", ExecutorRuntimeState.lastDisconnectReason.value)
+            assertEquals(1, ExecutorRuntimeState.incrementReconnectCount())
+            assertEquals(2, ExecutorRuntimeState.incrementReconnectCount())
+            assertEquals(2, ExecutorRuntimeState.reconnectCount.value)
+
+            ExecutorRuntimeState.updateTaskQueueState(
+                currentAction = "display.tree",
+                queueDepth = 1,
+                activeTaskStartedAtMs = 10_000L,
+                oldestQueuedTaskAtMs = 12_000L,
+            )
+            assertEquals(5_000L, ExecutorRuntimeState.computeOldestTaskAgeMs(nowMs = 15_000L))
+        } finally {
+            ExecutorRuntimeState.resetDiagnosticsForTest()
+        }
+    }
 }

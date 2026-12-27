@@ -967,7 +967,7 @@ class BrainClientHTTPAndCLITests(unittest.TestCase):
         self.assertEqual(ERR_MISSING_PARAM, "ERR_MISSING_PARAM")
         self.assertEqual(
             PROGRAM_ACTIONS,
-            frozenset({"program.save", "program.list", "program.run", "program.delete"}),
+            frozenset({"program.save", "program.list", "program.run", "program.delete", "program.trigger"}),
         )
 
         for act in PROGRAM_ACTIONS:
@@ -1322,6 +1322,548 @@ class BrainClientHTTPAndCLITests(unittest.TestCase):
         self.assertEqual(parsed_fb.source, "uiautomation_fallback")
         parsed_normal = parse_ui_tree_data({"fingerprint": "fp_xhs_002", "diff_mode": "full", "nodes": []})
         self.assertIsNone(parsed_normal.source)
+        self.assertFalse(parsed_normal.degraded)
+        self.assertFalse(parsed_normal.partial)
+        self.assertIsNone(parsed_normal.degrade_reason)
+        self.assertIsNone(parsed_normal.timing_ms)
+
+        from brain_client.client import decompress_gzip_tree_data
+
+        inner_degraded = {
+            "fingerprint": "fp_calc_001",
+            "diff_mode": "full",
+            "package_name": "com.coloros.calculator",
+            "node_count": 30,
+            "truncated": True,
+            "degraded": True,
+            "partial": True,
+            "degrade_reason": "traverse_ipc_timeout",
+            "nodes": [],
+        }
+        raw_bytes = json.dumps(inner_degraded, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw_bytes, compresslevel=1)
+        restored, _ = decompress_gzip_tree_data(
+            {
+                "encoding": "gzip",
+                "payload_base64": base64.b64encode(gz_bytes).decode("ascii"),
+                "raw_bytes": len(raw_bytes),
+                "compressed_bytes": len(gz_bytes),
+                "degraded": True,
+                "partial": True,
+                "degrade_reason": "traverse_ipc_timeout",
+                "timing_ms": {"upgrade_wait_ms": 5, "node_traverse_ms": 1800, "total_exec_ms": 1950},
+            }
+        )
+        parsed_deg = parse_ui_tree_data(restored)
+        self.assertTrue(parsed_deg.degraded)
+        self.assertTrue(parsed_deg.partial)
+        self.assertEqual(parsed_deg.degrade_reason, "traverse_ipc_timeout")
+        self.assertEqual(parsed_deg.timing_ms["total_exec_ms"], 1950)
+
+    def test_batch1_actions_policy_and_param_builders(self) -> None:
+        from brain_client.client import (
+            build_device_torch_params,
+            build_device_tts_params,
+            build_device_vibrate_params,
+            build_media_control_params,
+            build_ui_capture_params,
+            build_ui_global_action_params,
+        )
+        from brain_client.policy import (
+            PHASE1_READONLY_ACTIONS,
+            PHASE2_OPERATION_ACTIONS,
+            evaluate_action,
+            evaluate_phase1_action,
+        )
+
+        # ui.capture is a read-only action
+        self.assertIn("ui.capture", PHASE1_READONLY_ACTIONS)
+        cap_dec = evaluate_phase1_action("ui.capture")
+        self.assertEqual(cap_dec.action, "ui.capture")
+        self.assertFalse(cap_dec.requires_approval)
+
+        # Operation actions require allow_operations=True
+        for act in ("ui.global_action", "media.control", "device.torch", "device.vibrate", "device.tts"):
+            self.assertIn(act, PHASE2_OPERATION_ACTIONS)
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_action(act, allow_operations=False)
+            dec = evaluate_action(act, allow_operations=True)
+            self.assertEqual(dec.action, act)
+            self.assertFalse(dec.requires_approval)
+
+        # Parameter builders & validation
+        self.assertEqual(build_ui_capture_params(), {})
+        self.assertEqual(build_ui_capture_params(max_width=720, quality=65), {"max_width": 720, "quality": 65})
+        with self.assertRaises(ProtocolError):
+            build_ui_capture_params(quality=0)
+        with self.assertRaises(ProtocolError):
+            build_ui_capture_params(max_width=9000)
+
+        self.assertEqual(build_ui_global_action_params("QUICK_SETTINGS"), {"action": "quick_settings"})
+        with self.assertRaises(ProtocolError):
+            build_ui_global_action_params("reboot")
+
+        self.assertEqual(
+            build_media_control_params("play_pause", package_name="com.netease.cloudmusic"),
+            {"command": "play_pause", "package_name": "com.netease.cloudmusic"},
+        )
+        with self.assertRaises(ProtocolError):
+            build_media_control_params("shuffle")
+
+        self.assertEqual(build_device_torch_params(True), {"enabled": True})
+        with self.assertRaises(ProtocolError):
+            build_device_torch_params("yes")  # type: ignore[arg-type]
+
+        self.assertEqual(
+            build_device_vibrate_params(duration_ms=5000, amplitude=180),
+            {"duration_ms": 5000, "amplitude": 180},
+        )
+        with self.assertRaises(ProtocolError):
+            build_device_vibrate_params(duration_ms=5001)
+        with self.assertRaises(ProtocolError):
+            build_device_vibrate_params(amplitude=256)
+
+        self.assertEqual(
+            build_device_tts_params("你好世界", language="zh-CN", speech_rate=1.2, pitch=0.9),
+            {"text": "你好世界", "language": "zh-CN", "speech_rate": 1.2, "pitch": 0.9},
+        )
+        with self.assertRaises(ProtocolError):
+            build_device_tts_params("   ")
+        with self.assertRaises(ProtocolError):
+            build_device_tts_params("a" * 501)
+        with self.assertRaises(ProtocolError):
+            build_device_tts_params("hello", speech_rate=5.0)
+
+    def test_batch2_actions_policy_builders_and_chunk_reassembly(self) -> None:
+        import base64
+        import hashlib
+        from brain_client.client import (
+            MAX_FILE_CHUNK_BYTES,
+            build_app_clear_cache_params,
+            build_app_force_stop_params,
+            build_app_install_params,
+            build_app_uninstall_params,
+            build_file_delete_params,
+            build_file_list_params,
+            build_file_read_params,
+            build_file_write_params,
+            reassemble_file_read_chunks,
+            split_file_write_chunks,
+        )
+        from brain_client.policy import PHASE2_OPERATION_ACTIONS, evaluate_action
+
+        batch2_actions = (
+            "app.force_stop",
+            "app.install",
+            "app.uninstall",
+            "app.clear_cache",
+            "file.list",
+            "file.read",
+            "file.write",
+            "file.delete",
+        )
+        for act in batch2_actions:
+            self.assertIn(act, PHASE2_OPERATION_ACTIONS)
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_action(act, allow_operations=False)
+            dec = evaluate_action(act, allow_operations=True)
+            self.assertEqual(dec.action, act)
+            self.assertFalse(dec.requires_approval)
+
+        # App lifecycle builders
+        self.assertEqual(build_app_force_stop_params("com.example.app"), {"package_name": "com.example.app"})
+        self.assertEqual(build_app_clear_cache_params("com.example.app"), {"package_name": "com.example.app"})
+        self.assertEqual(
+            build_app_uninstall_params("com.example.app", channel="shizuku"),
+            {"package_name": "com.example.app", "channel": "shizuku"},
+        )
+        self.assertEqual(
+            build_app_install_params(
+                "/sdcard/Download/demo.apk",
+                expected_package_name="com.example.app",
+                expected_sha256="a" * 64,
+                channel="auto",
+            ),
+            {
+                "apk_path": "/sdcard/Download/demo.apk",
+                "expected_package_name": "com.example.app",
+                "expected_sha256": "a" * 64,
+                "channel": "auto",
+            },
+        )
+        with self.assertRaises(ProtocolError):
+            build_app_install_params("/sdcard/Download/../evil.apk")
+        with self.assertRaises(ProtocolError):
+            build_app_install_params("/sdcard/Download/not_apk.zip")
+
+        # File path traversal rejection in builders
+        for bad_path in (
+            "/sdcard/Download/../secret.txt",
+            "relative/path.txt",
+            "/sdcard/Download\\evil.txt",
+            "/sdcard/Download/./a.txt",
+        ):
+            with self.assertRaises(ProtocolError):
+                build_file_list_params(bad_path)
+            with self.assertRaises(ProtocolError):
+                build_file_read_params(bad_path)
+            with self.assertRaises(ProtocolError):
+                build_file_delete_params(bad_path)
+
+        # Chunk budget enforcement
+        self.assertEqual(
+            build_file_read_params("/sdcard/Download/a.bin", offset=0, length=MAX_FILE_CHUNK_BYTES),
+            {"path": "/sdcard/Download/a.bin", "offset": 0, "length": MAX_FILE_CHUNK_BYTES},
+        )
+        with self.assertRaises(ProtocolError):
+            build_file_read_params("/sdcard/Download/a.bin", offset=0, length=MAX_FILE_CHUNK_BYTES + 1)
+
+        # Multi-chunk write splitting + read reassembly & SHA-256 verification
+        raw_payload = bytes((i * 19 + 7) % 256 for i in range(250_000))
+        expected_sha = hashlib.sha256(raw_payload).hexdigest()
+        write_reqs = split_file_write_chunks(
+            "/sdcard/Download/big.bin",
+            raw_payload,
+            chunk_size=100_000,
+            upload_id="upl-test-001",
+        )
+        self.assertEqual(len(write_reqs), 3)
+        self.assertFalse(write_reqs[0]["final"])
+        self.assertFalse(write_reqs[1]["final"])
+        self.assertTrue(write_reqs[2]["final"])
+        self.assertEqual(write_reqs[2]["sha256"], expected_sha)
+
+        # Convert write chunks to simulated file.read response chunks & reassemble
+        read_chunks = []
+        for req in write_reqs:
+            piece = base64.b64decode(req["data_base64"])
+            read_chunks.append(
+                {
+                    "offset": req["offset"],
+                    "length": len(piece),
+                    "total_size": len(raw_payload),
+                    "sha256": expected_sha,
+                    "chunk_sha256": hashlib.sha256(piece).hexdigest(),
+                    "data_base64": req["data_base64"],
+                }
+            )
+        assembled, sha_out = reassemble_file_read_chunks(read_chunks)
+        self.assertEqual(assembled, raw_payload)
+        self.assertEqual(sha_out, expected_sha)
+
+        # Tampered chunk fails verification
+        tampered = [dict(c) for c in read_chunks]
+        tampered[1]["data_base64"] = base64.b64encode(b"x" * tampered[1]["length"]).decode("ascii")
+        with self.assertRaises(ProtocolError):
+            reassemble_file_read_chunks(tampered)
+
+        # Single-shot file.write requires sha256 when final=True
+        with self.assertRaises(ProtocolError):
+            build_file_write_params("/sdcard/Download/x.txt", base64.b64encode(b"hi").decode("ascii"), final=True)
+
+    def test_batch3a_policy_error_codes_and_param_builders(self) -> None:
+        from brain_client import (
+            ERR_NOTIFICATION_NOT_FOUND,
+            ERR_PERMISSION_DENIED,
+            ERR_TEMPLATE_NOT_ALLOWED,
+            PHASE1_READONLY_ACTIONS,
+            PHASE2_OPERATION_ACTIONS,
+            build_app_launch_params,
+            build_app_permission_set_params,
+            build_appops_set_params,
+            build_apps_usage_params,
+            build_device_location_params,
+            build_device_processes_params,
+            build_device_wifi_params,
+            build_notifications_act_params,
+            build_notifications_list_params,
+            build_settings_get_params,
+            build_settings_set_params,
+            build_shell_readonly_params,
+            evaluate_action,
+            evaluate_phase1_action,
+        )
+
+        self.assertEqual(ERR_PERMISSION_DENIED, "ERR_PERMISSION_DENIED")
+        self.assertEqual(ERR_NOTIFICATION_NOT_FOUND, "ERR_NOTIFICATION_NOT_FOUND")
+        self.assertEqual(ERR_TEMPLATE_NOT_ALLOWED, "ERR_TEMPLATE_NOT_ALLOWED")
+
+        for ro in (
+            "notifications.list",
+            "settings.get",
+            "device.storage",
+            "apps.usage",
+            "device.processes",
+            "device.wifi",
+            "device.location",
+            "shell.readonly",
+        ):
+            self.assertIn(ro, PHASE1_READONLY_ACTIONS)
+            dec = evaluate_phase1_action(ro)
+            self.assertFalse(dec.requires_approval)
+
+        for op in ("notifications.act", "settings.set", "appops.set", "app.permission_set"):
+            self.assertIn(op, PHASE2_OPERATION_ACTIONS)
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_action(op, allow_operations=False)
+            dec = evaluate_action(op, allow_operations=True)
+            self.assertEqual(dec.action, op)
+
+        # Notifications builders
+        self.assertEqual(
+            build_notifications_list_params(package_name="com.example.chat", limit=20, include_ongoing=False),
+            {"package_name": "com.example.chat", "limit": 20, "include_ongoing": False},
+        )
+        self.assertEqual(
+            build_notifications_act_params("k1", "reply", reply_text="你好"),
+            {"key": "k1", "action": "reply", "reply_text": "你好"},
+        )
+        with self.assertRaises(ProtocolError):
+            build_notifications_act_params("k1", "reply")
+
+        # Deep-link app.launch builder & credential extra key guard
+        self.assertEqual(
+            build_app_launch_params(
+                package_name="com.example.app",
+                uri="https://example.com/p/1",
+                activity_name=".MainActivity",
+                extras={"tab": "home"},
+            ),
+            {
+                "package_name": "com.example.app",
+                "activity_name": ".MainActivity",
+                "uri": "https://example.com/p/1",
+                "extras": {"tab": "home"},
+            },
+        )
+        with self.assertRaises(ProtocolError):
+            build_app_launch_params(uri="file:///etc/passwd")
+        with self.assertRaises(ProtocolError):
+            build_app_launch_params(package_name="com.example.app", extras={"sms_code": "123456"})
+        with self.assertRaises(ProtocolError):
+            build_app_launch_params(package_name="com.example.app", extras={"密码": "abc"})
+
+        # Settings & permissions builders
+        self.assertEqual(build_settings_get_params(key="wifi"), {"key": "wifi"})
+        self.assertEqual(build_settings_set_params("dnd", True), {"key": "dnd", "value": "priority"})
+        self.assertEqual(
+            build_appops_set_params("com.example.app", "READ_CLIPBOARD", "ignore"),
+            {"package_name": "com.example.app", "op": "READ_CLIPBOARD", "mode": "ignore"},
+        )
+        self.assertEqual(
+            build_app_permission_set_params("com.example.app", "android.permission.CAMERA", "revoke"),
+            {"package_name": "com.example.app", "permission": "android.permission.CAMERA", "state": "revoke"},
+        )
+
+        # Diagnostics & readonly shell anti-injection
+        self.assertEqual(build_apps_usage_params(hours=12, top_n=10), {"hours": 12, "top_n": 10})
+        self.assertEqual(build_device_processes_params(limit=50, sort_by="rss"), {"limit": 50, "sort_by": "rss"})
+        self.assertEqual(build_device_wifi_params(include_scan=False, limit=10), {"include_scan": False, "limit": 10})
+        self.assertEqual(build_device_location_params(provider="auto"), {"provider": "auto"})
+        self.assertEqual(
+            build_shell_readonly_params("ping", host="1.1.1.1", count=2, timeout_sec=3),
+            {"template": "ping", "host": "1.1.1.1", "count": 2, "timeout_sec": 3},
+        )
+        for bad_kwargs in (
+            {"template": "raw_exec"},
+            {"template": "dumpsys_service", "service": "clipboard"},
+            {"template": "ping", "host": "1.1.1.1;id"},
+            {"template": "ping", "host": "1.1.1.1", "count": 9},
+            {"template": "pm_list", "target": "packages", "query": "-f"},
+        ):
+            with self.assertRaises(ProtocolError):
+                build_shell_readonly_params(**bad_kwargs)
+
+    def test_batch3b_program_trigger_and_error_codes(self) -> None:
+        from brain_client import (
+            ERR_PROGRAM_LIMIT_EXCEEDED,
+            ERR_TRIGGER_LIMIT_EXCEEDED,
+            ERR_TRIGGER_NOT_FOUND,
+            ERR_WAIT_TIMEOUT,
+            MSG_TYPE_EVENT_NOTIFICATION,
+            build_program_trigger_params,
+            evaluate_action,
+        )
+
+        self.assertEqual(ERR_WAIT_TIMEOUT, "ERR_WAIT_TIMEOUT")
+        self.assertEqual(ERR_PROGRAM_LIMIT_EXCEEDED, "ERR_PROGRAM_LIMIT_EXCEEDED")
+        self.assertEqual(ERR_TRIGGER_NOT_FOUND, "ERR_TRIGGER_NOT_FOUND")
+        self.assertEqual(ERR_TRIGGER_LIMIT_EXCEEDED, "ERR_TRIGGER_LIMIT_EXCEEDED")
+
+        dec = evaluate_action("program.trigger", allow_program=True)
+        self.assertEqual(dec.action, "program.trigger")
+        self.assertFalse(dec.requires_approval)
+
+        sched_params = build_program_trigger_params(
+            "bind",
+            program_name="morning_routine",
+            trigger_type="schedule",
+            config={"mode": "daily", "hour": 8, "minute": 30, "cooldown_sec": 60},
+        )
+        self.assertEqual(
+            sched_params,
+            {
+                "op": "bind",
+                "program_name": "morning_routine",
+                "type": "schedule",
+                "config": {"mode": "daily", "hour": 8, "minute": 30, "cooldown_sec": 60},
+            },
+        )
+        notif_params = build_program_trigger_params(
+            "bind",
+            program_name="morning_routine",
+            trigger_type="notification",
+            config={
+                "package_name": "com.example.chat",
+                "keywords": ["日报", "提醒"],
+                "match_mode": "all",
+                "ignore_case": True,
+            },
+            enabled=False,
+        )
+        self.assertEqual(notif_params["type"], "notification")
+        self.assertEqual(notif_params["enabled"], False)
+
+        self.assertEqual(
+            build_program_trigger_params("list", program_name="morning_routine", enabled=True),
+            {"op": "list", "program_name": "morning_routine", "enabled": True},
+        )
+        self.assertEqual(
+            build_program_trigger_params("enable", trigger_id="trg_1"),
+            {"op": "enable", "trigger_id": "trg_1"},
+        )
+        self.assertEqual(
+            build_program_trigger_params("delete", trigger_id="trg_1"),
+            {"op": "delete", "trigger_id": "trg_1"},
+        )
+
+        # Invalid trigger params rejected client-side
+        for bad in (
+            {"op": "unknown"},
+            {"op": "bind", "program_name": "p", "trigger_type": "schedule", "config": {"mode": "daily", "hour": 25, "minute": 0}},
+            {"op": "bind", "program_name": "p", "trigger_type": "notification", "config": {"package_name": "com.example.a", "keywords": []}},
+            {"op": "bind", "program_name": "p", "trigger_type": "app_open", "config": {"package_name": "badpkg"}},
+            {"op": "enable"},
+        ):
+            with self.assertRaises(ProtocolError):
+                build_program_trigger_params(**bad)
+
+        # program_triggered proactive event decrypts cleanly via existing event.notification channel
+        now = int(time.time())
+        trig_env = build_envelope(
+            msg_type=MSG_TYPE_EVENT_NOTIFICATION,
+            task_id="evt-ptrg-000001",
+            seq=22,
+            sender_id=self.phone.device_id,
+            recipient_id="brain-main",
+            inner_payload={
+                "event": "program_triggered",
+                "trigger_id": "trg_daily_0830",
+                "trigger_type": "schedule",
+                "program_name": "morning_routine",
+                "task_id": "trg-run-0001",
+                "phase": "completed",
+                "ok": True,
+                "code": "OK",
+                "duration_ms": 520,
+                "triggered_at_ms": now * 1000,
+                "summary": "trigger=trg_daily_0830(schedule) -> program=morning_routine completed(OK)",
+            },
+            sender_sign_key=self.phone.sign_priv,
+            recipient_ecdh_pubkey=load_public_key(self.keyset["brain_ecdh_pubkey"]),
+            issued_at=now,
+            ttl_seconds=60,
+        )
+        self._stored_events.append(trig_env)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cli_main(
+                [
+                    "events",
+                    "--config",
+                    str(self.cfg_path),
+                    "--wait-ms",
+                    "0",
+                    "--event-type",
+                    MSG_TYPE_EVENT_NOTIFICATION,
+                ]
+            )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        events_out = json.loads(stdout.getvalue())
+        self.assertEqual(len(events_out), 1)
+        self.assertEqual(events_out[0]["payload"]["event"], "program_triggered")
+        self.assertEqual(events_out[0]["payload"]["trigger_id"], "trg_daily_0830")
+
+    def test_batch4_high_risk_policy_and_param_builders(self) -> None:
+        from brain_client.client import (
+            build_clipboard_set_params,
+            build_data_calendar_params,
+            build_data_contacts_params,
+            build_data_sms_list_params,
+            build_device_camera_capture_params,
+            build_device_mic_record_params,
+            build_device_wipe_params,
+            build_shell_exec_params,
+            build_telephony_call_params,
+            build_telephony_sms_send_params,
+        )
+        from brain_client.errors import (
+            ERR_CLIPBOARD_BACKGROUND_RESTRICTED,
+            ERR_COMMAND_NOT_ALLOWED,
+            ERR_EMERGENCY_CALL_BLOCKED,
+            ERR_HIGH_RISK_SWITCH_DISABLED,
+            ERR_SCREEN_LOCKED_OR_OFF,
+            ERR_WIPE_NOT_ARMED,
+        )
+        from brain_client.policy import HIGH_RISK_ACTIONS, evaluate_action
+
+        self.assertEqual(len(HIGH_RISK_ACTIONS), 12)
+        self.assertEqual(ERR_HIGH_RISK_SWITCH_DISABLED, "ERR_HIGH_RISK_SWITCH_DISABLED")
+        self.assertEqual(ERR_COMMAND_NOT_ALLOWED, "ERR_COMMAND_NOT_ALLOWED")
+        self.assertEqual(ERR_SCREEN_LOCKED_OR_OFF, "ERR_SCREEN_LOCKED_OR_OFF")
+        self.assertEqual(ERR_CLIPBOARD_BACKGROUND_RESTRICTED, "ERR_CLIPBOARD_BACKGROUND_RESTRICTED")
+        self.assertEqual(ERR_WIPE_NOT_ARMED, "ERR_WIPE_NOT_ARMED")
+
+        # Default policy blocks all Batch 4 actions unless allow_high_risk=True
+        for act in sorted(HIGH_RISK_ACTIONS):
+            with self.assertRaises(ActionNotAllowedError):
+                evaluate_action(act)
+            dec = evaluate_action(act, allow_high_risk=True)
+            self.assertEqual(dec.action, act)
+            self.assertTrue(dec.requires_approval)
+
+        # Builders happy paths
+        self.assertEqual(build_shell_exec_params("id", timeout_ms=5000, max_output_bytes=4096)["command"], "id")
+        self.assertEqual(build_data_sms_list_params(box="inbox", limit=10, offset=0)["box"], "inbox")
+        self.assertEqual(build_data_contacts_params(query="Alice", limit=20)["query"], "Alice")
+        self.assertEqual(build_data_calendar_params(start_ms=1000, end_ms=2000, limit=10)["limit"], 10)
+        self.assertEqual(build_telephony_call_params("138-0013-8000")["phone_number"], "13800138000")
+        self.assertEqual(build_telephony_sms_send_params("+8613800138000", "hi")["phone_number"], "+8613800138000")
+        self.assertEqual(build_device_camera_capture_params(facing="front", max_width=720, quality=70)["facing"], "front")
+        self.assertEqual(build_device_mic_record_params(60, format="m4a")["duration_sec"], 60)
+        self.assertEqual(build_clipboard_set_params("hello", sensitive=True)["sensitive"], True)
+        self.assertEqual(build_device_wipe_params(reason="test", wipe_external_storage=False)["reason"], "test")
+
+        # Emergency number hard-block on client
+        for em in ("110", "119", "120", "911", "112", "+86 110"):
+            with self.assertRaises(ProtocolError) as ctx:
+                build_telephony_call_params(em)
+            self.assertEqual(ctx.exception.code, ERR_EMERGENCY_CALL_BLOCKED)
+            with self.assertRaises(ProtocolError) as ctx2:
+                build_telephony_sms_send_params(em, "help")
+            self.assertEqual(ctx2.exception.code, ERR_EMERGENCY_CALL_BLOCKED)
+
+        # Upper bounds enforced
+        with self.assertRaises(ProtocolError):
+            build_shell_exec_params("a" * 2049)
+        with self.assertRaises(ProtocolError):
+            build_data_sms_list_params(limit=51)
+        with self.assertRaises(ProtocolError):
+            build_device_mic_record_params(61)
+        with self.assertRaises(ProtocolError):
+            build_clipboard_set_params("x" * 4097)
+        with self.assertRaises(ProtocolError):
+            build_telephony_sms_send_params("13800138000", "m" * 501)
 
 
 if __name__ == "__main__":

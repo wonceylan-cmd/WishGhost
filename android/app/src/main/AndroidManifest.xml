@@ -19,6 +19,20 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 扫码配对相机权限：仅在 PairingQrScanActivity 前台扫码页按需动态申请，绝不常驻、绝不后台开相机 -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 震动反馈权限（普通权限，供 device.vibrate 有上限短震动使用） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- 只读 WiFi 状态查询权限（普通权限，供 device.wifi 读取当前连接/扫描缓存，绝不主动开启 WiFi） -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- 可选定位只读声明（运行时默认拒绝、绝不主动弹窗申请或偷开定位；仅当用户在系统设置中手动授予后供 device.location 读取最后已知位置） -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- 第四批高风险能力运行时权限声明：全部运行时默认拒绝、绝不主动弹窗申请或经 Shizuku 偷开；仅当用户在手机系统设置手动授予且在 WishGhost 本地手动拨开对应开关、再经主屏逐次确认后方可使用 -->
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <uses-feature
         android:name="android.hardware.camera"
@@ -26,6 +40,9 @@
 
     <queries>
         <package android:name="com.rosan.dhizuku" />
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <!--
@@ -114,7 +131,7 @@
             </intent-filter>
         </service>
 
-        <!-- 系统受保护广播接收器：仅处理 MY_PACKAGE_REPLACED 与 BOOT_COMPLETED 以在更新或重启后恢复待命并重连 -->
+        <!-- 系统受保护广播接收器：处理 MY_PACKAGE_REPLACED、BOOT_COMPLETED 与 USER_UNLOCKED 以在更新/重启/解锁后恢复待命并重连 -->
         <receiver
             android:name=".service.ExecutorStartupReceiver"
             android:enabled="true"
@@ -122,12 +139,19 @@
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
             </intent-filter>
         </receiver>
 
         <!-- 第三阶段签名自更新 PackageInstaller 会话回调接收器（非导出，仅接收本应用 PendingIntent） -->
         <receiver
             android:name=".update.SelfUpdateInstallReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <!-- Guarded Program 定时触发器 AlarmManager 接收器（非导出，仅接收本应用 PendingIntent） -->
+        <receiver
+            android:name=".program.ProgramTriggerAlarmReceiver"
             android:enabled="true"
             android:exported="false" />
 

@@ -54,6 +54,30 @@ sealed class PolicyDecision {
         override val localRequiresApproval: Boolean = false
     }
 
+    data class AllowFileTransfer(
+        override val action: String,
+    ) : PolicyDecision() {
+        override val localRequiresApproval: Boolean = false
+    }
+
+    data class AllowAppLifecycle(
+        override val action: String,
+    ) : PolicyDecision() {
+        override val localRequiresApproval: Boolean = false
+    }
+
+    data class AllowSystemControl(
+        override val action: String,
+    ) : PolicyDecision() {
+        override val localRequiresApproval: Boolean = false
+    }
+
+    data class AllowHighRisk(
+        override val action: String,
+    ) : PolicyDecision() {
+        override val localRequiresApproval: Boolean = true
+    }
+
     data class Reject(
         override val action: String,
         val errorCode: String,
@@ -78,12 +102,21 @@ object ActionPolicy {
 
     val readOnlyWhitelist: Set<String> = setOf(
         "ui.tree",
+        "ui.capture",
         "apps.list",
         "device.status",
         "app.foreground",
         "appops.query",
         "battery.stats",
         "privacy.audit_report",
+        "notifications.list",
+        "settings.get",
+        "device.storage",
+        "apps.usage",
+        "device.processes",
+        "device.wifi",
+        "device.location",
+        "shell.readonly",
     )
 
     val phase2OperationWhitelist: Set<String> = setOf(
@@ -94,8 +127,20 @@ object ActionPolicy {
         "ui.input",
         "ui.back",
         "ui.home",
+        "ui.global_action",
         "app.launch",
         "device.wake",
+        "media.control",
+        "device.torch",
+        "device.vibrate",
+        "device.tts",
+    )
+
+    private val nonUiOperationActions: Set<String> = setOf(
+        "media.control",
+        "device.torch",
+        "device.vibrate",
+        "device.tts",
     )
 
     val virtualDisplayWhitelist: Set<String> = setOf(
@@ -127,6 +172,7 @@ object ActionPolicy {
         "program.list",
         "program.run",
         "program.delete",
+        "program.trigger",
     )
 
     val handoffWhitelist: Set<String> = setOf(
@@ -140,7 +186,90 @@ object ActionPolicy {
         "app.unhide",
     )
 
+    val fileTransferWhitelist: Set<String> = setOf(
+        "file.list",
+        "file.read",
+        "file.write",
+        "file.delete",
+    )
+
+    val appLifecycleWhitelist: Set<String> = setOf(
+        "app.force_stop",
+        "app.install",
+        "app.uninstall",
+        "app.clear_cache",
+    )
+
+    val systemControlWhitelist: Set<String> = setOf(
+        "notifications.act",
+        "settings.set",
+        "appops.set",
+        "app.permission_set",
+    )
+
+    val highRiskWhitelist: Set<String> = setOf(
+        "shell.exec",
+        "data.sms_list",
+        "data.contacts",
+        "data.calendar",
+        "telephony.call",
+        "telephony.sms_send",
+        "device.camera_capture",
+        "device.mic_record",
+        "clipboard.get",
+        "clipboard.set",
+        "device.lock",
+        "device.wipe",
+    )
+
     private val actionPattern = Regex("^[a-z0-9_]+(\\.[a-z0-9_]+)+$")
+
+    /**
+     * 判定某动作是否真正需要无障碍服务升档至 ACTIVE_FULL（完整窗口内容监听与低延迟超时）。
+     * - 需要 UI/无障碍交互的动作：ui.tree、受控操作类（ui.* / app.launch / device.wake）、
+     *   虚拟屏动作（display.*）与 program.run；
+     * - 纯查询只读动作（device.status / apps.list / app.foreground / appops.query /
+     *   battery.stats / privacy.audit_report）、程序元数据管理、更新、令牌轮换、
+     *   Dhizuku 应用冻结与被拒绝动作不触发升档。
+     */
+    fun requiresUiAccessibility(decision: PolicyDecision): Boolean = when (decision) {
+        is PolicyDecision.AllowOperation -> decision.action !in nonUiOperationActions
+        is PolicyDecision.AllowVirtualDisplay -> true
+        is PolicyDecision.AllowReadOnly -> decision.action == "ui.tree" || decision.action == "ui.capture"
+        is PolicyDecision.AllowProgram -> decision.action == "program.run"
+        is PolicyDecision.AllowSelfUpdate,
+        is PolicyDecision.AllowTokenRotate,
+        is PolicyDecision.AllowHandoff,
+        is PolicyDecision.AllowDhizukuAppControl,
+        is PolicyDecision.AllowFileTransfer,
+        is PolicyDecision.AllowAppLifecycle,
+        is PolicyDecision.AllowSystemControl,
+        is PolicyDecision.AllowHighRisk,
+        is PolicyDecision.Reject,
+        -> false
+    }
+
+    fun requiresUiAccessibility(action: String?): Boolean {
+        val decision = evaluate(action = action, remoteRequiresApproval = false, isPaused = false)
+        return requiresUiAccessibility(decision)
+    }
+
+    /**
+     * 判定某动作在任务入口是否必须现查主屏前台应用安全黑名单（0.6.9 零订阅待机下不依赖缓存事件）：
+     * - 主屏界面树与主屏受控操作（ui.tree / ui.* / app.launch）在任务开始时现查前台窗口并前置拦截；
+     * - 虚拟屏动作（display.*）按目标虚拟屏独立校验，device.wake 仅点亮物理屏，
+     *   纯系统查询/元数据/自更新/交接恢复动作不受主屏前台包名（如执行器自身）拦截。
+     */
+    fun requiresMainScreenForegroundGuard(decision: PolicyDecision): Boolean = when (decision) {
+        is PolicyDecision.AllowReadOnly -> decision.action == "ui.tree" || decision.action == "ui.capture"
+        is PolicyDecision.AllowOperation -> decision.action != "device.wake" && decision.action !in nonUiOperationActions
+        else -> false
+    }
+
+    fun requiresMainScreenForegroundGuard(action: String?): Boolean {
+        val decision = evaluate(action = action, remoteRequiresApproval = false, isPaused = false)
+        return requiresMainScreenForegroundGuard(decision)
+    }
 
     fun evaluate(
         action: String?,
@@ -176,6 +305,16 @@ object ActionPolicy {
             )
         }
 
+        // 第四批高风险开关与擦除武装硬约束：严禁任何远程/MCP 控制面拨动开关或触发武装
+        if (HighRiskSwitchPolicy.isRemoteControlAction(normalized)) {
+            return PolicyDecision.Reject(
+                action = normalized,
+                errorCode = ErrorCodes.ERR_UNSUPPORTED_ACTION,
+                message = "高风险能力开关与擦除武装仅限本人在手机本地 UI 手动操作，禁止远程控制：$normalized",
+                localRequiresApproval = true,
+            )
+        }
+
         if (normalized in readOnlyWhitelist) {
             return PolicyDecision.AllowReadOnly(action = normalized)
         }
@@ -206,6 +345,22 @@ object ActionPolicy {
 
         if (normalized in dhizukuAppControlWhitelist) {
             return PolicyDecision.AllowDhizukuAppControl(action = normalized)
+        }
+
+        if (normalized in fileTransferWhitelist) {
+            return PolicyDecision.AllowFileTransfer(action = normalized)
+        }
+
+        if (normalized in appLifecycleWhitelist) {
+            return PolicyDecision.AllowAppLifecycle(action = normalized)
+        }
+
+        if (normalized in systemControlWhitelist) {
+            return PolicyDecision.AllowSystemControl(action = normalized)
+        }
+
+        if (normalized in highRiskWhitelist) {
+            return PolicyDecision.AllowHighRisk(action = normalized)
         }
 
         if (normalized.startsWith("appops.") ||

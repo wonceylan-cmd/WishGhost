@@ -46,4 +46,14 @@ interface IMuseShizukuService {
     boolean detachMirrorOverlaySurface(int displayId) = 34;
     int getServiceVersion() = 35;
     String[] getCapabilities() = 36;
+    String forceStopPackage(String packageName) = 37;
+    String installApkFromPath(String apkPath, String expectedPackageName) = 38;
+    String uninstallPackage(String packageName) = 39;
+    String clearPackageCache(String packageName) = 40;
+    String executeWhitelistedFileOp(String requestJson) = 41;
+    String executeSystemSettingOp(String requestJson) = 42;
+    String executePermissionOp(String requestJson) = 43;
+    String executeDiagnosticQuery(String requestJson) = 44;
+    String executeReadonlyShellTemplate(String requestJson) = 45;
+    String executeShellCommand(String requestJson) = 46;
 }

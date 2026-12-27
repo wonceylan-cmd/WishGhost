@@ -2,6 +2,7 @@ package io.github.wonceylan.wishghost.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -17,6 +18,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.text.InputType
+import android.util.Log
 import android.view.Display
 import android.view.Gravity
 import android.view.View
@@ -24,17 +26,35 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import io.github.wonceylan.wishghost.audit.SqliteAuditLogStore
 import io.github.wonceylan.wishghost.config.EncryptedPairingConfigStore
+import io.github.wonceylan.wishghost.executor.CaptureEnvelopeBudget
+import io.github.wonceylan.wishghost.executor.GlobalActionExecutionResult
+import io.github.wonceylan.wishghost.executor.MainScreenCaptureGuard
+import io.github.wonceylan.wishghost.executor.MainScreenForegroundState
+import io.github.wonceylan.wishghost.executor.MainScreenJpegResult
+import io.github.wonceylan.wishghost.executor.SupportedGlobalAction
 import io.github.wonceylan.wishghost.guard.ErrorCodes
 import io.github.wonceylan.wishghost.guard.SecurityBlacklist
+import io.github.wonceylan.wishghost.guard.SensitiveDataRedactor
 import io.github.wonceylan.wishghost.guard.WindowGuardResult
 import io.github.wonceylan.wishghost.ocr.BlackFrameDetector
 import io.github.wonceylan.wishghost.ocr.OcrCoordinateMapper
 import io.github.wonceylan.wishghost.ocr.OcrImageFrame
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 data class ForegroundWindowInfo(
@@ -55,6 +75,7 @@ data class ForegroundWindowInfo(
 class MuseAccessibilityService : AccessibilityService() {
 
     private val gestureHandlerLock = Any()
+    private val cacheControlLock = Any()
 
     @Volatile
     private var gestureCallbackThread: HandlerThread? = null
@@ -65,19 +86,358 @@ class MuseAccessibilityService : AccessibilityService() {
     @Volatile
     private var configStore: EncryptedPairingConfigStore? = null
 
+    @Volatile
+    private var auditStore: SqliteAuditLogStore? = null
+
     private val activeBounceOverlays = CopyOnWriteArraySet<View>()
+
+    private val treeIpcWorkerSeq = AtomicInteger(0)
+    private val treeIpcExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "MuseA11yTreeIpc-${treeIpcWorkerSeq.incrementAndGet()}").apply { isDaemon = true }
+    }
+
+    private var profileObserverScope: CoroutineScope? = null
+    @Volatile
+    private var profileObserverJob: Job? = null
+
+    private val profileController: AccessibilityProfileRuntimeController by lazy {
+        AccessibilityProfileRuntimeController(
+            initialCurrentProfile = AccessibilityServiceProfile.IDLE_LIGHT,
+            initialDesiredProfile = AccessibilityServiceProfilePolicy.resolveCurrentDesiredProfile(),
+            readServiceInfo = {
+                getServiceInfo()?.let { info ->
+                    AccessibilityServiceInfoFields(
+                        eventTypes = info.eventTypes,
+                        flags = info.flags,
+                        notificationTimeoutMs = info.notificationTimeout,
+                    )
+                }
+            },
+            writeServiceInfo = { expected ->
+                val info = getServiceInfo() ?: return@AccessibilityProfileRuntimeController
+                info.eventTypes = expected.eventTypes
+                info.flags = expected.flags
+                info.notificationTimeout = expected.notificationTimeoutMs
+                setServiceInfo(info)
+            },
+            onTransitionToSnapshotRegistry = { previousProfile, decision ->
+                AccessibilityServiceProfilePolicy.applyTransitionToSnapshotRegistry(
+                    previousProfile = previousProfile,
+                    decision = decision,
+                    snapshotRegistry = ExecutorRuntimeState.uiSnapshotRegistry,
+                )
+            },
+            onSnapshotUpdated = { snapshot ->
+                ExecutorRuntimeState.updateAccessibilityProfileSnapshot(snapshot)
+            },
+            onWatchdogForceDowngrade = { decision ->
+                handleWatchdogForceDowngrade(decision)
+            },
+            logInfo = { msg -> Log.i(TAG, msg) },
+            logWarn = { msg -> Log.w(TAG, msg) },
+            logError = { msg, t -> Log.e(TAG, msg, t) },
+            sdkIntProvider = { Build.VERSION.SDK_INT },
+            setCacheEnabled = { enabled -> setCacheEnabledCompat(enabled) },
+            readCacheEnabled = { readCacheEnabledCompat() },
+        )
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         val store = getOrCreateConfigStore()
+        val isPaused = store.isPaused()
+        val hasConfig = runCatching { store.load() != null }.getOrDefault(false)
         ExecutorRuntimeState.hydrateFromStorage(
-            paused = store.isPaused(),
-            followSleeping = store.isFollowSleeping(),
+            paused = isPaused,
+            followSleeping = if (hasConfig && !isPaused) false else store.isFollowSleeping(),
             lastMuseSeenMs = store.getLastMuseSeenMs(),
             sensitiveConfirmEnabled = store.isSensitiveConfirmEnabled(),
         )
         ExecutorRuntimeState.registerAccessibilityService(this)
+        if (ServiceSelfRecoveryPolicy.shouldAutoRecoverForegroundService(
+                hasPairingConfig = hasConfig,
+                isPaused = isPaused,
+                isServiceRunning = ExecutorRuntimeState.isForegroundServiceRunning.value,
+            )
+        ) {
+            store.setFollowSleeping(false)
+            ExecutorRuntimeState.markFollowStandby(System.currentTimeMillis())
+            runCatching { ExecutorForegroundService.startOrRefresh(this) }
+        }
+        val initialDesired = AccessibilityServiceProfilePolicy.resolveCurrentDesiredProfile()
+        if (!AccessibilityServiceProfilePolicy.shouldEnableCache(initialDesired)) {
+            AccessibilityServiceProfilePolicy.applyCacheEnabledForProfile(
+                profile = initialDesired,
+                sdkInt = Build.VERSION.SDK_INT,
+                setCacheEnabled = ::setCacheEnabledCompat,
+                logInfo = { msg -> Log.i(TAG, msg) },
+                logWarn = { msg -> Log.w(TAG, msg) },
+                reason = "on_service_connected",
+            )
+        }
+        startProfileObserver()
     }
+
+    private fun startProfileObserver() {
+        stopProfileObserver()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        profileObserverScope = scope
+        profileObserverJob = scope.launch {
+            val transitions = AccessibilityServiceProfilePolicy.observeEffectiveProfilesWithWatchdog(
+                profileInputs = AccessibilityServiceProfilePolicy.observeProfileInputs(),
+            )
+            profileController.collectTransitions(transitions)
+        }
+    }
+
+    private fun stopProfileObserver() {
+        profileObserverJob?.cancel()
+        profileObserverJob = null
+        profileObserverScope?.cancel()
+        profileObserverScope = null
+    }
+
+    fun isProfileObserverAlive(): Boolean = profileObserverJob?.isActive == true
+
+    fun currentActiveProfile(): AccessibilityServiceProfile = profileController.currentProfile
+
+    fun currentDesiredProfile(): AccessibilityServiceProfile = profileController.desiredProfile
+
+    /**
+     * 在读树（ui.tree / display.tree）前确保已从待机零订阅（IDLE_LIGHT + 关缓存）可靠升档至 ACTIVE_FULL：
+     * - 若已处于 ACTIVE_FULL 且缓存未禁用，0ms 立即返回；
+     * - 若仍处于低档（与异步 profileObserver 存在竞态），先立即开启缓存再同步等待主线程完成 setServiceInfo，
+     *   超时上限 250ms，绝不因 OEM 标志位回读不一致反复阻塞读树；
+     * - 仅在活跃读树任务内触发，不改变待机零订阅与关缓存红线。
+     */
+    fun ensureActiveFullForTreeRead(timeoutMs: Long = TREE_UPGRADE_WAIT_TIMEOUT_MS): Boolean {
+        if (ExecutorRuntimeState.isPaused.value) return false
+        if (profileController.currentProfile == AccessibilityServiceProfile.ACTIVE_FULL &&
+            readCacheEnabledCompat() != false
+        ) {
+            return true
+        }
+        // 立刻开启节点缓存，确保紧随其后的 window.root / getChild 预取命中缓存而非逐个 IPC
+        if (readCacheEnabledCompat() == false) {
+            runCatching { setCacheEnabledCompat(true) }
+        }
+        val safeTimeoutMs = timeoutMs.coerceIn(50L, 1_500L)
+        val latch = CountDownLatch(1)
+        val upgraded = AtomicBoolean(false)
+        val observerScope = profileObserverScope
+        if (observerScope != null) {
+            observerScope.launch {
+                try {
+                    val snap = profileController.ensureActiveFullNow()
+                    upgraded.set(
+                        snap.verified ||
+                            profileController.currentProfile == AccessibilityServiceProfile.ACTIVE_FULL ||
+                            readCacheEnabledCompat() == true,
+                    )
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ensureActiveFullForTreeRead failed: ${t.javaClass.simpleName}:${t.message}")
+                } finally {
+                    latch.countDown()
+                }
+            }
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    val spec = AccessibilityServiceProfilePolicy.specFor(AccessibilityServiceProfile.ACTIVE_FULL)
+                    getServiceInfo()?.let { info ->
+                        info.eventTypes = spec.eventTypes
+                        info.flags = AccessibilityServiceProfilePolicy.applyFlags(info.flags, spec)
+                        info.notificationTimeout = spec.notificationTimeoutMs
+                        setServiceInfo(info)
+                    }
+                    setCacheEnabledCompat(true)
+                    upgraded.set(true)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ensureActiveFullForTreeRead direct fallback failed: ${t.javaClass.simpleName}:${t.message}")
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (readCacheEnabledCompat() == false) {
+                runCatching { setCacheEnabledCompat(true) }
+            }
+            return upgraded.get() || profileController.currentProfile == AccessibilityServiceProfile.ACTIVE_FULL
+        }
+        return try {
+            val finished = latch.await(safeTimeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished || readCacheEnabledCompat() == false) {
+                // 等待主线程升档超时或缓存仍为 false 时，直接强制开启缓存，防止读树走未缓存慢路径
+                runCatching { setCacheEnabledCompat(true) }
+            }
+            upgraded.get() || profileController.currentProfile == AccessibilityServiceProfile.ACTIVE_FULL
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun readWindowRootWithPrefetch(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val prefetched = runCatching {
+                window.getRoot(A11Y_PREFETCH_FLAGS)
+            }.getOrNull()
+            if (prefetched != null) return prefetched
+        }
+        return runCatching { window.root }.getOrNull()
+    }
+
+    private fun fetchDisplayWindowsBounded(
+        displayId: Int,
+        timeoutMs: Long = DISPLAY_WINDOWS_FETCH_TIMEOUT_MS,
+    ): List<AccessibilityWindowInfo> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return runCatching { windowsOnAllDisplays.get(displayId) }.getOrNull().orEmpty()
+        }
+        val future = treeIpcExecutor.submit<List<AccessibilityWindowInfo>> {
+            runCatching { windowsOnAllDisplays.get(displayId) }.getOrNull().orEmpty()
+        }
+        return try {
+            future.get(timeoutMs.coerceAtLeast(250L), TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            Log.w(TAG, "windowsOnAllDisplays($displayId) timed out after ${timeoutMs}ms")
+            emptyList()
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            emptyList()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun fetchWindowRootBounded(
+        window: AccessibilityWindowInfo,
+        timeoutMs: Long = WINDOW_ROOT_FETCH_TIMEOUT_MS,
+    ): AccessibilityNodeInfo? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return readWindowRootWithPrefetch(window)
+        }
+        val safeTimeoutMs = timeoutMs.coerceAtLeast(150L)
+        val future = treeIpcExecutor.submit<AccessibilityNodeInfo?> {
+            readWindowRootWithPrefetch(window)
+        }
+        return try {
+            future.get(safeTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            Log.w(TAG, "window.root timed out after ${safeTimeoutMs}ms")
+            null
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun fetchActiveRootBounded(
+        timeoutMs: Long = WINDOWS_FETCH_TIMEOUT_MS,
+    ): AccessibilityNodeInfo? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return runCatching { rootInActiveWindow }.getOrNull()
+        }
+        val future = treeIpcExecutor.submit<AccessibilityNodeInfo?> {
+            runCatching { rootInActiveWindow }.getOrNull()
+        }
+        return try {
+            future.get(timeoutMs.coerceAtLeast(500L), TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            Log.w(TAG, "rootInActiveWindow timed out after ${timeoutMs}ms")
+            null
+        } catch (_: InterruptedException) {
+            future.cancel(true)
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun setCacheEnabledCompat(enabled: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return synchronized(cacheControlLock) {
+            setCacheEnabledLocked(enabled)
+        }
+    }
+
+    private fun setCacheEnabledLocked(enabled: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return setCacheEnabled(enabled)
+    }
+
+    private fun readCacheEnabledCompat(): Boolean? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        return runCatching { isCacheEnabled() }.getOrNull()
+    }
+
+    private fun resetAccessibilityCacheIfStandby(reason: String) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        synchronized(cacheControlLock) {
+            if (!AccessibilityServiceProfilePolicy.shouldResetCacheAfterStandbyInspection(
+                    currentProfile = profileController.currentProfile,
+                    desiredProfile = profileController.desiredProfile,
+                )
+            ) {
+                return
+            }
+            AccessibilityServiceProfilePolicy.applyCacheEnabledForProfile(
+                profile = AccessibilityServiceProfile.IDLE_LIGHT,
+                sdkInt = Build.VERSION.SDK_INT,
+                setCacheEnabled = ::setCacheEnabledLocked,
+                logInfo = { msg -> Log.i(TAG, msg) },
+                logWarn = { msg -> Log.w(TAG, msg) },
+                reason = reason,
+            )
+        }
+    }
+
+    private fun handleWatchdogForceDowngrade(decision: ProfileTransitionDecision) {
+        ExecutorRuntimeState.markUiTaskLeaseExpired(decision.expiredLeaseEpoch)
+        val summary = "ACTIVE_FULL 租约看门狗强制降档：ACTIVE_FULL->${decision.activeProfile.name}, " +
+            "elapsed_ms=${decision.watchdogElapsedMs ?: 0L}, " +
+            "reason=${decision.watchdogReason ?: AccessibilityServiceProfilePolicy.WATCHDOG_REASON_LEASE_EXPIRED}"
+        Log.w(TAG, summary)
+        val hook = ExecutorRuntimeState.auditLogHook
+        if (hook != null) {
+            runCatching {
+                hook(
+                    "a11y-watchdog",
+                    AccessibilityServiceProfilePolicy.AUDIT_ACTION_WATCHDOG_FORCE_DOWNGRADE,
+                    ErrorCodes.OK,
+                    summary,
+                )
+            }
+        } else {
+            runCatching {
+                getOrCreateAuditStore().append(
+                    taskId = "a11y-watchdog",
+                    action = AccessibilityServiceProfilePolicy.AUDIT_ACTION_WATCHDOG_FORCE_DOWNGRADE,
+                    resultCode = ErrorCodes.OK,
+                    localRequiresApproval = false,
+                    summary = summary,
+                )
+            }
+        }
+    }
+
+    private fun getOrCreateAuditStore(): SqliteAuditLogStore {
+        return auditStore ?: SqliteAuditLogStore(this).also { auditStore = it }
+    }
+
+    fun readCurrentProfileSnapshot(
+        desiredOverride: AccessibilityServiceProfile? = null,
+    ): AccessibilityProfileRuntimeSnapshot = profileController.readLiveSnapshot(desiredOverride)
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
@@ -89,81 +449,78 @@ class MuseAccessibilityService : AccessibilityService() {
         }
 
         val rawEventPkg = event.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-        when (
-            AccessibilityEventEntryPolicy.evaluate(
-                isPaused = ExecutorRuntimeState.isPaused.value,
-                followModeState = ExecutorRuntimeState.followModeState.value,
-                connectionState = ExecutorRuntimeState.connectionState.value,
-                isRelayConnected = ExecutorRuntimeState.relayTransportHook?.isConnected() == true,
-                eventType = eventType,
-                eventPackageName = rawEventPkg,
-            )
-        ) {
-            AccessibilityEventEntryAction.SHORT_CIRCUIT -> return
-            AccessibilityEventEntryAction.WAKE_MUSE_ONLY -> {
-                ExecutorRuntimeState.updateForegroundWindow(rawEventPkg, event.className?.toString())
-                handleMuseForegroundDetected()
-                return
-            }
-            AccessibilityEventEntryAction.PROCESS_FULL -> Unit
-        }
-
-        val resolved = extractEventDisplayAndPackage(event)
-        val displayId = resolved.displayId
-        val pkg = resolved.packageName
-        val cls = event.className?.toString()
-
-        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            if (displayId == null || displayId == Display.DEFAULT_DISPLAY) {
-                ExecutorRuntimeState.updateForegroundWindow(pkg, cls)
-            }
-            if (displayId != null && displayId >= Display.DEFAULT_DISPLAY) {
-                ExecutorRuntimeState.updateDisplayWindow(displayId, pkg, cls)
-            }
-            if ((displayId == null || displayId == Display.DEFAULT_DISPLAY) &&
-                FollowModePolicy.isMusePackage(pkg)
-            ) {
-                handleMuseForegroundDetected()
-            }
-        }
-
-        val effectiveDisplayId = (displayId ?: Display.DEFAULT_DISPLAY).coerceAtLeast(Display.DEFAULT_DISPLAY)
-        val effectivePkg = pkg?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ExecutorRuntimeState.getDisplayWindow(effectiveDisplayId)?.first?.trim()?.takeIf { it.isNotEmpty() }
-            ?: if (effectiveDisplayId == Display.DEFAULT_DISPLAY) {
-                ExecutorRuntimeState.foregroundPackage?.trim()?.takeIf { it.isNotEmpty() }
-            } else {
-                null
-            }
-        val nowMs = System.currentTimeMillis()
-        ExecutorRuntimeState.uiSnapshotRegistry.notifyUiChanged(
-            displayId = effectiveDisplayId,
+        val hasActiveWork = ExecutorRuntimeState.hasActiveUiWork() ||
+            profileController.currentProfile == AccessibilityServiceProfile.ACTIVE_FULL
+        val hasActiveVirtualDisplay = ExecutorRuntimeState.hasActiveVirtualDisplay()
+        AccessibilityEventEntryPolicy.dispatch(
+            isPaused = ExecutorRuntimeState.isPaused.value,
+            followModeState = ExecutorRuntimeState.followModeState.value,
+            connectionState = ExecutorRuntimeState.connectionState.value,
+            isRelayConnected = ExecutorRuntimeState.relayTransportHook?.isConnected() == true,
+            hasActiveTaskOrVirtualDisplay = hasActiveWork,
+            hasActiveVirtualDisplay = hasActiveVirtualDisplay,
             eventType = eventType,
-            packageName = effectivePkg,
-            timestampMs = nowMs,
+            rawEventPackageName = rawEventPkg,
+            eventClassName = event.className?.toString(),
+            resolveDisplayAndPackageWithIpc = {
+                val resolved = extractEventDisplayAndPackage(
+                    event = event,
+                    hasActiveVirtualDisplay = hasActiveVirtualDisplay,
+                )
+                resolved.displayId to resolved.packageName
+            },
+            updateForegroundWindow = { pkg, cls -> ExecutorRuntimeState.updateForegroundWindow(pkg, cls) },
+            updateDisplayWindow = { displayId, pkg, cls -> ExecutorRuntimeState.updateDisplayWindow(displayId, pkg, cls) },
+            onMuseForegroundDetected = { handleMuseForegroundDetected() },
+            resolveFallbackPackage = { effectiveDisplayId ->
+                ExecutorRuntimeState.getDisplayWindow(effectiveDisplayId)?.first?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (effectiveDisplayId == Display.DEFAULT_DISPLAY) {
+                        ExecutorRuntimeState.foregroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+                    } else {
+                        null
+                    }
+            },
+            onNotifyUiSnapshot = { effectiveDisplayId, type, effectivePkg, nowMs ->
+                ExecutorRuntimeState.uiSnapshotRegistry.notifyUiChanged(
+                    displayId = effectiveDisplayId,
+                    eventType = type,
+                    packageName = effectivePkg,
+                    timestampMs = nowMs,
+                )
+            },
+            onReportUiEvent = { effectiveDisplayId, effectivePkg, type, nowMs ->
+                ExecutorRuntimeState.uiEventReporterHook?.onUiEvent(
+                    displayId = effectiveDisplayId,
+                    packageName = effectivePkg,
+                    eventType = type,
+                    timestampMs = nowMs,
+                )
+                // 应用打开触发器：严格仅在已有活跃任务/无障碍监听活跃（PROCESS_FULL）且发生窗口状态切换时判定，待机零轮询
+                if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && hasActiveWork) {
+                    ExecutorRuntimeState.programTriggerRuntimeHook?.onForegroundAppChanged(
+                        packageName = effectivePkg,
+                        className = event.className?.toString(),
+                        isListenerActive = true,
+                        nowMs = nowMs,
+                    )
+                }
+            },
         )
-        if (!effectivePkg.isNullOrEmpty()) {
-            ExecutorRuntimeState.uiEventReporterHook?.onUiEvent(
-                displayId = effectiveDisplayId,
-                packageName = effectivePkg,
-                eventType = eventType,
-                timestampMs = nowMs,
-            )
-        }
     }
 
     fun isMuseCurrentlyInForeground(): Boolean {
-        val root = rootInActiveWindow
-        return try {
-            val activePkg = root?.packageName?.toString()
-            if (!activePkg.isNullOrBlank()) {
-                FollowModePolicy.isMusePackage(activePkg)
-            } else {
-                FollowModePolicy.isMusePackage(ExecutorRuntimeState.foregroundPackage)
-            }
-        } finally {
-            recycleNodeSafely(root)
-        }
+        val allowRootFallback = !AccessibilityServiceProfilePolicy.shouldResetCacheAfterStandbyInspection(
+            currentProfile = profileController.currentProfile,
+            desiredProfile = profileController.desiredProfile,
+        )
+        return AccessibilityForegroundInspector.isMuseInForeground(
+            cachedForegroundPackage = ExecutorRuntimeState.foregroundPackage,
+            rootNodeProvider = { rootInActiveWindow },
+            packageNameExtractor = { node -> node.packageName?.toString() },
+            recycleNode = ::recycleNodeSafely,
+            onFallbackPackageResolved = { pkg -> ExecutorRuntimeState.updateForegroundWindow(pkg, null) },
+            allowRootFallback = allowRootFallback,
+        )
     }
 
     private fun handleMuseForegroundDetected() {
@@ -199,40 +556,104 @@ class MuseAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        stopProfileObserver()
         cleanupBounceOverlays()
         ExecutorRuntimeState.unregisterAccessibilityService(this)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        stopProfileObserver()
         cleanupBounceOverlays()
         releaseGestureCallbackThread()
+        runCatching { treeIpcExecutor.shutdownNow() }
+        runCatching { auditStore?.close() }
+        auditStore = null
         ExecutorRuntimeState.unregisterAccessibilityService(this)
         super.onDestroy()
     }
 
     /**
-     * 提供给下一包 app.foreground 动作的只读查询接口（含本地黑名单/敏感页熔断）。
+     * 提供给任务入口与 app.foreground 动作的实时只读查询接口（零订阅待机下直接现查活动窗口并执行黑名单/敏感页熔断；
+     * 待机态查询结束后在 finally 中强制复位无障碍节点缓存，避免 rootInActiveWindow 触发 mUsesAccessibilityCache 永久旁路）。
      */
     fun inspectForegroundWindow(): ForegroundWindowInfo {
-        val root = if (ExecutorRuntimeState.isPaused.value) null else rootInActiveWindow
-        return AccessibilityForegroundInspector.inspect(
-            isPaused = ExecutorRuntimeState.isPaused.value,
-            rootNode = root,
-            packageNameExtractor = { node -> node.packageName?.toString() },
-            recycleNode = ::recycleNodeSafely,
-            fallbackPackage = ExecutorRuntimeState.foregroundPackage,
-            fallbackClassName = ExecutorRuntimeState.foregroundClassName,
+        if (ExecutorRuntimeState.isPaused.value) {
+            return AccessibilityForegroundInspector.inspect(
+                isPaused = true,
+                rootNode = null,
+                packageNameExtractor = { _: AccessibilityNodeInfo -> null },
+                recycleNode = ::recycleNodeSafely,
+                fallbackPackage = null,
+                fallbackClassName = null,
+            )
+        }
+        return AccessibilityForegroundInspector.inspectWithStandbyCacheReset(
+            shouldResetCache = {
+                AccessibilityServiceProfilePolicy.shouldResetCacheAfterStandbyInspection(
+                    currentProfile = profileController.currentProfile,
+                    desiredProfile = profileController.desiredProfile,
+                )
+            },
+            resetCache = { resetAccessibilityCacheIfStandby("standby_foreground_inspect") },
+        ) {
+            val root = rootInActiveWindow ?: findMainDisplayActiveWindowRoot()
+            AccessibilityForegroundInspector.inspect(
+                isPaused = false,
+                rootNode = root,
+                packageNameExtractor = { node -> node.packageName?.toString() },
+                recycleNode = ::recycleNodeSafely,
+                fallbackPackage = ExecutorRuntimeState.foregroundPackage,
+                fallbackClassName = ExecutorRuntimeState.foregroundClassName,
+                onLivePackageResolved = { pkg -> ExecutorRuntimeState.syncLiveForegroundPackage(pkg) },
+            )
+        }
+    }
+
+    private fun findMainDisplayActiveWindowRoot(): AccessibilityNodeInfo? {
+        val mainWindows = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { windowsOnAllDisplays.get(Display.DEFAULT_DISPLAY) }.getOrNull().orEmpty()
+        } else {
+            runCatching { windows }.getOrNull().orEmpty()
+        }
+        if (mainWindows.isEmpty()) return null
+        val sorted = mainWindows.sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .thenByDescending { it.isFocused }
+                .thenByDescending { it.isActive }
+                .thenByDescending { it.layer },
         )
+        for (window in sorted) {
+            if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val candidate = runCatching { window.root }.getOrNull() ?: continue
+            val pkg = candidate.packageName?.toString()?.trim()
+            if (!pkg.isNullOrEmpty()) {
+                return candidate
+            }
+            recycleNodeSafely(candidate)
+        }
+        return null
     }
 
     /**
      * 提供给下一包 ui.tree 动作的只读界面树提取入口。
      */
     fun captureActiveWindowTree(maxNodes: Int = UiTreeExtractor.DEFAULT_MAX_NODES): UiTreeCaptureResult {
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString() ?: ExecutorRuntimeState.foregroundPackage
-        val cls = ExecutorRuntimeState.foregroundClassName
+        ensureActiveFullForTreeRead()
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TREE_CAPTURE_DEADLINE_MS)
+        val root = fetchActiveRootBounded()
+        val livePkg = root?.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val cachedPkg = ExecutorRuntimeState.foregroundPackage
+        val cachedCls = ExecutorRuntimeState.foregroundClassName
+        val pkg = livePkg ?: cachedPkg
+        val cls = AccessibilityForegroundInspector.resolveMatchingClassName(
+            livePackageName = livePkg,
+            cachedPackageName = cachedPkg,
+            cachedClassName = cachedCls,
+        )
+        if (livePkg != null) {
+            ExecutorRuntimeState.syncLiveForegroundPackage(livePkg)
+        }
         val adapter = root?.let { AccessibilityNodeInfoAdapter(it) }
         return try {
             UiTreeExtractor.extract(
@@ -241,6 +662,7 @@ class MuseAccessibilityService : AccessibilityService() {
                 activityClassName = cls,
                 isPaused = ExecutorRuntimeState.isPaused.value,
                 maxNodes = maxNodes,
+                deadlineNs = deadlineNs,
             )
         } finally {
             recycleNodeSafely(root)
@@ -281,16 +703,36 @@ class MuseAccessibilityService : AccessibilityService() {
             )
         }
 
-        val windows = runCatching { windowsOnAllDisplays.get(displayId) }.getOrNull().orEmpty()
+        val totalStartNs = System.nanoTime()
+        val cacheBefore = readCacheEnabledCompat()
+        ensureActiveFullForTreeRead()
+        val afterUpgradeNs = System.nanoTime()
+        val upgradeWaitMs = TimeUnit.NANOSECONDS.toMillis((afterUpgradeNs - totalStartNs).coerceAtLeast(0L))
+        val cacheAfter = readCacheEnabledCompat()
+
+        val deadlineNs = totalStartNs + TimeUnit.MILLISECONDS.toNanos(DISPLAY_TREE_CAPTURE_DEADLINE_MS)
+        val windowsStartNs = System.nanoTime()
+        val windows = fetchDisplayWindowsBounded(displayId, timeoutMs = DISPLAY_WINDOWS_FETCH_TIMEOUT_MS)
+        val windowsFetchMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - windowsStartNs).coerceAtLeast(0L))
         if (windows.isEmpty()) {
             return UiTreeCaptureResult.Blocked(
                 errorCode = ErrorCodes.ERR_ACTION_FAILED,
                 message = "虚拟屏 displayId=$displayId 当前无可用无障碍窗口",
                 noAccessibilityWindow = true,
+                stageTimings = TreeStageTimings(
+                    upgradeWaitMs = upgradeWaitMs,
+                    windowsFetchMs = windowsFetchMs,
+                    windowCount = 0,
+                    cacheEnabledBefore = cacheBefore,
+                    cacheEnabledAfter = cacheAfter,
+                ),
             )
         }
 
-        val sortedWindows = windows.sortedWith(
+        val candidateWindows = windows
+            .filter { it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            .ifEmpty { windows }
+        val sortedWindows = candidateWindows.sortedWith(
             compareByDescending<AccessibilityWindowInfo> { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
                 .thenByDescending { it.isFocused }
                 .thenByDescending { it.isActive }
@@ -301,10 +743,30 @@ class MuseAccessibilityService : AccessibilityService() {
         var selectedPkg: String? = null
         var selectedCls: String? = null
         var blockedGuard: WindowGuardResult.Blocked? = null
+        var windowsChecked = 0
+        val rootStartNs = System.nanoTime()
+        var workerOwnsSelectedRoot = false
 
         try {
             for (window in sortedWindows) {
-                val root = runCatching { window.root }.getOrNull() ?: continue
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())
+                if (remainingMs <= 150L || Thread.currentThread().isInterrupted) {
+                    break
+                }
+                // 已命中主应用窗口根节点后，跳过非应用叠加窗，其余应用窗仅用极短预算做安全检查
+                if (selectedRoot != null && window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    continue
+                }
+                val perWindowTimeoutMs = if (selectedRoot == null) {
+                    minOf(WINDOW_ROOT_FETCH_TIMEOUT_MS, remainingMs)
+                } else {
+                    minOf(EXTRA_WINDOW_ROOT_CHECK_TIMEOUT_MS, remainingMs)
+                }
+                windowsChecked++
+                val root = fetchWindowRootBounded(
+                    window = window,
+                    timeoutMs = perWindowTimeoutMs,
+                ) ?: continue
                 val pkg = root.packageName?.toString()
                 val cls = resolveTrackedDisplayClass(displayId, pkg)
                 val guard = SecurityBlacklist.evaluateWindow(pkg, cls)
@@ -321,31 +783,175 @@ class MuseAccessibilityService : AccessibilityService() {
                     recycleNodeSafely(root)
                 }
             }
+            val rootFetchMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - rootStartNs).coerceAtLeast(0L))
 
             blockedGuard?.let { blocked ->
                 return UiTreeCaptureResult.Blocked(
                     errorCode = blocked.code,
                     message = blocked.reason,
+                    stageTimings = TreeStageTimings(
+                        upgradeWaitMs = upgradeWaitMs,
+                        windowsFetchMs = windowsFetchMs,
+                        rootFetchMs = rootFetchMs,
+                        windowCount = windows.size,
+                        windowsChecked = windowsChecked,
+                        cacheEnabledBefore = cacheBefore,
+                        cacheEnabledAfter = cacheAfter,
+                    ),
                 )
             }
 
-            if (selectedRoot == null) {
+            val targetRoot = selectedRoot
+            if (targetRoot == null) {
                 return UiTreeCaptureResult.Blocked(
                     errorCode = ErrorCodes.ERR_ACTION_FAILED,
                     message = "虚拟屏 displayId=$displayId 窗口根节点不可用",
                     noAccessibilityWindow = true,
+                    stageTimings = TreeStageTimings(
+                        upgradeWaitMs = upgradeWaitMs,
+                        windowsFetchMs = windowsFetchMs,
+                        rootFetchMs = rootFetchMs,
+                        windowCount = windows.size,
+                        windowsChecked = windowsChecked,
+                        cacheEnabledBefore = cacheBefore,
+                        cacheEnabledAfter = cacheAfter,
+                    ),
                 )
             }
 
-            return UiTreeExtractor.extract(
-                root = AccessibilityNodeInfoAdapter(selectedRoot),
-                packageName = selectedPkg,
-                activityClassName = selectedCls,
-                isPaused = ExecutorRuntimeState.isPaused.value,
-                maxNodes = maxNodes,
+            // 硬有界节点遍历：单次 getChild(i) Binder IPC 若卡顿，外层到期立刻收割已采集部分节点降级返回，绝不拖死
+            val traverseStartNs = System.nanoTime()
+            val remainingForTraverseMs = TimeUnit.NANOSECONDS.toMillis(deadlineNs - traverseStartNs)
+                .coerceIn(MIN_TRAVERSE_BUDGET_MS, DISPLAY_TREE_TRAVERSE_BUDGET_MS)
+            val traverseDeadlineNs = traverseStartNs + TimeUnit.MILLISECONDS.toNanos(remainingForTraverseMs)
+            val partialNodes = java.util.Collections.synchronizedList(ArrayList<UiNodeSnapshot>(64))
+            val childIpcCount = AtomicInteger(0)
+
+            val rawExtractResult: UiTreeCaptureResult = if (Looper.myLooper() == Looper.getMainLooper()) {
+                UiTreeExtractor.extract(
+                    root = AccessibilityNodeInfoAdapter(targetRoot),
+                    packageName = selectedPkg,
+                    activityClassName = selectedCls,
+                    isPaused = ExecutorRuntimeState.isPaused.value,
+                    maxNodes = maxNodes,
+                    deadlineNs = traverseDeadlineNs,
+                    onNodeCollected = { partialNodes.add(it) },
+                    onChildIpc = { childIpcCount.incrementAndGet() },
+                )
+            } else {
+                workerOwnsSelectedRoot = true
+                val extractFuture = treeIpcExecutor.submit<UiTreeCaptureResult> {
+                    try {
+                        UiTreeExtractor.extract(
+                            root = AccessibilityNodeInfoAdapter(targetRoot),
+                            packageName = selectedPkg,
+                            activityClassName = selectedCls,
+                            isPaused = ExecutorRuntimeState.isPaused.value,
+                            maxNodes = maxNodes,
+                            deadlineNs = traverseDeadlineNs,
+                            onNodeCollected = { partialNodes.add(it) },
+                            onChildIpc = { childIpcCount.incrementAndGet() },
+                        )
+                    } finally {
+                        recycleNodeSafely(targetRoot)
+                    }
+                }
+                try {
+                    extractFuture.get(remainingForTraverseMs + TRAVERSE_FUTURE_GRACE_MS, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    extractFuture.cancel(true)
+                    val harvested = synchronized(partialNodes) { partialNodes.toList() }
+                    val travMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - traverseStartNs).coerceAtLeast(0L))
+                    Log.w(
+                        TAG,
+                        "display.tree traverse hard-timed out after ${travMs}ms (displayId=$displayId, partial=${harvested.size}, ipc=${childIpcCount.get()})",
+                    )
+                    return UiTreeExtractor.buildDegradedPartialResult(
+                        collectedNodes = harvested,
+                        packageName = selectedPkg,
+                        activityClassName = selectedCls,
+                        isPaused = ExecutorRuntimeState.isPaused.value,
+                        degradeReason = "traverse_ipc_timeout",
+                        stageTimings = TreeStageTimings(
+                            upgradeWaitMs = upgradeWaitMs,
+                            windowsFetchMs = windowsFetchMs,
+                            rootFetchMs = rootFetchMs,
+                            nodeTraverseMs = travMs,
+                            windowCount = windows.size,
+                            windowsChecked = windowsChecked,
+                            childIpcCalls = childIpcCount.get(),
+                            hitDeadline = true,
+                            cacheEnabledBefore = cacheBefore,
+                            cacheEnabledAfter = cacheAfter,
+                        ),
+                    )
+                } catch (_: InterruptedException) {
+                    extractFuture.cancel(true)
+                    Thread.currentThread().interrupt()
+                    val harvested = synchronized(partialNodes) { partialNodes.toList() }
+                    val travMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - traverseStartNs).coerceAtLeast(0L))
+                    return UiTreeExtractor.buildDegradedPartialResult(
+                        collectedNodes = harvested,
+                        packageName = selectedPkg,
+                        activityClassName = selectedCls,
+                        isPaused = ExecutorRuntimeState.isPaused.value,
+                        degradeReason = "traverse_interrupted",
+                        stageTimings = TreeStageTimings(
+                            upgradeWaitMs = upgradeWaitMs,
+                            windowsFetchMs = windowsFetchMs,
+                            rootFetchMs = rootFetchMs,
+                            nodeTraverseMs = travMs,
+                            windowCount = windows.size,
+                            windowsChecked = windowsChecked,
+                            childIpcCalls = childIpcCount.get(),
+                            hitDeadline = true,
+                            cacheEnabledBefore = cacheBefore,
+                            cacheEnabledAfter = cacheAfter,
+                        ),
+                    )
+                } catch (t: Throwable) {
+                    val travMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - traverseStartNs).coerceAtLeast(0L))
+                    return UiTreeCaptureResult.Blocked(
+                        errorCode = ErrorCodes.ERR_ACTION_FAILED,
+                        message = "虚拟屏 displayId=$displayId 遍历界面树异常：${t.javaClass.simpleName}",
+                        noAccessibilityWindow = true,
+                        stageTimings = TreeStageTimings(
+                            upgradeWaitMs = upgradeWaitMs,
+                            windowsFetchMs = windowsFetchMs,
+                            rootFetchMs = rootFetchMs,
+                            nodeTraverseMs = travMs,
+                            windowCount = windows.size,
+                            windowsChecked = windowsChecked,
+                            childIpcCalls = childIpcCount.get(),
+                            cacheEnabledBefore = cacheBefore,
+                            cacheEnabledAfter = cacheAfter,
+                        ),
+                    )
+                }
+            }
+
+            val nodeTraverseMs = TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - traverseStartNs).coerceAtLeast(0L))
+            val timings = TreeStageTimings(
+                upgradeWaitMs = upgradeWaitMs,
+                windowsFetchMs = windowsFetchMs,
+                rootFetchMs = rootFetchMs,
+                nodeTraverseMs = nodeTraverseMs,
+                windowCount = windows.size,
+                windowsChecked = windowsChecked,
+                childIpcCalls = childIpcCount.get(),
+                hitDeadline = (rawExtractResult as? UiTreeCaptureResult.Success)?.payload?.degraded == true ||
+                    (rawExtractResult is UiTreeCaptureResult.Blocked && rawExtractResult.noAccessibilityWindow),
+                cacheEnabledBefore = cacheBefore,
+                cacheEnabledAfter = cacheAfter,
             )
+            return when (rawExtractResult) {
+                is UiTreeCaptureResult.Success -> rawExtractResult.copy(stageTimings = timings)
+                is UiTreeCaptureResult.Blocked -> rawExtractResult.copy(stageTimings = timings)
+            }
         } finally {
-            recycleNodeSafely(selectedRoot)
+            if (!workerOwnsSelectedRoot) {
+                recycleNodeSafely(selectedRoot)
+            }
         }
     }
 
@@ -528,8 +1134,36 @@ class MuseAccessibilityService : AccessibilityService() {
     )
 
     @Suppress("DEPRECATION")
-    private fun extractEventDisplayAndPackage(event: AccessibilityEvent): EventDisplayAndPackage {
+    private fun extractEventDisplayAndPackage(
+        event: AccessibilityEvent,
+        hasActiveVirtualDisplay: Boolean = ExecutorRuntimeState.hasActiveVirtualDisplay(),
+    ): EventDisplayAndPackage {
         val eventPkg = event.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        if (AccessibilityEventEntryPolicy.shouldSkipDisplayIpc(hasActiveVirtualDisplay)) {
+            return EventDisplayAndPackage(
+                displayId = Display.DEFAULT_DISPLAY,
+                packageName = eventPkg,
+            )
+        }
+        // TYPE_WINDOW_CONTENT_CHANGED 触发极高频，严禁在主线程做 event.source / windowsOnAllDisplays 同步 Binder IPC，
+        // 避免阻塞主线程的 profileObserver 升档与并发 display.tree 读树。
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            val trackedVd = ExecutorRuntimeState.findTrackedVirtualDisplayForPackage(eventPkg)
+            return EventDisplayAndPackage(
+                displayId = trackedVd ?: Display.DEFAULT_DISPLAY,
+                packageName = eventPkg,
+            )
+        }
+        // 若已能从活跃虚拟屏包名表 O(1) 命中，直接返回，避免主线程对 TYPE_WINDOW_STATE_CHANGED 做同步 event.source IPC
+        if (eventPkg != null) {
+            val fastTrackedVd = ExecutorRuntimeState.findTrackedVirtualDisplayForPackage(eventPkg)
+            if (fastTrackedVd != null) {
+                return EventDisplayAndPackage(
+                    displayId = fastTrackedVd,
+                    packageName = eventPkg,
+                )
+            }
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             val sourcePkg = if (eventPkg == null) {
                 runCatching {
@@ -565,8 +1199,8 @@ class MuseAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (resolvedDisplayId == null && event.windowId >= 0) {
-            resolvedDisplayId = findDisplayIdByWindowId(event.windowId)
+        if (resolvedDisplayId == null) {
+            resolvedDisplayId = ExecutorRuntimeState.findTrackedVirtualDisplayForPackage(eventPkg ?: sourcePkg)
         }
 
         return EventDisplayAndPackage(
@@ -919,6 +1553,50 @@ class MuseAccessibilityService : AccessibilityService() {
         return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
+    /**
+     * 执行扩展系统全局动作（notifications/quick_settings/recents/split_screen/lock_screen/power_dialog），
+     * 并对机型/版本不支持的情况返回明确 Unsupported 结果。
+     */
+    fun performSupportedGlobalAction(spec: SupportedGlobalAction): GlobalActionExecutionResult {
+        if (ExecutorRuntimeState.isPaused.value) {
+            return GlobalActionExecutionResult.Failed(
+                code = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                message = "执行器已处于一键停用状态，拒绝执行全局动作",
+            )
+        }
+        if (Build.VERSION.SDK_INT < spec.minSdk) {
+            return GlobalActionExecutionResult.Unsupported(
+                "当前系统版本 (API ${Build.VERSION.SDK_INT}) 不支持全局动作 ${spec.wireName}（最低要求 API ${spec.minSdk}）",
+            )
+        }
+        val ok = runCatching { performGlobalAction(spec.globalActionId) }.getOrDefault(false)
+        if (ok) {
+            return GlobalActionExecutionResult.Success
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val supportedIds = runCatching { systemActions.map { it.id }.toSet() }.getOrNull()
+            if (!supportedIds.isNullOrEmpty() && spec.globalActionId !in supportedIds) {
+                return GlobalActionExecutionResult.Unsupported(
+                    "当前机型/系统不支持全局动作 ${spec.wireName}（systemActions 未声明 actionId=${spec.globalActionId}）",
+                )
+            }
+        }
+        if (spec == SupportedGlobalAction.SPLIT_SCREEN) {
+            val isLowRam = runCatching {
+                (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
+            }.getOrDefault(false)
+            if (isLowRam) {
+                return GlobalActionExecutionResult.Unsupported(
+                    "当前设备为低内存模式，不支持分屏全局动作 split_screen",
+                )
+            }
+        }
+        return GlobalActionExecutionResult.Failed(
+            code = ErrorCodes.ERR_ACTION_FAILED,
+            message = "系统全局动作 ${spec.wireName} 执行失败（当前页面或机型可能不支持）",
+        )
+    }
+
     private fun dispatchGestureSync(path: Path, durationMs: Long): Boolean {
         if (!isCurrentWindowAllowed()) return false
         if (durationMs <= 0L) return false
@@ -980,8 +1658,18 @@ class MuseAccessibilityService : AccessibilityService() {
 
     private fun isWindowAllowedForRoot(root: AccessibilityNodeInfo?): Boolean {
         if (ExecutorRuntimeState.isPaused.value) return false
-        val pkg = root?.packageName?.toString() ?: ExecutorRuntimeState.foregroundPackage
-        val cls = ExecutorRuntimeState.foregroundClassName
+        val livePkg = root?.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val cachedPkg = ExecutorRuntimeState.foregroundPackage
+        val cachedCls = ExecutorRuntimeState.foregroundClassName
+        val pkg = livePkg ?: cachedPkg
+        val cls = AccessibilityForegroundInspector.resolveMatchingClassName(
+            livePackageName = livePkg,
+            cachedPackageName = cachedPkg,
+            cachedClassName = cachedCls,
+        )
+        if (livePkg != null) {
+            ExecutorRuntimeState.syncLiveForegroundPackage(livePkg)
+        }
         return SecurityBlacklist.evaluateWindow(pkg, cls) == WindowGuardResult.Allowed
     }
 
@@ -1136,7 +1824,12 @@ class MuseAccessibilityService : AccessibilityService() {
             get() = info.childCount
 
         override fun childAt(index: Int): AccessibleNodeLike? {
-            val child = info.getChild(index) ?: return null
+            val child = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching { info.getChild(index, A11Y_PREFETCH_FLAGS) }.getOrNull()
+                    ?: runCatching { info.getChild(index) }.getOrNull()
+            } else {
+                runCatching { info.getChild(index) }.getOrNull()
+            } ?: return null
             return AccessibilityNodeInfoAdapter(child)
         }
 
@@ -1158,6 +1851,285 @@ class MuseAccessibilityService : AccessibilityService() {
         @Suppress("DEPRECATION")
         override fun release() {
             runCatching { info.recycle() }
+        }
+    }
+
+    /**
+     * 为 ui.capture 主屏截图现查前台包名、类名、页面标题与是否存在可见密码输入框（零落盘、待机缓存复位）。
+     */
+    fun inspectForegroundForCapture(): MainScreenForegroundState {
+        return AccessibilityForegroundInspector.inspectWithStandbyCacheReset(
+            shouldResetCache = {
+                AccessibilityServiceProfilePolicy.shouldResetCacheAfterStandbyInspection(
+                    currentProfile = profileController.currentProfile,
+                    desiredProfile = profileController.desiredProfile,
+                )
+            },
+            resetCache = { resetAccessibilityCacheIfStandby("standby_capture_inspect") },
+        ) {
+            val root = rootInActiveWindow ?: findMainDisplayActiveWindowRoot()
+            var livePkg: String? = null
+            var pageTitle: String? = null
+            var hasPasswordField = false
+            try {
+                if (root != null) {
+                    livePkg = root.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                    val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Boolean>>()
+                    queue.addLast(root to false)
+                    var visited = 0
+                    val titleHints = listOf(
+                        "action_bar",
+                        "toolbar",
+                        "collapsing_toolbar",
+                        "alerttitle",
+                        "permission_message",
+                        "install_confirm",
+                        "app_name",
+                        "header_title",
+                    )
+                    while (queue.isNotEmpty() && visited < 120) {
+                        val (node, shouldRecycle) = queue.removeFirst()
+                        try {
+                            visited++
+                            val visible = runCatching { node.isVisibleToUser }.getOrDefault(true)
+                            if (visible) {
+                                val vid = node.viewIdResourceName?.lowercase().orEmpty()
+                                if (pageTitle == null && vid.isNotEmpty() && titleHints.any { vid.contains(it) }) {
+                                    pageTitle = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                                }
+                                if (!hasPasswordField) {
+                                    val isPwd = node.isPassword || isPasswordInputTypeValue(node.inputType)
+                                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        node.hintText?.toString()
+                                    } else {
+                                        null
+                                    }
+                                    if (SensitiveDataRedactor.isPasswordOrSensitiveNode(
+                                            isPassword = isPwd,
+                                            viewIdResourceName = node.viewIdResourceName,
+                                            hintText = hint,
+                                            className = node.className?.toString(),
+                                        )
+                                    ) {
+                                        hasPasswordField = true
+                                    }
+                                }
+                            }
+                            if (visited < 120) {
+                                val count = node.childCount
+                                for (i in 0 until count) {
+                                    if (visited + queue.size >= 120) break
+                                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                                    queue.addLast(child to true)
+                                }
+                            }
+                        } finally {
+                            if (shouldRecycle) {
+                                recycleNodeSafely(node)
+                            }
+                        }
+                    }
+                    while (queue.isNotEmpty()) {
+                        val (remaining, shouldRecycle) = queue.removeFirst()
+                        if (shouldRecycle) {
+                            recycleNodeSafely(remaining)
+                        }
+                    }
+                }
+            } finally {
+                recycleNodeSafely(root)
+            }
+            val cachedPkg = ExecutorRuntimeState.foregroundPackage
+            val cachedCls = ExecutorRuntimeState.foregroundClassName
+            val effectivePkg = livePkg ?: cachedPkg?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveCls = AccessibilityForegroundInspector.resolveMatchingClassName(
+                livePackageName = livePkg,
+                cachedPackageName = cachedPkg,
+                cachedClassName = cachedCls,
+            )
+            if (livePkg != null) {
+                ExecutorRuntimeState.syncLiveForegroundPackage(livePkg)
+            }
+            MainScreenForegroundState(
+                packageName = effectivePkg,
+                activityClassName = effectiveCls,
+                pageTitle = pageTitle,
+                hasSensitivePasswordField = hasPasswordField,
+            )
+        }
+    }
+
+    /**
+     * 主屏截图（ui.capture）：经无障碍 takeScreenshot 采集单帧，复查黑名单/敏感页/密码页与 FLAG_SECURE 黑帧，
+     * 并按 CaptureEnvelopeBudget 自适应压缩为 JPEG 字节数组（全程内存处理，绝不落盘）。
+     */
+    fun captureMainScreenJpeg(
+        maxWidth: Int,
+        quality: Int,
+        timeoutMs: Long = OCR_SCREENSHOT_TIMEOUT_MS,
+    ): MainScreenJpegResult {
+        if (ExecutorRuntimeState.isPaused.value) {
+            return MainScreenJpegResult.Failure(
+                code = ErrorCodes.ERR_EXECUTOR_PAUSED,
+                message = "执行器已处于一键停用状态，拒绝主屏截图",
+            )
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return MainScreenJpegResult.Failure(
+                code = ErrorCodes.ERR_UNSUPPORTED_ON_DEVICE,
+                message = "当前系统版本低于 Android 11 (API 30)，无障碍不支持主屏截图",
+            )
+        }
+        val fgState = inspectForegroundForCapture()
+        when (val guard = MainScreenCaptureGuard.evaluateForeground(isPaused = false, state = fgState)) {
+            is WindowGuardResult.Blocked -> return MainScreenJpegResult.Failure(
+                code = guard.code,
+                message = guard.reason,
+            )
+            WindowGuardResult.Allowed -> Unit
+        }
+
+        val latch = CountDownLatch(1)
+        val bitmapRef = AtomicReference<Bitmap?>(null)
+        val errorCodeRef = AtomicInteger(0)
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        try {
+                            val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                            val swBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                            if (hwBitmap != null && hwBitmap !== swBitmap) {
+                                runCatching { hwBitmap.recycle() }
+                            }
+                            bitmapRef.set(swBitmap)
+                        } catch (_: Throwable) {
+                            bitmapRef.set(null)
+                        } finally {
+                            runCatching { hwBuffer.close() }
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        errorCodeRef.set(errorCode)
+                        bitmapRef.set(null)
+                        latch.countDown()
+                    }
+                },
+            )
+            if (!latch.await(timeoutMs.coerceIn(1_000L, 10_000L), TimeUnit.MILLISECONDS)) {
+                return MainScreenJpegResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "无障碍主屏截图超时",
+                )
+            }
+        } catch (e: Throwable) {
+            return MainScreenJpegResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "调用无障碍主屏截图异常：${e.javaClass.simpleName}",
+            )
+        }
+
+        val rawBitmap = bitmapRef.get()
+        if (rawBitmap == null) {
+            val errCode = errorCodeRef.get()
+            // AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW == 5 (API 33+)
+            if (errCode == 5) {
+                return MainScreenJpegResult.SecureWindowBlocked(
+                    message = "${BlackFrameDetector.MESSAGE_SUSPECTED_SECURE_WINDOW}：系统拒绝截取安全窗口（errorCode=$errCode）",
+                )
+            }
+            if (errCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                return MainScreenJpegResult.Failure(
+                    code = ErrorCodes.ERR_DEVICE_BUSY,
+                    message = "主屏截图调用过于频繁，请稍后重试（errorCode=$errCode）",
+                )
+            }
+            if (errCode == ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS) {
+                return MainScreenJpegResult.Failure(
+                    code = ErrorCodes.ERR_ACCESSIBILITY_INACTIVE,
+                    message = "无障碍服务缺少截图权限（errorCode=$errCode）",
+                )
+            }
+            return MainScreenJpegResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "无障碍主屏截图失败（errorCode=$errCode）",
+            )
+        }
+
+        try {
+            val blackFrame = BlackFrameDetector.analyzeBitmap(rawBitmap)
+            if (blackFrame.isBlackFrame) {
+                return MainScreenJpegResult.SecureWindowBlocked(
+                    message = "${BlackFrameDetector.MESSAGE_SUSPECTED_SECURE_WINDOW}：主屏截图检测到纯黑安全帧已拦截",
+                    sampleCount = blackFrame.sampleCount,
+                    meanLuminance = blackFrame.meanLuminance,
+                    luminanceVariance = blackFrame.luminanceVariance,
+                )
+            }
+
+            val origWidth = rawBitmap.width.coerceAtLeast(1)
+            val origHeight = rawBitmap.height.coerceAtLeast(1)
+            val plan = CaptureEnvelopeBudget.buildAttemptPlan(maxWidth, quality)
+            var lastBytes = 0
+            var lastSpec = plan.first()
+
+            for ((idx, spec) in plan.withIndex()) {
+                lastSpec = spec
+                val (targetW, targetH) = OcrCoordinateMapper.computeScaledDimensions(
+                    srcWidth = origWidth,
+                    srcHeight = origHeight,
+                    maxWidth = spec.maxWidth,
+                )
+                val scaled = if (targetW < origWidth) {
+                    runCatching { Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true) }.getOrNull()
+                        ?: rawBitmap
+                } else {
+                    rawBitmap
+                }
+                val encodedBytes = try {
+                    val out = ByteArrayOutputStream()
+                    val ok = scaled.compress(Bitmap.CompressFormat.JPEG, spec.quality.coerceIn(1, 100), out)
+                    if (!ok) ByteArray(0) else out.toByteArray()
+                } finally {
+                    if (scaled !== rawBitmap && !scaled.isRecycled) {
+                        runCatching { scaled.recycle() }
+                    }
+                }
+
+                if (encodedBytes.isEmpty()) {
+                    return MainScreenJpegResult.Failure(
+                        code = ErrorCodes.ERR_ACTION_FAILED,
+                        message = "主屏截图 JPEG 编码失败",
+                    )
+                }
+                if (encodedBytes.size <= CaptureEnvelopeBudget.MAX_SAFE_RAW_JPEG_BYTES) {
+                    return MainScreenJpegResult.Success(
+                        bytes = encodedBytes,
+                        width = targetW,
+                        height = targetH,
+                        actualMaxWidth = spec.maxWidth,
+                        actualQuality = spec.quality,
+                        steppedDown = idx > 0,
+                        attempts = idx + 1,
+                    )
+                }
+                lastBytes = encodedBytes.size
+            }
+
+            val estEnv = io.github.wonceylan.wishghost.mirror.H264Chunker.estimateEnvelopeBytes(lastBytes)
+            return MainScreenJpegResult.Failure(
+                code = ErrorCodes.ERR_ACTION_FAILED,
+                message = "主屏截图经自适应压缩仍超出信封上限（raw=${lastBytes}B, est_env=${estEnv}B, max_raw=${CaptureEnvelopeBudget.MAX_SAFE_RAW_JPEG_BYTES}B, last=${lastSpec.maxWidth}px/q${lastSpec.quality}）",
+            )
+        } finally {
+            if (!rawBitmap.isRecycled) {
+                runCatching { rawBitmap.recycle() }
+            }
         }
     }
 
@@ -1529,6 +2501,20 @@ class MuseAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "MuseAccessibility"
+        private const val A11Y_PREFETCH_FLAGS =
+            AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST or
+                AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE
+        private const val TREE_UPGRADE_WAIT_TIMEOUT_MS = 250L
+        private const val WINDOWS_FETCH_TIMEOUT_MS = 2_000L
+        private const val DISPLAY_WINDOWS_FETCH_TIMEOUT_MS = 800L
+        private const val WINDOW_ROOT_FETCH_TIMEOUT_MS = 800L
+        private const val EXTRA_WINDOW_ROOT_CHECK_TIMEOUT_MS = 250L
+        private const val DISPLAY_TREE_CAPTURE_DEADLINE_MS = 2_800L
+        private const val DISPLAY_TREE_TRAVERSE_BUDGET_MS = 1_800L
+        private const val MIN_TRAVERSE_BUDGET_MS = 350L
+        private const val TRAVERSE_FUTURE_GRACE_MS = 120L
+        private const val TREE_CAPTURE_DEADLINE_MS = 4_500L
         private const val OCR_SCREENSHOT_TIMEOUT_MS = 5_000L
         private const val OVERLAY_OP_TIMEOUT_MS = 1_000L
         private const val OVERLAY_FORCE_REMOVE_BUFFER_MS = 100L
@@ -1573,6 +2559,7 @@ class MuseAccessibilityService : AccessibilityService() {
 internal enum class AccessibilityEventEntryAction {
     SHORT_CIRCUIT,
     WAKE_MUSE_ONLY,
+    TRACK_WINDOW_STATE_ONLY,
     PROCESS_FULL,
 }
 
@@ -1582,6 +2569,7 @@ internal object AccessibilityEventEntryPolicy {
         followModeState: FollowModeState,
         connectionState: ConnectionState,
         isRelayConnected: Boolean,
+        hasActiveTaskOrVirtualDisplay: Boolean = false,
         eventType: Int,
         eventPackageName: String?,
     ): AccessibilityEventEntryAction {
@@ -1603,11 +2591,151 @@ internal object AccessibilityEventEntryPolicy {
             }
             return AccessibilityEventEntryAction.SHORT_CIRCUIT
         }
+        if (!hasActiveTaskOrVirtualDisplay) {
+            return if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                AccessibilityEventEntryAction.TRACK_WINDOW_STATE_ONLY
+            } else {
+                AccessibilityEventEntryAction.SHORT_CIRCUIT
+            }
+        }
         return AccessibilityEventEntryAction.PROCESS_FULL
+    }
+
+    fun shouldSkipDisplayIpc(hasActiveVirtualDisplay: Boolean): Boolean = !hasActiveVirtualDisplay
+
+    fun dispatch(
+        isPaused: Boolean,
+        followModeState: FollowModeState,
+        connectionState: ConnectionState,
+        isRelayConnected: Boolean,
+        hasActiveTaskOrVirtualDisplay: Boolean,
+        hasActiveVirtualDisplay: Boolean,
+        eventType: Int,
+        rawEventPackageName: String?,
+        eventClassName: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        resolveDisplayAndPackageWithIpc: () -> Pair<Int?, String?>,
+        updateForegroundWindow: (String?, String?) -> Unit,
+        updateDisplayWindow: (Int, String?, String?) -> Unit,
+        onMuseForegroundDetected: () -> Unit,
+        resolveFallbackPackage: (Int) -> String?,
+        onNotifyUiSnapshot: (displayId: Int, eventType: Int, packageName: String?, timestampMs: Long) -> Unit,
+        onReportUiEvent: (displayId: Int, packageName: String, eventType: Int, timestampMs: Long) -> Unit,
+    ): AccessibilityEventEntryAction {
+        val normalizedRawPkg = rawEventPackageName?.trim()?.takeIf { it.isNotEmpty() }
+        val action = evaluate(
+            isPaused = isPaused,
+            followModeState = followModeState,
+            connectionState = connectionState,
+            isRelayConnected = isRelayConnected,
+            hasActiveTaskOrVirtualDisplay = hasActiveTaskOrVirtualDisplay,
+            eventType = eventType,
+            eventPackageName = normalizedRawPkg,
+        )
+        when (action) {
+            AccessibilityEventEntryAction.SHORT_CIRCUIT -> return action
+            AccessibilityEventEntryAction.WAKE_MUSE_ONLY -> {
+                updateForegroundWindow(normalizedRawPkg, eventClassName)
+                onMuseForegroundDetected()
+                return action
+            }
+            AccessibilityEventEntryAction.TRACK_WINDOW_STATE_ONLY -> {
+                updateForegroundWindow(normalizedRawPkg, eventClassName)
+                updateDisplayWindow(Display.DEFAULT_DISPLAY, normalizedRawPkg, eventClassName)
+                if (FollowModePolicy.isMusePackage(normalizedRawPkg)) {
+                    onMuseForegroundDetected()
+                }
+                return action
+            }
+            AccessibilityEventEntryAction.PROCESS_FULL -> Unit
+        }
+
+        val (displayId, pkg) = if (shouldSkipDisplayIpc(hasActiveVirtualDisplay)) {
+            Display.DEFAULT_DISPLAY to normalizedRawPkg
+        } else {
+            resolveDisplayAndPackageWithIpc()
+        }
+
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (displayId == null || displayId == Display.DEFAULT_DISPLAY) {
+                updateForegroundWindow(pkg, eventClassName)
+            }
+            if (displayId != null && displayId >= Display.DEFAULT_DISPLAY) {
+                updateDisplayWindow(displayId, pkg, eventClassName)
+            }
+            if ((displayId == null || displayId == Display.DEFAULT_DISPLAY) &&
+                FollowModePolicy.isMusePackage(pkg)
+            ) {
+                onMuseForegroundDetected()
+            }
+        }
+
+        val effectiveDisplayId = (displayId ?: Display.DEFAULT_DISPLAY).coerceAtLeast(Display.DEFAULT_DISPLAY)
+        val effectivePkg = pkg?.trim()?.takeIf { it.isNotEmpty() }
+            ?: resolveFallbackPackage(effectiveDisplayId)
+        onNotifyUiSnapshot(effectiveDisplayId, eventType, effectivePkg, nowMs)
+        if (!effectivePkg.isNullOrEmpty()) {
+            onReportUiEvent(effectiveDisplayId, effectivePkg, eventType, nowMs)
+        }
+        return action
     }
 }
 
 internal object AccessibilityForegroundInspector {
+    inline fun <R> inspectWithStandbyCacheReset(
+        shouldResetCache: () -> Boolean,
+        resetCache: () -> Unit,
+        block: () -> R,
+    ): R {
+        return try {
+            block()
+        } finally {
+            if (shouldResetCache()) {
+                runCatching { resetCache() }
+            }
+        }
+    }
+
+    fun <T> isMuseInForeground(
+        cachedForegroundPackage: String?,
+        rootNodeProvider: () -> T?,
+        packageNameExtractor: (T) -> String?,
+        recycleNode: (T?) -> Unit,
+        onFallbackPackageResolved: (String) -> Unit = {},
+        allowRootFallback: Boolean = false,
+    ): Boolean {
+        val cached = cachedForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        if (cached != null) {
+            return FollowModePolicy.isMusePackage(cached)
+        }
+        if (!allowRootFallback) {
+            return false
+        }
+        val root = rootNodeProvider()
+        return try {
+            val activePkg = root?.let(packageNameExtractor)?.trim()?.takeIf { it.isNotEmpty() }
+            if (activePkg != null) {
+                onFallbackPackageResolved(activePkg)
+                FollowModePolicy.isMusePackage(activePkg)
+            } else {
+                false
+            }
+        } finally {
+            recycleNode(root)
+        }
+    }
+
+    fun resolveMatchingClassName(
+        livePackageName: String?,
+        cachedPackageName: String?,
+        cachedClassName: String?,
+    ): String? {
+        val cls = cachedClassName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val live = livePackageName?.trim()?.takeIf { it.isNotEmpty() } ?: return cls
+        val cached = cachedPackageName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (live.equals(cached, ignoreCase = true)) cls else null
+    }
+
     fun <T> inspect(
         isPaused: Boolean,
         rootNode: T?,
@@ -1615,6 +2743,7 @@ internal object AccessibilityForegroundInspector {
         recycleNode: (T?) -> Unit,
         fallbackPackage: String?,
         fallbackClassName: String?,
+        onLivePackageResolved: (String) -> Unit = {},
     ): ForegroundWindowInfo {
         if (isPaused) {
             recycleNode(rootNode)
@@ -1626,12 +2755,21 @@ internal object AccessibilityForegroundInspector {
                 message = "执行器已处于一键停用状态",
             )
         }
-        val pkg = try {
-            rootNode?.let(packageNameExtractor)?.takeIf { it.isNotBlank() } ?: fallbackPackage
+        val livePkg = try {
+            rootNode?.let(packageNameExtractor)?.trim()?.takeIf { it.isNotEmpty() }
         } finally {
             recycleNode(rootNode)
         }
-        return when (val guard = SecurityBlacklist.evaluateWindow(pkg, fallbackClassName)) {
+        val pkg = livePkg ?: fallbackPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveClassName = resolveMatchingClassName(
+            livePackageName = livePkg,
+            cachedPackageName = fallbackPackage,
+            cachedClassName = fallbackClassName,
+        )
+        if (livePkg != null) {
+            onLivePackageResolved(livePkg)
+        }
+        return when (val guard = SecurityBlacklist.evaluateWindow(pkg, effectiveClassName)) {
             is WindowGuardResult.Blocked -> ForegroundWindowInfo(
                 packageName = pkg,
                 activityClassName = null,
@@ -1641,7 +2779,7 @@ internal object AccessibilityForegroundInspector {
             )
             WindowGuardResult.Allowed -> ForegroundWindowInfo(
                 packageName = pkg,
-                activityClassName = fallbackClassName,
+                activityClassName = effectiveClassName,
                 guardCode = ErrorCodes.OK,
                 blocked = false,
                 message = "ok",

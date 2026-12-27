@@ -1,8 +1,11 @@
 package io.github.wonceylan.wishghost.executor
 
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
 import io.github.wonceylan.wishghost.guard.ConfirmationGateDecision
@@ -66,6 +69,10 @@ class AndroidOperationActionExecutor(
     private val ocrEngine: OnDeviceOcrEngine? = null,
     private val mainScreenFrameProvider: (() -> OcrImageFrame?)? = null,
     private val deviceWakeOps: ShizukuDeviceWakeOperations = ShizukuManager,
+    private val mediaControlBackend: MediaControlBackend? = null,
+    private val deviceTorchBackend: DeviceTorchBackend? = null,
+    private val deviceVibrateBackend: DeviceVibrateBackend? = null,
+    private val deviceTtsBackend: DeviceTtsBackend? = null,
 ) : OperationActionExecutor {
 
     constructor(context: Context) : this(contextProvider = { context.applicationContext })
@@ -102,10 +109,27 @@ class AndroidOperationActionExecutor(
             "ui.home" -> withForegroundGuard(action) { service ->
                 handleGlobalNavigation(service = service, action = action, isHome = true)
             }
+            "ui.global_action" -> handleGlobalAction(params = params)
             "app.launch" -> handleAppLaunch(params = params)
             // 息屏唤醒仅负责点亮物理屏（例如 MIUI 息屏冻结场景），不经前台黑名单拦截；
             // 唤醒后任意 UI 读取或操作仍继续受 SecurityBlacklist / withForegroundGuard 严格约束。
             "device.wake" -> handleDeviceWake(params = params)
+            "media.control" -> MediaControlHandler.execute(
+                params = params,
+                backend = mediaControlBackend ?: AndroidMediaControlBackend(contextProvider),
+            )
+            "device.torch" -> DeviceTorchHandler.execute(
+                params = params,
+                backend = deviceTorchBackend ?: AndroidDeviceTorchBackend(contextProvider),
+            )
+            "device.vibrate" -> DeviceVibrateHandler.execute(
+                params = params,
+                backend = deviceVibrateBackend ?: AndroidDeviceVibrateBackend(contextProvider),
+            )
+            "device.tts" -> DeviceTtsHandler.execute(
+                params = params,
+                backend = deviceTtsBackend ?: AndroidDeviceTtsBackend(contextProvider),
+            )
             else -> ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_UNSUPPORTED_ACTION,
@@ -613,6 +637,28 @@ class AndroidOperationActionExecutor(
         )
     }
 
+    private fun handleGlobalAction(params: JsonObject): ActionExecutionOutcome {
+        val action = UiGlobalActionHandler.ACTION
+        val service = ExecutorRuntimeState.currentAccessibilityService()
+            ?: return ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_ACCESSIBILITY_INACTIVE,
+                message = "无障碍服务未开启或尚未绑定，无法执行 $action",
+                auditSummary = "$action 失败：无障碍服务未绑定",
+            )
+        val fg = service.inspectForegroundWindow()
+        if (fg.blocked) {
+            return blockedForegroundOutcome(action, fg.guardCode, fg.message)
+        }
+        return UiGlobalActionHandler.execute(
+            params = params,
+            backend = service.asGlobalActionBackend(),
+            foregroundPackage = fg.packageName,
+            foregroundClassName = fg.activityClassName,
+            sensitiveConfirmGate = sensitiveConfirmGate,
+        )
+    }
+
     private fun handleGlobalNavigation(
         service: MuseAccessibilityService,
         action: String,
@@ -667,63 +713,146 @@ class AndroidOperationActionExecutor(
             ctx = providedCtx
         }
 
-        val packageName = params.stringParam("package_name")?.trim().orEmpty()
-        if (packageName.isEmpty()) {
-            return invalidParams(action, "app.launch 缺少有效的 package_name 参数")
+        val validated = when (val v = DeepLinkLaunchValidator.validate(params)) {
+            is LaunchValidationResult.Rejected -> {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = v.code,
+                    message = v.message,
+                    auditSummary = "app.launch 拦截：${v.code}",
+                )
+            }
+            is LaunchValidationResult.Valid -> v.request
         }
 
-        if (OperationSafetyGuard.isPackageBlocked(packageName)) {
+        val pm = ctx.packageManager
+        val launchIntent: Intent = when {
+            validated.uri != null -> {
+                Intent(Intent.ACTION_VIEW, Uri.parse(validated.uri)).apply {
+                    if (validated.packageName != null && validated.activityName != null) {
+                        component = ComponentName(validated.packageName, validated.activityName)
+                    } else if (validated.packageName != null) {
+                        setPackage(validated.packageName)
+                    }
+                }
+            }
+            validated.activityName != null && validated.packageName != null -> {
+                Intent(Intent.ACTION_MAIN).apply {
+                    component = ComponentName(validated.packageName, validated.activityName)
+                }
+            }
+            else -> {
+                val pkg = validated.packageName!!
+                runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull()
+                    ?: return ActionExecutionOutcome(
+                        ok = false,
+                        code = ErrorCodes.ERR_APP_NOT_FOUND,
+                        message = "未找到可启动的应用: $pkg",
+                        auditSummary = "app.launch 失败：${ErrorCodes.ERR_APP_NOT_FOUND} ($pkg)",
+                    )
+            }
+        }
+
+        // 启动前解析实际落点 Activity 并做黑名单 / 敏感页面 / 边界策略校验（杜绝深链绕过）
+        val resolvedInfo = runCatching {
+            pm.resolveActivity(launchIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                ?: pm.resolveActivity(launchIntent, 0)
+        }.getOrNull()
+        val resolvedPkg = resolvedInfo?.activityInfo?.packageName
+            ?: launchIntent.component?.packageName
+            ?: validated.packageName
+        val resolvedCls = resolvedInfo?.activityInfo?.name
+            ?: launchIntent.component?.className
+            ?: validated.activityName
+
+        if (resolvedInfo == null && (validated.uri != null || validated.activityName != null)) {
             return ActionExecutionOutcome(
                 ok = false,
-                code = ErrorCodes.ERR_BLACKLISTED_PACKAGE,
-                message = "目标应用命中本地安全黑名单，拒绝启动: $packageName",
-                auditSummary = "app.launch 拦截：${ErrorCodes.ERR_BLACKLISTED_PACKAGE} ($packageName)",
+                code = ErrorCodes.ERR_APP_NOT_FOUND,
+                message = "未找到可处理目标深链或 Activity 的应用组件",
+                auditSummary = "app.launch 失败：${ErrorCodes.ERR_APP_NOT_FOUND} (pkg=${validated.packageName ?: "uri"}, scheme=${validated.uriScheme ?: "none"})",
             )
         }
 
-        val launchIntent = runCatching {
-            ctx.packageManager.getLaunchIntentForPackage(packageName)
-        }.getOrNull() ?: return ActionExecutionOutcome(
-            ok = false,
-            code = ErrorCodes.ERR_APP_NOT_FOUND,
-            message = "未找到可启动的应用: $packageName",
-            auditSummary = "app.launch 失败：${ErrorCodes.ERR_APP_NOT_FOUND} ($packageName)",
-        )
-
-        if (SecurityBlacklist.isSensitiveActivity(packageName, launchIntent.component?.className)) {
-            return ActionExecutionOutcome(
-                ok = false,
-                code = ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED,
-                message = "目标启动入口命中敏感 Activity 熔断规则，拒绝启动",
-                auditSummary = "app.launch 拦截：${ErrorCodes.ERR_SENSITIVE_ACTIVITY_FUSED} ($packageName)",
-            )
+        // 若深链匹配多个候选应用（含系统 Resolver），逐个校验避免通过选择器打开黑名单应用
+        if (validated.uri != null) {
+            val candidates = runCatching {
+                pm.queryIntentActivities(launchIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }.getOrDefault(emptyList())
+            for (cand in candidates) {
+                val candGuard = DeepLinkLaunchValidator.evaluateResolvedTarget(
+                    resolvedPackage = cand.activityInfo?.packageName,
+                    resolvedActivity = cand.activityInfo?.name,
+                )
+                if (candGuard is WindowGuardResult.Blocked) {
+                    return ActionExecutionOutcome(
+                        ok = false,
+                        code = candGuard.code,
+                        message = candGuard.reason,
+                        auditSummary = "app.launch 深链候选拦截：${candGuard.code} (scheme=${validated.uriScheme})",
+                    )
+                }
+            }
         }
 
+        when (val targetGuard = DeepLinkLaunchValidator.evaluateResolvedTarget(resolvedPkg, resolvedCls)) {
+            is WindowGuardResult.Blocked -> {
+                return ActionExecutionOutcome(
+                    ok = false,
+                    code = targetGuard.code,
+                    message = targetGuard.reason,
+                    auditSummary = "app.launch 拦截：${targetGuard.code} (${resolvedPkg ?: "unknown"})",
+                )
+            }
+            WindowGuardResult.Allowed -> Unit
+        }
+
+        for ((k, v) in validated.extras) {
+            launchIntent.putExtra(k, v)
+        }
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
         return try {
             ctx.startActivity(launchIntent)
+            val launchMode = when {
+                validated.uri != null -> "deep_link"
+                validated.activityName != null -> "explicit_activity"
+                else -> "launcher"
+            }
             ActionExecutionOutcome(
                 ok = true,
                 code = ErrorCodes.OK,
                 message = "success",
                 data = buildJsonObject {
-                    put("package_name", packageName)
+                    resolvedPkg?.let { put("package_name", it) }
+                    resolvedCls?.let { put("activity_name", it) }
+                    put("launch_mode", launchMode)
+                    validated.uriScheme?.let { put("uri_scheme", it) }
+                    put("extras_count", validated.extras.size)
                 },
-                auditSummary = "app.launch 成功：pkg=$packageName",
+                // 审计日志只记目标包名/Activity/scheme/extras键数，绝不记录 extras 值或敏感查询串
+                auditSummary = "app.launch 成功：mode=$launchMode, pkg=${resolvedPkg ?: "unknown"}, scheme=${validated.uriScheme ?: "none"}, extras=${validated.extras.size}",
             )
         } catch (_: ActivityNotFoundException) {
             ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_APP_NOT_FOUND,
-                message = "未找到可启动的应用 Activity: $packageName",
-                auditSummary = "app.launch 失败：${ErrorCodes.ERR_APP_NOT_FOUND} ($packageName)",
+                message = "未找到可启动的应用 Activity: ${resolvedPkg ?: validated.uriScheme ?: "unknown"}",
+                auditSummary = "app.launch 失败：${ErrorCodes.ERR_APP_NOT_FOUND} (${resolvedPkg ?: "unknown"})",
+            )
+        } catch (se: SecurityException) {
+            ActionExecutionOutcome(
+                ok = false,
+                code = ErrorCodes.ERR_PERMISSION_DENIED,
+                message = "目标 Activity 未导出或无启动权限：${se.message ?: "SecurityException"}",
+                auditSummary = "app.launch 权限拒绝：pkg=${resolvedPkg ?: "unknown"}",
             )
         } catch (e: Exception) {
             ActionExecutionOutcome(
                 ok = false,
                 code = ErrorCodes.ERR_ACTION_FAILED,
                 message = "启动应用失败：${e.javaClass.simpleName}",
-                auditSummary = "app.launch 失败：${e.javaClass.simpleName} ($packageName)",
+                auditSummary = "app.launch 失败：${e.javaClass.simpleName} (${resolvedPkg ?: "unknown"})",
             )
         }
     }

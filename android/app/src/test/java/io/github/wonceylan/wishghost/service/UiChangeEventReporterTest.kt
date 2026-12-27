@@ -249,4 +249,91 @@ class UiChangeEventReporterTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `high-frequency burst coalesces under single timer coroutine without cancel-launch storm`() = runBlocking {
+        val brainKeys = SoftwarePhoneKeyProvider()
+        val phoneKeys = SoftwarePhoneKeyProvider()
+        val config = testConfig(brainKeys)
+        val eventSeqStore = InMemoryEventSeqStore()
+        val brainEventReplayStore = InMemoryReplayStore()
+        val auditLog = InMemoryAuditLog()
+        val sentRawEnvelopes = CopyOnWriteArrayList<String>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val nowSec = 1_800_002_000L
+
+        val reporter = UiChangeEventReporter(
+            configProvider = { config },
+            phoneKeys = phoneKeys,
+            eventSeqStore = eventSeqStore,
+            auditLog = auditLog,
+            isPausedProvider = { false },
+            envelopeSender = { raw ->
+                sentRawEnvelopes.add(raw)
+                true
+            },
+            scope = scope,
+            canSendProvider = { true },
+            debounceMs = 120L,
+            nowMsProvider = { nowSec * 1000L },
+            nowSecProvider = { nowSec },
+        )
+
+        try {
+            // Burst 200 high-frequency content events on display 0 + 20 on display 2 across sliding intervals
+            repeat(200) { idx ->
+                reporter.onUiEvent(
+                    displayId = 0,
+                    packageName = "com.tencent.mm",
+                    eventType = UiChangeEventReporter.EVENT_TYPE_WINDOW_CONTENT_CHANGED,
+                    timestampMs = 5_000L + idx,
+                )
+                if (idx % 10 == 0) {
+                    reporter.onUiEvent(
+                        displayId = 2,
+                        packageName = "com.example.notes",
+                        eventType = UiChangeEventReporter.EVENT_TYPE_WINDOW_CONTENT_CHANGED,
+                        timestampMs = 5_000L + idx,
+                    )
+                }
+                if (idx == 100) {
+                    // Push deadline forward while the single timer coroutine is already active
+                    delay(50L)
+                }
+            }
+
+            // Entire 220-event burst must reuse a SINGLE timer coroutine (no cancel/launch storm)
+            assertEquals(1L, reporter.debugTimerLaunchCount())
+            assertEquals(0, sentRawEnvelopes.size)
+
+            // Wait past debounce window from last event
+            delay(220L)
+            assertEquals(1L, reporter.debugTimerLaunchCount())
+            assertEquals(2, sentRawEnvelopes.size)
+
+            val json = Json { ignoreUnknownKeys = true }
+            val payloads = sentRawEnvelopes.map { raw ->
+                val opened = EnvelopeCodec.openEnvelope(
+                    rawEnvelopeJson = raw,
+                    expectedMsgType = CryptoConstants.MSG_TYPE_EVENT_UI_CHANGED,
+                    expectedSenderId = config.deviceId,
+                    expectedRecipientId = config.brainId,
+                    senderSignPubKey = phoneKeys.signKeyPair.public,
+                    recipientKeys = brainKeys,
+                    replayStore = brainEventReplayStore,
+                    nowSec = nowSec + 1L,
+                )
+                json.decodeFromJsonElement<UiChangedEventPayload>(opened.innerJson)
+            }.associateBy { it.displayId }
+
+            assertEquals(200, payloads[0]?.mergedCount)
+            assertEquals(20, payloads[2]?.mergedCount)
+            assertEquals(220L, reporter.statsSnapshot().totalMergedRawCount)
+            assertEquals(2L, reporter.statsSnapshot().totalReportedCount)
+            assertEquals(0, reporter.statsSnapshot().pendingDisplayCount)
+        } finally {
+            reporter.shutdown()
+            scope.cancel()
+        }
+    }
 }

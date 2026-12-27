@@ -16,6 +16,7 @@ import java.lang.reflect.Method
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 internal data class SensitiveOpSpec(
@@ -828,14 +829,28 @@ internal interface HiddenApiAppOpsClient {
     ): RawAppOpRecord?
 }
 
+internal data class ShellCommandOutput(
+    val exitCode: Int,
+    val stdout: String,
+    val timedOut: Boolean = false,
+)
+
+private class AppOpsFallbackDeadlineExceededException(
+    message: String,
+) : RuntimeException(message)
+
 /**
  * 在 Shizuku UserService (shell uid=2000) 进程内运行的 AppOps 直读实现：
  * 1. 首选通过 HiddenApiBypass + IAppOpsService 隐藏 API 反射 getPackagesForOps / getOpsForPackage；
- * 2. 若隐藏 API 路径不可用或异常，自动回退执行 dumpsys appops / cmd appops query-op + get 并解析输出。
+ * 2. 若隐藏 API 路径不可用或异常，自动回退执行 dumpsys appops / cmd appops query-op + get 并解析输出，
+ *    回退全链路共享 20 秒总 deadline，超时立即中止并释放调用线程。
  */
 internal class AndroidAppOpsReader(
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
     private val hiddenApiClient: HiddenApiAppOpsClient,
+    private val monotonicNowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val fallbackDeadlineMs: Long = FALLBACK_TOTAL_DEADLINE_MS,
+    private val shellCommandRunner: (command: List<String>, timeoutMs: Long) -> ShellCommandOutput = ::defaultRunShellCommand,
 ) {
     constructor(
         context: Context,
@@ -851,9 +866,15 @@ internal class AndroidAppOpsReader(
         }
         val pkgFilter = packageName?.trim()?.takeIf { it.isNotEmpty() }
         val nowMs = nowMsProvider()
+        val effectiveTotalDeadlineMs = fallbackDeadlineMs.coerceAtLeast(1L)
+        val totalDeadlineAtMs = monotonicNowMsProvider() + effectiveTotalDeadlineMs
 
-        val hiddenResult = runCatching {
-            queryViaHiddenApi(pkgFilter, hours, nowMs)
+        val hiddenResult = try {
+            Result.success(queryViaHiddenApi(pkgFilter, hours, nowMs, totalDeadlineAtMs))
+        } catch (e: AppOpsFallbackDeadlineExceededException) {
+            throw IllegalStateException(e.message, e)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
         if (hiddenResult.isSuccess) {
             return AppOpsReportBuilder.buildJsonReport(
@@ -865,10 +886,20 @@ internal class AndroidAppOpsReader(
             )
         }
 
-        // 回退 1：dumpsys appops
-        val dumpsysResult = runCatching {
-            queryViaDumpsys(pkgFilter, hours, nowMs)
-        }.getOrNull()
+        if (remainingFallbackBudgetMs(totalDeadlineAtMs) <= 0L) {
+            throw IllegalStateException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 查询超过 ${effectiveTotalDeadlineMs / 1000L}s 总 deadline",
+            )
+        }
+
+        // 回退 1：dumpsys appops（与隐藏 API 和 cmd appops 共享同一总 deadline）
+        val dumpsysResult = try {
+            queryViaDumpsys(pkgFilter, hours, nowMs, totalDeadlineAtMs)
+        } catch (e: AppOpsFallbackDeadlineExceededException) {
+            throw IllegalStateException(e.message, e)
+        } catch (_: Throwable) {
+            null
+        }
         if (dumpsysResult != null) {
             return AppOpsReportBuilder.buildJsonReport(
                 records = dumpsysResult,
@@ -879,8 +910,18 @@ internal class AndroidAppOpsReader(
             )
         }
 
-        // 回退 2：cmd appops query-op / cmd appops get
-        val cmdRecords = queryViaCmdAppOps(pkgFilter, hours, nowMs)
+        if (remainingFallbackBudgetMs(totalDeadlineAtMs) <= 0L) {
+            throw IllegalStateException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 回退路径超过 ${effectiveTotalDeadlineMs / 1000L}s 总 deadline",
+            )
+        }
+
+        // 回退 2：cmd appops query-op / cmd appops get（继续受同一总 deadline 约束）
+        val cmdRecords = try {
+            queryViaCmdAppOps(pkgFilter, hours, nowMs, totalDeadlineAtMs)
+        } catch (e: AppOpsFallbackDeadlineExceededException) {
+            throw IllegalStateException(e.message, e)
+        }
         return AppOpsReportBuilder.buildJsonReport(
             records = cmdRecords,
             packageFilter = pkgFilter,
@@ -890,11 +931,26 @@ internal class AndroidAppOpsReader(
         )
     }
 
+    private fun checkTotalDeadlineOrThrow(deadlineAtMs: Long, phase: String) {
+        if (Thread.currentThread().isInterrupted) {
+            throw AppOpsFallbackDeadlineExceededException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 查询在 $phase 阶段被中断",
+            )
+        }
+        if (remainingFallbackBudgetMs(deadlineAtMs) <= 0L) {
+            throw AppOpsFallbackDeadlineExceededException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 查询在 $phase 阶段超过 ${fallbackDeadlineMs.coerceAtLeast(1L) / 1000L}s 总 deadline",
+            )
+        }
+    }
+
     private fun queryViaHiddenApi(
         packageFilter: String?,
         hours: Int,
         nowMs: Long,
+        deadlineAtMs: Long,
     ): List<RawAppOpRecord> {
+        checkTotalDeadlineOrThrow(deadlineAtMs, "hidden_api_init")
         val service = hiddenApiClient.getService()
             ?: throw IllegalStateException("无法获取 IAppOpsService 系统服务")
 
@@ -913,9 +969,11 @@ internal class AndroidAppOpsReader(
                     uid = resolvedUid,
                     packageName = packageFilter,
                     opsArray = opsArray,
+                    deadlineAtMs = deadlineAtMs,
                 )
                 if (!singlePkgOps.isNullOrEmpty()) {
-                    val singleRecords = extractRecords(
+                    // 单包 getOpsForPackage 已命中该包（即使时间窗内记录为 0 条），直接返回，禁止回退全机扫描！
+                    return extractRecords(
                         packageOpsList = singlePkgOps,
                         packageFilter = packageFilter,
                         fallbackPackageName = packageFilter,
@@ -925,16 +983,15 @@ internal class AndroidAppOpsReader(
                         opFlagsAll = opFlagsAll,
                         uidStateBg = uidStateBg,
                         uidStateCached = uidStateCached,
+                        deadlineAtMs = deadlineAtMs,
                     )
-                    if (singleRecords.isNotEmpty()) {
-                        return singleRecords
-                    }
                 }
             }
         }
 
-        // 全量查询路径（或单包 getOpsForPackage 未命中/跨用户时的兜底全量扫描）
-        val allPackageOps = queryPackagesForOpsSafely(service, opsArray)
+        // 全量查询路径（或单包 getOpsForPackage 未命中/跨用户时的兜底全量扫描，受统一总 deadline 约束）
+        checkTotalDeadlineOrThrow(deadlineAtMs, "hidden_api_full_scan")
+        val allPackageOps = queryPackagesForOpsSafely(service, opsArray, deadlineAtMs)
         return extractRecords(
             packageOpsList = allPackageOps,
             packageFilter = packageFilter,
@@ -945,6 +1002,7 @@ internal class AndroidAppOpsReader(
             opFlagsAll = opFlagsAll,
             uidStateBg = uidStateBg,
             uidStateCached = uidStateCached,
+            deadlineAtMs = deadlineAtMs,
         )
     }
 
@@ -958,9 +1016,11 @@ internal class AndroidAppOpsReader(
         opFlagsAll: Int,
         uidStateBg: Int,
         uidStateCached: Int,
+        deadlineAtMs: Long,
     ): List<RawAppOpRecord> {
         val records = mutableListOf<RawAppOpRecord>()
         for (pkgOps in packageOpsList) {
+            checkTotalDeadlineOrThrow(deadlineAtMs, "hidden_api_extract")
             val pkgName = hiddenApiClient.readPackageOpsName(pkgOps) ?: fallbackPackageName ?: continue
             if (packageFilter != null && !pkgName.equals(packageFilter, ignoreCase = true)) {
                 continue
@@ -968,6 +1028,9 @@ internal class AndroidAppOpsReader(
             val uid = hiddenApiClient.readPackageOpsUid(pkgOps).let { if (it >= 0) it else fallbackUid }
             val opEntries = hiddenApiClient.readPackageOpsEntries(pkgOps)
             for (entry in opEntries) {
+                if (Thread.currentThread().isInterrupted || remainingFallbackBudgetMs(deadlineAtMs) <= 0L) {
+                    checkTotalDeadlineOrThrow(deadlineAtMs, "hidden_api_extract_entry")
+                }
                 val parsed = hiddenApiClient.parseOpEntry(
                     pkgName = pkgName,
                     uid = uid,
@@ -990,8 +1053,10 @@ internal class AndroidAppOpsReader(
         uid: Int,
         packageName: String,
         opsArray: IntArray,
+        deadlineAtMs: Long,
     ): List<Any>? {
         if (opsArray.isNotEmpty()) {
+            checkTotalDeadlineOrThrow(deadlineAtMs, "getOpsForPackage")
             val direct = runCatching {
                 hiddenApiClient.getOpsForPackage(service, uid, packageName, opsArray)
             }
@@ -1003,6 +1068,7 @@ internal class AndroidAppOpsReader(
                 val merged = mutableListOf<Any>()
                 var anyChunkSucceeded = false
                 for (chunk in opsArray.toList().chunked(8)) {
+                    checkTotalDeadlineOrThrow(deadlineAtMs, "getOpsForPackage_chunk")
                     val res = runCatching {
                         hiddenApiClient.getOpsForPackage(service, uid, packageName, chunk.toIntArray())
                     }
@@ -1019,13 +1085,19 @@ internal class AndroidAppOpsReader(
                 }
             }
         }
+        checkTotalDeadlineOrThrow(deadlineAtMs, "getOpsForPackage_all")
         return runCatching {
             hiddenApiClient.getOpsForPackage(service, uid, packageName, null)
         }.getOrNull()
     }
 
-    private fun queryPackagesForOpsSafely(service: Any, opsArray: IntArray): List<Any> {
+    private fun queryPackagesForOpsSafely(
+        service: Any,
+        opsArray: IntArray,
+        deadlineAtMs: Long,
+    ): List<Any> {
         if (opsArray.isNotEmpty()) {
+            checkTotalDeadlineOrThrow(deadlineAtMs, "getPackagesForOps")
             val direct = runCatching { hiddenApiClient.getPackagesForOps(service, opsArray) }
             if (direct.isSuccess) {
                 return direct.getOrThrow()
@@ -1035,6 +1107,7 @@ internal class AndroidAppOpsReader(
                 val merged = mutableListOf<Any>()
                 var anyChunkSucceeded = false
                 for (chunk in opsArray.toList().chunked(8)) {
+                    checkTotalDeadlineOrThrow(deadlineAtMs, "getPackagesForOps_chunk")
                     val res = runCatching { hiddenApiClient.getPackagesForOps(service, chunk.toIntArray()) }
                     if (res.isSuccess) {
                         anyChunkSucceeded = true
@@ -1046,18 +1119,47 @@ internal class AndroidAppOpsReader(
                 }
             }
         }
+        checkTotalDeadlineOrThrow(deadlineAtMs, "getPackagesForOps_all")
         return hiddenApiClient.getPackagesForOps(service, null)
     }
 
     private fun resolvePackageUid(packageName: String): Int = hiddenApiClient.resolvePackageUid(packageName)
 
-    private fun queryViaDumpsys(packageFilter: String?, hours: Int, nowMs: Long): List<RawAppOpRecord>? {
+    private fun remainingFallbackBudgetMs(deadlineAtMs: Long): Long =
+        (deadlineAtMs - monotonicNowMsProvider()).coerceAtLeast(0L)
+
+    private fun runShellCommandWithDeadline(
+        command: List<String>,
+        deadlineAtMs: Long,
+    ): ShellCommandOutput {
+        val remainingMs = remainingFallbackBudgetMs(deadlineAtMs)
+        if (remainingMs <= 0L) {
+            throw AppOpsFallbackDeadlineExceededException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 回退路径超过 ${fallbackDeadlineMs.coerceAtLeast(1L) / 1000L}s 总 deadline",
+            )
+        }
+        val cmdTimeoutMs = minOf(SHELL_TIMEOUT_MS, remainingMs)
+        val output = shellCommandRunner(command, cmdTimeoutMs)
+        if (output.timedOut && remainingFallbackBudgetMs(deadlineAtMs) <= 0L) {
+            throw AppOpsFallbackDeadlineExceededException(
+                "${ErrorCodes.ERR_RELAY_TIMEOUT}: AppOps 回退路径超过 ${fallbackDeadlineMs.coerceAtLeast(1L) / 1000L}s 总 deadline",
+            )
+        }
+        return output
+    }
+
+    private fun queryViaDumpsys(
+        packageFilter: String?,
+        hours: Int,
+        nowMs: Long,
+        deadlineAtMs: Long,
+    ): List<RawAppOpRecord>? {
         if (packageFilter != null) {
             for (cmd in listOf(
                 listOf("dumpsys", "appops", "--package", packageFilter),
                 listOf("dumpsys", "appops", packageFilter),
             )) {
-                val singleRes = runShellCommand(cmd)
+                val singleRes = runShellCommandWithDeadline(cmd, deadlineAtMs)
                 if (singleRes.exitCode == 0 && singleRes.stdout.isNotBlank() &&
                     !singleRes.stdout.contains("Unknown package", ignoreCase = true) &&
                     !singleRes.stdout.contains("Unknown command", ignoreCase = true) &&
@@ -1067,16 +1169,21 @@ internal class AndroidAppOpsReader(
                 }
             }
         }
-        val fullRes = runShellCommand(listOf("dumpsys", "appops"))
+        val fullRes = runShellCommandWithDeadline(listOf("dumpsys", "appops"), deadlineAtMs)
         if (fullRes.exitCode != 0 || fullRes.stdout.isBlank()) {
             return null
         }
         return AppOpsDumpParser.parseDumpsysAppOps(fullRes.stdout, nowMs, hours, packageFilter)
     }
 
-    private fun queryViaCmdAppOps(packageFilter: String?, hours: Int, nowMs: Long): List<RawAppOpRecord> {
+    private fun queryViaCmdAppOps(
+        packageFilter: String?,
+        hours: Int,
+        nowMs: Long,
+        deadlineAtMs: Long,
+    ): List<RawAppOpRecord> {
         if (packageFilter != null) {
-            val res = runShellCommand(listOf("cmd", "appops", "get", packageFilter))
+            val res = runShellCommandWithDeadline(listOf("cmd", "appops", "get", packageFilter), deadlineAtMs)
             if (res.exitCode != 0) {
                 throw IllegalStateException("${ErrorCodes.ERR_ACTION_FAILED}: cmd appops get 失败 (exit=${res.exitCode})")
             }
@@ -1092,7 +1199,7 @@ internal class AndroidAppOpsReader(
         val candidatePackages = LinkedHashSet<String>()
         var anyQuerySucceeded = false
         for (op in SensitiveAppOpsCatalog.CMD_QUERY_OP_CANDIDATES) {
-            val qRes = runShellCommand(listOf("cmd", "appops", "query-op", op))
+            val qRes = runShellCommandWithDeadline(listOf("cmd", "appops", "query-op", op), deadlineAtMs)
             if (qRes.exitCode == 0) {
                 anyQuerySucceeded = true
                 candidatePackages.addAll(AppOpsDumpParser.parseCmdQueryOpPackages(qRes.stdout))
@@ -1104,7 +1211,7 @@ internal class AndroidAppOpsReader(
 
         val allRecords = mutableListOf<RawAppOpRecord>()
         for (pkg in candidatePackages.take(MAX_CMD_PACKAGES)) {
-            val getRes = runShellCommand(listOf("cmd", "appops", "get", pkg))
+            val getRes = runShellCommandWithDeadline(listOf("cmd", "appops", "get", pkg), deadlineAtMs)
             if (getRes.exitCode == 0 && getRes.stdout.isNotBlank()) {
                 allRecords += AppOpsDumpParser.parseCmdAppOpsGet(
                     packageName = pkg,
@@ -1118,55 +1225,55 @@ internal class AndroidAppOpsReader(
         return allRecords
     }
 
-    private data class ShellCommandOutput(
-        val exitCode: Int,
-        val stdout: String,
-    )
+    companion object {
+        const val FALLBACK_TOTAL_DEADLINE_MS = 20_000L
+        const val SHELL_TIMEOUT_MS = 10_000L
+        private const val MAX_SHELL_OUTPUT_BYTES = 2 * 1024 * 1024
+        private const val MAX_CMD_PACKAGES = 60
 
-    private fun runShellCommand(command: List<String>, timeoutSec: Long = SHELL_TIMEOUT_SEC): ShellCommandOutput {
-        val process = ProcessBuilder(command)
-            .redirectErrorStream(true)
-            .start()
-        val buffer = ByteArrayOutputStream()
-        val readerThread = Thread {
-            runCatching {
-                process.inputStream.use { input ->
-                    val chunk = ByteArray(8192)
-                    while (true) {
-                        val read = input.read(chunk)
-                        if (read < 0) break
-                        if (buffer.size() < MAX_SHELL_OUTPUT_BYTES) {
-                            val allowed = minOf(read, MAX_SHELL_OUTPUT_BYTES - buffer.size())
-                            buffer.write(chunk, 0, allowed)
+        private fun defaultRunShellCommand(command: List<String>, timeoutMs: Long): ShellCommandOutput {
+            val process = ProcessBuilder(command)
+                .redirectErrorStream(true)
+                .start()
+            val buffer = ByteArrayOutputStream()
+            val readerThread = Thread {
+                runCatching {
+                    process.inputStream.use { input ->
+                        val chunk = ByteArray(8192)
+                        while (true) {
+                            val read = input.read(chunk)
+                            if (read < 0) break
+                            if (buffer.size() < MAX_SHELL_OUTPUT_BYTES) {
+                                val allowed = minOf(read, MAX_SHELL_OUTPUT_BYTES - buffer.size())
+                                buffer.write(chunk, 0, allowed)
+                            }
                         }
                     }
                 }
+            }.apply {
+                isDaemon = true
+                start()
             }
-        }.apply {
-            isDaemon = true
-            start()
-        }
 
-        val finished = process.waitFor(timeoutSec, TimeUnit.SECONDS)
-        if (!finished) {
-            process.destroyForcibly()
-            readerThread.join(500L)
-            return ShellCommandOutput(-1, buffer.toString(Charsets.UTF_8.name()))
+            val finished = process.waitFor(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                readerThread.join(500L)
+                return ShellCommandOutput(-1, buffer.toString(Charsets.UTF_8.name()), timedOut = true)
+            }
+            readerThread.join(1_000L)
+            return ShellCommandOutput(process.exitValue(), buffer.toString(Charsets.UTF_8.name()), timedOut = false)
         }
-        readerThread.join(1_000L)
-        return ShellCommandOutput(process.exitValue(), buffer.toString(Charsets.UTF_8.name()))
-    }
-
-    companion object {
-        private const val SHELL_TIMEOUT_SEC = 10L
-        private const val MAX_SHELL_OUTPUT_BYTES = 2 * 1024 * 1024
-        private const val MAX_CMD_PACKAGES = 60
     }
 }
 
 private class DefaultHiddenApiAppOpsClient(
     private val context: Context,
 ) : HiddenApiAppOpsClient {
+
+    private val methodCache = ConcurrentHashMap<String, Any>()
+    private val opNameCache = ConcurrentHashMap<Int, Any>()
+    private val modeNameCache = ConcurrentHashMap<Int, String>()
 
     override fun getService(): Any? = HiddenApiSupport.getAppOpsService()
 
@@ -1487,37 +1594,58 @@ private class DefaultHiddenApiAppOpsClient(
     }
 
     private fun findMethod(cls: Class<*>, name: String, vararg paramTypes: Class<*>?): Method? {
-        return runCatching {
-            val validTypes = paramTypes.filterNotNull().toTypedArray()
+        val validTypes = paramTypes.filterNotNull().toTypedArray()
+        val cacheKey = buildString {
+            append(cls.name).append('#').append(name)
+            for (t in validTypes) {
+                append(':').append(t.name)
+            }
+        }
+        val cached = methodCache[cacheKey]
+        if (cached != null) {
+            return cached as? Method
+        }
+        val resolved = runCatching {
             cls.getMethod(name, *validTypes)
         }.getOrNull()
+        methodCache[cacheKey] = resolved ?: MISSING_REFLECTION_SENTINEL
+        return resolved
     }
 
     private fun resolveOpName(opCode: Int): String? {
-        return runCatching {
-            AppOpsManager::class.java.getMethod("opToPublicName", Int::class.javaPrimitiveType)
-                .invoke(null, opCode) as? String
+        val cached = opNameCache[opCode]
+        if (cached != null) {
+            return cached as? String
+        }
+        val resolved = runCatching {
+            findMethod(AppOpsManager::class.java, "opToPublicName", Int::class.javaPrimitiveType)
+                ?.invoke(null, opCode) as? String
         }.getOrNull() ?: runCatching {
-            AppOpsManager::class.java.getMethod("opToName", Int::class.javaPrimitiveType)
-                .invoke(null, opCode) as? String
+            findMethod(AppOpsManager::class.java, "opToName", Int::class.javaPrimitiveType)
+                ?.invoke(null, opCode) as? String
         }.getOrNull()
+        opNameCache[opCode] = resolved ?: MISSING_REFLECTION_SENTINEL
+        return resolved
     }
 
     private fun modeToName(mode: Int): String {
-        return runCatching {
-            AppOpsManager::class.java.getMethod("modeToName", Int::class.javaPrimitiveType)
-                .invoke(null, mode) as? String
-        }.getOrNull()?.lowercase(Locale.ROOT) ?: when (mode) {
-            AppOpsManager.MODE_ALLOWED -> "allow"
-            AppOpsManager.MODE_IGNORED -> "ignore"
-            AppOpsManager.MODE_ERRORED -> "deny"
-            AppOpsManager.MODE_DEFAULT -> "default"
-            AppOpsManager.MODE_FOREGROUND -> "foreground"
-            else -> "mode_$mode"
+        return modeNameCache.getOrPut(mode) {
+            runCatching {
+                findMethod(AppOpsManager::class.java, "modeToName", Int::class.javaPrimitiveType)
+                    ?.invoke(null, mode) as? String
+            }.getOrNull()?.lowercase(Locale.ROOT) ?: when (mode) {
+                AppOpsManager.MODE_ALLOWED -> "allow"
+                AppOpsManager.MODE_IGNORED -> "ignore"
+                AppOpsManager.MODE_ERRORED -> "deny"
+                AppOpsManager.MODE_DEFAULT -> "default"
+                AppOpsManager.MODE_FOREGROUND -> "foreground"
+                else -> "mode_$mode"
+            }
         }
     }
 
     companion object {
+        private val MISSING_REFLECTION_SENTINEL = Any()
         private const val DEFAULT_OP_FLAGS_ALL = 31
         private const val MODE_DEFAULT = 3
         private const val API29_UID_STATE_BACKGROUND = 500

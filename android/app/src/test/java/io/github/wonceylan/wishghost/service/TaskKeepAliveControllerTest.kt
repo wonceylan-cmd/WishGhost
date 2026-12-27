@@ -278,7 +278,7 @@ class TaskKeepAliveControllerTest {
     }
 
     @Test
-    fun `long task runs 20 minutes continuously with 5-minute heartbeat renewals and 10-minute lease`() {
+    fun `virtual display keepalive runs 20 minutes continuously with 5-minute heartbeat renewals unchanged`() {
         val backend = FakeWakeLockBackend()
         val auditLog = InMemoryAuditLog()
         var nowMs = 10_000_000L
@@ -299,12 +299,12 @@ class TaskKeepAliveControllerTest {
         )
 
         assertEquals(300_000L, TaskKeepAliveController.DEFAULT_RENEW_INTERVAL_MS)
-        controller.onTaskStarted(TaskWakeLockManager.MAX_WAKELOCK_MS)
+        controller.onVirtualDisplayCreated(9)
         assertTrue(backend.isHeld())
         assertTrue(controller.isKeepAliveActive())
         assertEquals(listOf(600_000L), backend.acquiredTimeoutsMs)
 
-        // Simulate 5m, 10m, 15m heartbeats across a 20-minute (1,200,000 ms) long task
+        // Simulate 5m, 10m, 15m heartbeats across a 20-minute (1,200,000 ms) virtual display session
         repeat(3) {
             nowMs += TaskKeepAliveController.DEFAULT_RENEW_INTERVAL_MS
             controller.onHeartbeatTick(controller.currentLeaseGeneration())
@@ -313,7 +313,7 @@ class TaskKeepAliveControllerTest {
             assertEquals(0, backend.releaseCount)
         }
 
-        // At 15m..20m even a stray leak-guard check while task is active must renew instead of releasing
+        // At 15m..20m even a leak-guard callback while virtual display is active must renew instead of releasing
         nowMs += TaskKeepAliveController.DEFAULT_RENEW_INTERVAL_MS
         controller.onLeakGuardTimeout(controller.currentLeaseGeneration())
         assertTrue(backend.isHeld())
@@ -322,8 +322,8 @@ class TaskKeepAliveControllerTest {
         assertEquals(listOf(600_000L, 600_000L, 600_000L, 600_000L, 600_000L), backend.acquiredTimeoutsMs)
         assertEquals(1, auditLog.entries.size)
 
-        // Task finishes at 20 minutes -> releases once and logs 1200s
-        controller.onTaskFinished()
+        // Virtual display destroyed at 20 minutes -> releases once and logs 1200s
+        controller.onVirtualDisplayDestroyed(9)
         assertFalse(backend.isHeld())
         assertFalse(controller.isKeepAliveActive())
         assertEquals(1, backend.releaseCount)
@@ -333,6 +333,98 @@ class TaskKeepAliveControllerTest {
         assertEquals(ErrorCodes.OK, auditLog.entries[1].resultCode)
         assertTrue(auditLog.entries[1].summary.contains("1200s"))
         assertTrue(auditLog.verifyIntegrity().valid)
+    }
+
+    @Test
+    fun `task-only keepalive enforces 10-minute absolute ceiling and force-releases without affecting virtual displays`() = runBlocking {
+        // 1. 虚拟时钟校验默认 10 分钟绝对上限
+        val backend = FakeWakeLockBackend()
+        val auditLog = InMemoryAuditLog()
+        var nowMs = 20_000_000L
+        val snapshots = mutableListOf<KeepAliveSnapshot>()
+
+        val controller = TaskKeepAliveController(
+            wakeLockBackend = backend,
+            auditLogger = { action, code, summary ->
+                auditLog.append(
+                    taskId = "keepalive",
+                    action = action,
+                    resultCode = code,
+                    localRequiresApproval = false,
+                    summary = summary,
+                    timestampSec = nowMs / 1000L,
+                )
+            },
+            onStateChanged = { snapshots.add(it) },
+            nowMsProvider = { nowMs },
+        )
+
+        assertEquals(600_000L, TaskKeepAliveController.TASK_ONLY_ABSOLUTE_MAX_MS)
+        controller.onTaskStarted(TaskWakeLockManager.MAX_WAKELOCK_MS)
+        assertTrue(backend.isHeld())
+        assertTrue(controller.isKeepAliveActive())
+        assertEquals(listOf(600_000L), backend.acquiredTimeoutsMs)
+
+        // 5 分钟时仍在 10 分钟上限内，允许保持，但剩余租约不超过 5 分钟
+        nowMs += TaskKeepAliveController.DEFAULT_RENEW_INTERVAL_MS
+        controller.onHeartbeatTick(controller.currentLeaseGeneration())
+        assertTrue(backend.isHeld())
+        assertTrue(controller.isKeepAliveActive())
+        assertEquals(300_000L, backend.acquiredTimeoutsMs.last())
+
+        // 到达 10 分钟绝对上限：强制释放 WakeLock，不继续续期
+        nowMs += TaskKeepAliveController.DEFAULT_RENEW_INTERVAL_MS
+        controller.onHeartbeatTick(controller.currentLeaseGeneration())
+        assertFalse(backend.isHeld())
+        assertFalse(controller.isKeepAliveActive())
+        assertFalse(controller.hasActiveTaskOrVirtualDisplay())
+        assertEquals(1, backend.releaseCount)
+        assertEquals(2, auditLog.entries.size)
+        assertEquals(TaskKeepAliveController.ACTION_KEEPALIVE_END, auditLog.entries[1].action)
+        assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, auditLog.entries[1].resultCode)
+        assertTrue(auditLog.entries[1].summary.contains("600s"))
+        assertFalse(snapshots.last().isActive)
+
+        // 后续阻塞任务最终退出调用 onTaskFinished 时应幂等无副作用
+        controller.onTaskFinished()
+        assertEquals(1, backend.releaseCount)
+        assertEquals(2, auditLog.entries.size)
+        assertTrue(auditLog.verifyIntegrity().valid)
+
+        // 2. 协程定时器实时校验：仅任务保活到期自动强制释放，不再无限续期
+        val rtBackend = FakeWakeLockBackend()
+        val rtAuditLog = InMemoryAuditLog()
+        val testScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val rtController = TaskKeepAliveController(
+                wakeLockBackend = rtBackend,
+                auditLogger = { action, code, summary ->
+                    rtAuditLog.append(
+                        taskId = "keepalive",
+                        action = action,
+                        resultCode = code,
+                        localRequiresApproval = false,
+                        summary = summary,
+                        timestampSec = 1_800_000_000L,
+                    )
+                },
+                maxWakeLockMs = 120L,
+                renewIntervalMs = 40L,
+                maxTaskOnlyKeepAliveMs = 120L,
+                nowMsProvider = { System.currentTimeMillis() },
+                scope = testScope,
+            )
+            rtController.onTaskStarted(120L)
+            assertTrue(rtBackend.isHeld())
+            delay(260L)
+            assertFalse("Task-only keepalive must force-release once absolute cap elapses", rtBackend.isHeld())
+            assertFalse(rtController.isKeepAliveActive())
+            assertEquals(1, rtBackend.releaseCount)
+            assertEquals(2, rtAuditLog.entries.size)
+            assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, rtAuditLog.entries[1].resultCode)
+        } finally {
+            testScope.cancel()
+        }
     }
 
     @Test

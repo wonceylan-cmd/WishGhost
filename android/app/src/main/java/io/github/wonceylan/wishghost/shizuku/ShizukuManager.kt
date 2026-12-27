@@ -14,6 +14,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -390,6 +391,7 @@ object ShizukuStatusResolver {
         ErrorCodes.ERR_INVALID_PARAMS,
         ErrorCodes.ERR_GESTURE_FAILED,
         ErrorCodes.ERR_ACTION_FAILED,
+        ErrorCodes.ERR_RELAY_TIMEOUT,
     )
 
     fun mapServiceThrowable(
@@ -498,12 +500,23 @@ internal class UserServiceBindCoordinator(
             )
         }
 
-        if (initialSnapshot.userServiceBindState != UserServiceBindState.BINDING) {
+        val isStaleBinding = initialSnapshot.userServiceBindState == UserServiceBindState.BINDING &&
+            initialSnapshot.updatedAtMs > 0L &&
+            (System.currentTimeMillis() - initialSnapshot.updatedAtMs) >= timeoutMs.coerceAtLeast(1L)
+        if (initialSnapshot.userServiceBindState != UserServiceBindState.BINDING || isStaleBinding) {
             val bindRes = triggerBind()
             if (bindRes is ShizukuOperationResult.Failure) {
                 return bindRes
             }
             serviceProvider()?.let { return ShizukuOperationResult.Success(it) }
+        }
+
+        if (Thread.currentThread().isInterrupted) {
+            return ShizukuOperationResult.Failure(
+                code = ErrorCodes.ERR_SHIZUKU_INACTIVE,
+                message = "等待 Shizuku UserService 绑定被中断，拒绝执行 $actionName（绝不静默回退主屏）",
+                status = initialSnapshot.status,
+            )
         }
 
         val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
@@ -569,10 +582,18 @@ internal class ShizukuServiceBridge(
     private val handshakeProvider: () -> UserServiceHandshakeResult? = { null },
     private val onHandshakeResult: ((UserServiceHandshakeResult) -> Unit)? = null,
     private val expectedServiceVersion: Int = ShizukuServiceContract.USER_SERVICE_VERSION,
-) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations {
+    private val defaultIpcTimeoutMs: Long = DEFAULT_IPC_TIMEOUT_MS,
+    private val appOpsIpcTimeoutMs: Long = APPOPS_IPC_TIMEOUT_MS,
+) : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations, ShizukuAppLifecycleOperations, ShizukuSystemControlOperations, ShizukuShellExecOperations {
 
     companion object {
         internal const val DEFAULT_UIAUTOMATION_IPC_GRACE_MS = 1_500L
+        internal const val DEFAULT_IPC_TIMEOUT_MS = 15_000L
+        internal const val APPOPS_IPC_TIMEOUT_MS = 22_000L
+        private val ipcThreadSeq = AtomicInteger(0)
+        internal val sharedIpcExecutor = Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "MuseShizukuIpc-${ipcThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+        }
     }
 
     private val json = Json {
@@ -1176,7 +1197,11 @@ internal class ShizukuServiceBridge(
         val safeMax = maxNodes.coerceIn(1, io.github.wonceylan.wishghost.service.UiTreeExtractor.DEFAULT_MAX_NODES)
         val safeTimeout = UiAutomationTreeFallbackCore.clampTimeoutMs(timeoutMs)
         val ipcTimeoutMs = (safeTimeout.toLong() + uiAutomationIpcGraceMs.coerceAtLeast(0L)).coerceAtLeast(100L)
-        return invokeServiceOperation(actionName = "dumpDisplayTreeViaUiAutomation", displayId = displayId) { service ->
+        return invokeServiceOperation(
+            actionName = "dumpDisplayTreeViaUiAutomation",
+            displayId = displayId,
+            ipcTimeoutMs = null,
+        ) { service ->
             val startedNs = System.nanoTime()
             val executor = Executors.newSingleThreadExecutor { runnable ->
                 Thread(runnable, "MuseUiAutomationIpc").apply { isDaemon = true }
@@ -1386,6 +1411,255 @@ internal class ShizukuServiceBridge(
         }
     }
 
+    override fun currentStatus(): ShizukuStatus = refreshStatusProvider()
+
+    override fun forceStopPackage(packageName: String): ShizukuOperationResult<ShizukuForceStopResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "app.force_stop", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "app.force_stop", displayId = null) { service ->
+            val rawJson = service.forceStopPackage(packageName)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService forceStopPackage 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching { json.decodeFromString<ShizukuForceStopResult>(rawJson) }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析 app.force_stop 响应失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun installApkFromPath(
+        apkPath: String,
+        expectedPackageName: String,
+    ): ShizukuOperationResult<ShizukuPackageOpResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "app.install", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(
+            actionName = "app.install",
+            displayId = null,
+            ipcTimeoutMs = maxOf(appOpsIpcTimeoutMs, 45_000L),
+        ) { service ->
+            val rawJson = service.installApkFromPath(apkPath, expectedPackageName)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService installApkFromPath 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching { json.decodeFromString<ShizukuPackageOpResult>(rawJson) }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析 app.install 响应失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun uninstallPackage(packageName: String): ShizukuOperationResult<ShizukuPackageOpResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "app.uninstall", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(
+            actionName = "app.uninstall",
+            displayId = null,
+            ipcTimeoutMs = maxOf(appOpsIpcTimeoutMs, 25_000L),
+        ) { service ->
+            val rawJson = service.uninstallPackage(packageName)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService uninstallPackage 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching { json.decodeFromString<ShizukuPackageOpResult>(rawJson) }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析 app.uninstall 响应失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun clearPackageCache(packageName: String): ShizukuOperationResult<ShizukuPackageOpResult> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "app.clear_cache", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "app.clear_cache", displayId = null) { service ->
+            val rawJson = service.clearPackageCache(packageName)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService clearPackageCache 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                runCatching { json.decodeFromString<ShizukuPackageOpResult>(rawJson) }.fold(
+                    onSuccess = { ShizukuOperationResult.Success(it) },
+                    onFailure = { err ->
+                        ShizukuOperationResult.Failure(
+                            code = ErrorCodes.ERR_ACTION_FAILED,
+                            message = "解析 app.clear_cache 响应失败: ${err.message ?: err.javaClass.simpleName}",
+                            status = ShizukuStatus.READY,
+                        )
+                    },
+                )
+            }
+        }
+    }
+
+    override fun executeWhitelistedFileOp(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "file.op", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "file.op", displayId = null) { service ->
+            val rawJson = service.executeWhitelistedFileOp(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executeWhitelistedFileOp 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
+    override fun executeSystemSettingOp(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "settings.op", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "settings.op", displayId = null) { service ->
+            val rawJson = service.executeSystemSettingOp(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executeSystemSettingOp 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
+    override fun executePermissionOp(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "permission.op", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "permission.op", displayId = null) { service ->
+            val rawJson = service.executePermissionOp(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executePermissionOp 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
+    override fun executeDiagnosticQuery(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "diagnostic.query", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "diagnostic.query", displayId = null) { service ->
+            val rawJson = service.executeDiagnosticQuery(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executeDiagnosticQuery 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
+    override fun executeReadonlyShellTemplate(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "shell.readonly", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "shell.readonly", displayId = null) { service ->
+            val rawJson = service.executeReadonlyShellTemplate(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executeReadonlyShellTemplate 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
+    override fun executeShellCommand(requestJson: String): ShizukuOperationResult<String> {
+        val status = refreshStatusProvider()
+        ShizukuStatusResolver.checkExecutionPrecondition(status, "shell.exec", displayId = null)?.let { failure ->
+            onError(failure.code, failure.message, failure.status)
+            return failure
+        }
+        return invokeServiceOperation(actionName = "shell.exec", displayId = null) { service ->
+            val rawJson = service.executeShellCommand(requestJson)
+            if (rawJson.isNullOrBlank()) {
+                ShizukuOperationResult.Failure(
+                    code = ErrorCodes.ERR_ACTION_FAILED,
+                    message = "UserService executeShellCommand 返回空响应",
+                    status = ShizukuStatus.READY,
+                )
+            } else {
+                ShizukuOperationResult.Success(rawJson)
+            }
+        }
+    }
+
     override fun queryAppOps(
         packageName: String?,
         hours: Int,
@@ -1410,7 +1684,11 @@ internal class ShizukuServiceBridge(
                 status = status,
             )
         }
-        return invokeServiceOperation(actionName = "queryAppOps", displayId = null) { service ->
+        return invokeServiceOperation(
+            actionName = "queryAppOps",
+            displayId = null,
+            ipcTimeoutMs = appOpsIpcTimeoutMs,
+        ) { service ->
             val rawJson = service.queryAppOps(normalizedPkg, hours)
             if (rawJson.isNullOrBlank()) {
                 ShizukuOperationResult.Failure(
@@ -1448,7 +1726,11 @@ internal class ShizukuServiceBridge(
                 status = status,
             )
         }
-        return invokeServiceOperation(actionName = "queryBatteryStats", displayId = null) { service ->
+        return invokeServiceOperation(
+            actionName = "queryBatteryStats",
+            displayId = null,
+            ipcTimeoutMs = appOpsIpcTimeoutMs,
+        ) { service ->
             val rawJson = service.queryBatteryStats(normalizedPkg, topN)
             if (rawJson.isNullOrBlank()) {
                 ShizukuOperationResult.Failure(
@@ -1641,6 +1923,7 @@ internal class ShizukuServiceBridge(
     private inline fun <T> invokeServiceOperation(
         actionName: String,
         displayId: Int?,
+        ipcTimeoutMs: Long? = defaultIpcTimeoutMs,
         crossinline binderCall: (IMuseShizukuService) -> ShizukuOperationResult<T>,
     ): ShizukuOperationResult<T> {
         val status = refreshStatusProvider()
@@ -1667,12 +1950,13 @@ internal class ShizukuServiceBridge(
                 }
             }
         }
-        return invokeBoundCall(bound, actionName, status, binderCall)
+        return invokeBoundCall(bound, actionName, status, ipcTimeoutMs, binderCall)
     }
 
     private inline fun <T> invokeServiceOperationIfBound(
         actionName: String,
         displayId: Int?,
+        ipcTimeoutMs: Long? = defaultIpcTimeoutMs,
         crossinline binderCall: (IMuseShizukuService) -> ShizukuOperationResult<T>,
     ): ShizukuOperationResult<T> {
         val status = refreshStatusProvider()
@@ -1688,17 +1972,45 @@ internal class ShizukuServiceBridge(
                 status = status,
             )
         }
-        return invokeBoundCall(bound, actionName, status, binderCall)
+        return invokeBoundCall(bound, actionName, status, ipcTimeoutMs, binderCall)
     }
 
     private inline fun <T> invokeBoundCall(
         bound: IMuseShizukuService,
         actionName: String,
         status: ShizukuStatus,
+        ipcTimeoutMs: Long? = defaultIpcTimeoutMs,
         crossinline binderCall: (IMuseShizukuService) -> ShizukuOperationResult<T>,
     ): ShizukuOperationResult<T> {
         return runCatching {
-            binderCall(bound)
+            val effectiveTimeout = ipcTimeoutMs?.takeIf { it > 0L }
+            if (effectiveTimeout == null) {
+                binderCall(bound)
+            } else {
+                val future = sharedIpcExecutor.submit<ShizukuOperationResult<T>> {
+                    binderCall(bound)
+                }
+                try {
+                    future.get(effectiveTimeout, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    future.cancel(true)
+                    ShizukuOperationResult.Failure(
+                        code = ErrorCodes.ERR_RELAY_TIMEOUT,
+                        message = "Shizuku UserService IPC 调用 $actionName 超时（>${effectiveTimeout}ms）",
+                        status = status,
+                    )
+                } catch (_: InterruptedException) {
+                    future.cancel(true)
+                    Thread.currentThread().interrupt()
+                    ShizukuOperationResult.Failure(
+                        code = ErrorCodes.ERR_RELAY_TIMEOUT,
+                        message = "Shizuku UserService IPC 调用 $actionName 被中断",
+                        status = status,
+                    )
+                } catch (e: ExecutionException) {
+                    throw (e.cause ?: e)
+                }
+            }
         }.getOrElse { err ->
             val afterStatus = refreshStatusProvider()
             val (failure, isBinderInactive) = ShizukuStatusResolver.mapServiceThrowable(
@@ -1724,7 +2036,7 @@ internal class ShizukuServiceBridge(
  * 3. 已完整接线 ping / createVirtualDisplay / destroyVirtualDisplay / launchAppOnDisplay /
  *    injectTap / injectSwipe / injectKey / captureFrame 到 IMuseShizukuService。
  */
-object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations {
+object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations, ShizukuBatteryStatsOperations, ShizukuDeviceWakeOperations, ShizukuAppLifecycleOperations, ShizukuSystemControlOperations, ShizukuShellExecOperations {
 
     const val SHIZUKU_MANAGER_PACKAGE = ShizukuProvider.MANAGER_APPLICATION_ID
     const val REQUEST_CODE_SHIZUKU_PERMISSION = 3001
@@ -2369,6 +2681,41 @@ object ShizukuManager : ShizukuVirtualDisplayOperations, ShizukuAppOpsOperations
         force: Boolean,
     ): ShizukuOperationResult<DeviceWakeResult> =
         serviceBridge.wakeUpDevice(reason, method, force)
+
+    override fun currentStatus(): ShizukuStatus = serviceBridge.currentStatus()
+
+    override fun forceStopPackage(packageName: String): ShizukuOperationResult<ShizukuForceStopResult> =
+        serviceBridge.forceStopPackage(packageName)
+
+    override fun installApkFromPath(
+        apkPath: String,
+        expectedPackageName: String,
+    ): ShizukuOperationResult<ShizukuPackageOpResult> =
+        serviceBridge.installApkFromPath(apkPath, expectedPackageName)
+
+    override fun uninstallPackage(packageName: String): ShizukuOperationResult<ShizukuPackageOpResult> =
+        serviceBridge.uninstallPackage(packageName)
+
+    override fun clearPackageCache(packageName: String): ShizukuOperationResult<ShizukuPackageOpResult> =
+        serviceBridge.clearPackageCache(packageName)
+
+    override fun executeWhitelistedFileOp(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executeWhitelistedFileOp(requestJson)
+
+    override fun executeSystemSettingOp(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executeSystemSettingOp(requestJson)
+
+    override fun executePermissionOp(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executePermissionOp(requestJson)
+
+    override fun executeDiagnosticQuery(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executeDiagnosticQuery(requestJson)
+
+    override fun executeReadonlyShellTemplate(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executeReadonlyShellTemplate(requestJson)
+
+    override fun executeShellCommand(requestJson: String): ShizukuOperationResult<String> =
+        serviceBridge.executeShellCommand(requestJson)
 
     fun startMirrorWithPipe(
         displayId: Int,

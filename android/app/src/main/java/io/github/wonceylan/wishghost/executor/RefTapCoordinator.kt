@@ -13,6 +13,7 @@ import io.github.wonceylan.wishghost.service.ExpectTreeReuseContext
 import io.github.wonceylan.wishghost.service.GzipTreeCodec
 import io.github.wonceylan.wishghost.service.PasswordHandoffCoordinator
 import io.github.wonceylan.wishghost.service.RefLookupResult
+import io.github.wonceylan.wishghost.service.TreeStageTimings
 import io.github.wonceylan.wishghost.service.UiSnapshotProcessor
 import io.github.wonceylan.wishghost.service.UiSnapshotRegistry
 import io.github.wonceylan.wishghost.service.UiTreeCaptureResult
@@ -137,6 +138,7 @@ internal object UiTreeResponseBuilder {
     fun buildResponseData(
         result: UiTreeQueryResult,
         displayId: Int? = null,
+        stageTimings: TreeStageTimings? = null,
     ): JsonObject {
         val payload = result.payload
         return when (result.diffMode) {
@@ -149,6 +151,10 @@ internal object UiTreeResponseBuilder {
                 payload.packageName?.let { put("package_name", it) }
                 payload.activityClassName?.let { put("activity_class", it) }
                 payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
+                if (payload.degraded == true) put("degraded", true)
+                if (payload.partial == true) put("partial", true)
+                payload.degradeReason?.takeIf { it.isNotBlank() }?.let { put("degrade_reason", it) }
+                if (stageTimings != null) put("timing_ms", json.encodeToJsonElement(stageTimings))
                 put("node_count", payload.nodeCount)
                 put("ref_count", payload.refCount)
                 put("truncated", payload.truncated)
@@ -164,6 +170,10 @@ internal object UiTreeResponseBuilder {
                 payload.packageName?.let { put("package_name", it) }
                 payload.activityClassName?.let { put("activity_class", it) }
                 payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
+                if (payload.degraded == true) put("degraded", true)
+                if (payload.partial == true) put("partial", true)
+                payload.degradeReason?.takeIf { it.isNotBlank() }?.let { put("degrade_reason", it) }
+                if (stageTimings != null) put("timing_ms", json.encodeToJsonElement(stageTimings))
                 put("node_count", payload.nodeCount)
                 put("ref_count", payload.refCount)
                 put("truncated", payload.truncated)
@@ -183,6 +193,7 @@ internal object UiTreeResponseBuilder {
                     serialized.forEach { (key, value) ->
                         put(key, value)
                     }
+                    if (stageTimings != null) put("timing_ms", json.encodeToJsonElement(stageTimings))
                 }
             }
         }
@@ -194,19 +205,58 @@ internal object UiTreeResponseBuilder {
         acceptGzip: Boolean,
         displayId: Int? = null,
         maxDataJsonBytes: Int = MAX_ENVELOPE_DATA_JSON_BYTES,
+        stageTimings: TreeStageTimings? = null,
     ): JsonObject {
         if (!acceptGzip) {
-            val baseData = buildResponseData(result = result, displayId = displayId)
-            return ocrAugment.applyToTreeData(
+            val baseData = buildResponseData(
+                result = result,
+                displayId = displayId,
+                stageTimings = stageTimings,
+            )
+            val fullPlain = ocrAugment.applyToTreeData(
                 baseData = baseData,
                 baseRedactedCount = result.payload.redactedCount,
             )
+            val plainSize = json.encodeToString(fullPlain).toByteArray(Charsets.UTF_8).size
+            if (plainSize <= maxDataJsonBytes || result.diffMode != UiSnapshotRegistry.DIFF_MODE_FULL) {
+                return fullPlain
+            }
+            // 明文树超过 256 KiB 信封安全上限时自动降级裁剪节点，避免在 sealResponseSafely 失败
+            var limit = ((result.payload.nodes.size.toLong() * maxDataJsonBytes.toLong()) / plainSize.coerceAtLeast(1) * 80L / 100L)
+                .toInt()
+                .coerceIn(0, result.payload.nodes.size)
+            while (true) {
+                val sliced = result.payload.nodes.take(limit)
+                val degradedPayload = result.payload.copy(
+                    nodeCount = sliced.size,
+                    truncated = true,
+                    nodes = sliced,
+                    degraded = true,
+                    partial = true,
+                    degradeReason = result.payload.degradeReason ?: "envelope_size_budget",
+                )
+                val degradedResult = result.copy(payload = degradedPayload)
+                val candidate = ocrAugment.applyToTreeData(
+                    baseData = buildResponseData(
+                        result = degradedResult,
+                        displayId = displayId,
+                        stageTimings = stageTimings,
+                    ),
+                    baseRedactedCount = degradedPayload.redactedCount,
+                )
+                val candSize = json.encodeToString(candidate).toByteArray(Charsets.UTF_8).size
+                if (candSize <= maxDataJsonBytes || limit == 0) {
+                    return candidate
+                }
+                limit = if (limit == 1) 0 else limit / 2
+            }
         }
         return buildGzipCompressedData(
             result = result,
             ocrAugment = ocrAugment,
             displayId = displayId,
             maxDataJsonBytes = maxDataJsonBytes,
+            stageTimings = stageTimings,
         )
     }
 
@@ -215,6 +265,7 @@ internal object UiTreeResponseBuilder {
         ocrAugment: OcrCoordinator.TreeOcrAugmentResult,
         displayId: Int? = null,
         maxDataJsonBytes: Int = MAX_ENVELOPE_DATA_JSON_BYTES,
+        stageTimings: TreeStageTimings? = null,
     ): JsonObject {
         val payload = result.payload
         val compressedNodes = if (result.diffMode == UiSnapshotRegistry.DIFF_MODE_FULL) {
@@ -240,6 +291,7 @@ internal object UiTreeResponseBuilder {
                 diffItemLimit = diffItemLimit,
                 textMaxLen = textMaxLen,
                 compressionTruncated = compressionTruncated,
+                stageTimings = stageTimings,
             )
             val rawUtf8 = compactJson.encodeToString(prunedJson).toByteArray(Charsets.UTF_8)
             val gzipBytes = GzipTreeCodec.compressLevel1(rawUtf8)
@@ -262,6 +314,11 @@ internal object UiTreeResponseBuilder {
                 payload.source?.takeIf { it.isNotBlank() }?.let { put("source", it) }
                 put("node_count", keptNodeCount)
                 put("truncated", isTruncated)
+                if (payload.degraded == true || compressionTruncated) put("degraded", true)
+                if (payload.partial == true || compressionTruncated) put("partial", true)
+                (payload.degradeReason ?: if (compressionTruncated) "compression_size_budget" else null)
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { put("degrade_reason", it) }
                 if (compressionTruncated) put("compression_truncated", true)
             }
             val wrapperSize = compactJson.encodeToString(wrapper).toByteArray(Charsets.UTF_8).size

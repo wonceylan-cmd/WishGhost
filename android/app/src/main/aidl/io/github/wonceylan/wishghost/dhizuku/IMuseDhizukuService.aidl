@@ -33,4 +33,10 @@ interface IMuseDhizukuService {
         String expectedPackageName,
         String requestedVersionName
     );
+
+    String silentUninstallPackage(String packageName);
+
+    String lockNow();
+
+    String wipeData(int flags);
 }

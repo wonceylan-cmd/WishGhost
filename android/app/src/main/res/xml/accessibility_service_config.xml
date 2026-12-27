@@ -1,17 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    第二阶段无障碍配置：
-    - canRetrieveWindowContent="true"：允许读取活动窗口界面节点树
+    第二阶段无障碍配置（0.6.9 静态默认按 IDLE_LIGHT 零订阅收敛，活跃任务/虚拟屏/handoff 时由中继驱动升档开启完整监听）：
+    - canRetrieveWindowContent="true"：允许读取活动窗口界面节点树与任务开始时现查前台应用
     - canPerformGestures="true"：允许在非黑名单/非敏感界面执行点击、长按、滑动手势
     - canTakeScreenshot="true"：仅用于本地端侧 ML Kit OCR 兜底（内存单帧用完即销毁，绝不落盘、绝不上传、黑名单/敏感页硬拦截）
-    - flagRetrieveInteractiveWindows：读取交互式窗口以便准确识别当前前台窗口
+    - flagRetrieveInteractiveWindows：读取交互式窗口以便准确识别当前前台窗口与虚拟屏窗口
+    - 静态默认省略 android:accessibilityEventTypes（默认 eventTypes=0，待机零事件投递）、notificationTimeout=500 且不含 flagIncludeNotImportantViews，
+      ACTIVE_FULL 时通过 setServiceInfo() 动态开启 typeWindowStateChanged|typeWindowContentChanged / flagIncludeNotImportantViews / 150ms
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
-    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
     android:canTakeScreenshot="true"
     android:description="@string/accessibility_service_description"
-    android:notificationTimeout="150" />
+    android:notificationTimeout="500" />

@@ -50,8 +50,8 @@ internal object UiAutomationTreeFallbackCore {
     const val MIN_TIMEOUT_MS = 500
     const val MAX_TIMEOUT_MS = 10_000
     const val FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 0x00000001
-    const val WINDOW_POLL_ATTEMPTS = 3
-    const val WINDOW_POLL_INTERVAL_MS = 150L
+    const val WINDOW_POLL_ATTEMPTS = 2
+    const val WINDOW_POLL_INTERVAL_MS = 100L
 
     data class FallbackWindowCandidate(
         val displayId: Int,
@@ -87,6 +87,7 @@ internal object UiAutomationTreeFallbackCore {
         foregroundWindow: HiddenApiSupport.DisplayForegroundWindow?,
         fetchOutcome: WindowFetchOutcome,
         elapsedMs: Long,
+        deadlineNs: Long? = null,
     ): UiAutomationTreeFallbackResult {
         if (displayId <= HiddenApiSupport.DEFAULT_DISPLAY_ID) {
             return UiAutomationTreeFallbackResult(
@@ -233,6 +234,7 @@ internal object UiAutomationTreeFallbackCore {
                     activityClassName = selectedCls,
                     isPaused = false,
                     maxNodes = safeMax,
+                    deadlineNs = deadlineNs,
                 )
             ) {
                 is UiTreeCaptureResult.Blocked -> UiAutomationTreeFallbackResult(
@@ -396,6 +398,7 @@ internal object UiAutomationTreeFallback {
                             foregroundWindow = foregroundWindow,
                             fetchOutcome = fetchOutcome,
                             elapsedMs = elapsedMs(),
+                            deadlineNs = deadlineNs,
                         )
                     }.getOrElse { err ->
                         val unwrapped = unwrapReflectionThrowable(err)
@@ -590,15 +593,21 @@ internal object UiAutomationTreeFallback {
             }
         }
 
-        val candidates = matchedWindows.map { w ->
+        val candidates = ArrayList<UiAutomationTreeFallbackCore.FallbackWindowCandidate>(matchedWindows.size)
+        for (w in matchedWindows) {
+            if (cancelled.get() || Thread.currentThread().isInterrupted || System.nanoTime() >= deadlineNs) {
+                break
+            }
             val root = runCatching { w.root }.getOrNull()
-            UiAutomationTreeFallbackCore.FallbackWindowCandidate(
-                displayId = runCatching { w.displayId }.getOrDefault(HiddenApiSupport.DEFAULT_DISPLAY_ID),
-                isApplicationWindow = w.type == AccessibilityWindowInfo.TYPE_APPLICATION,
-                isFocused = w.isFocused,
-                isActive = w.isActive,
-                layer = w.layer,
-                root = root?.let { ShizukuAccessibilityNodeAdapter(it) },
+            candidates.add(
+                UiAutomationTreeFallbackCore.FallbackWindowCandidate(
+                    displayId = runCatching { w.displayId }.getOrDefault(HiddenApiSupport.DEFAULT_DISPLAY_ID),
+                    isApplicationWindow = w.type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                    isFocused = w.isFocused,
+                    isActive = w.isActive,
+                    layer = w.layer,
+                    root = root?.let { ShizukuAccessibilityNodeAdapter(it) },
+                ),
             )
         }
 
@@ -655,6 +664,11 @@ internal object UiAutomationTreeFallback {
         return null
     }
 
+    /**
+     * 仅在 Shizuku UserService 特权进程（uid=2000/0，已先执行 HiddenApiSupport.ensureExempted()）中调用，
+     * 不会在普通应用进程内执行；API 34+ 优先尝试 connectWithTimeout(flags, timeoutMs) 以避免无限阻塞，
+     * 反射不可用时平滑回退至 API 24+ connect(flags)。局部抑制 BlockedPrivateApi 以保持其余源码的 lint 严格检查。
+     */
     @SuppressLint("BlockedPrivateApi")
     private fun connectUiAutomation(uiAutomation: UiAutomation, timeoutMs: Long): String {
         val flags = UiAutomationTreeFallbackCore.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
@@ -748,7 +762,14 @@ internal object UiAutomationTreeFallback {
             get() = node.childCount
 
         override fun childAt(index: Int): AccessibleNodeLike? {
-            val child = runCatching { node.getChild(index) }.getOrNull() ?: return null
+            val child = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val flags = AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_BREADTH_FIRST or
+                    AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE
+                runCatching { node.getChild(index, flags) }.getOrNull()
+                    ?: runCatching { node.getChild(index) }.getOrNull()
+            } else {
+                runCatching { node.getChild(index) }.getOrNull()
+            } ?: return null
             return ShizukuAccessibilityNodeAdapter(child)
         }
 

@@ -438,4 +438,189 @@ class AppOpsSupportTest {
         assertEquals(2, (allRoot["app_count"] as JsonPrimitive).intOrNull)
         assertEquals(2, (allRoot["total_background_count"] as JsonPrimitive).intOrNull)
     }
+
+    @Test
+    fun `AndroidAppOpsReader fallback path enforces 20s total deadline across dumpsys and cmd appops`() {
+        val nowMs = 1_800_000_000_000L
+        var monoMs = 100_000L
+        val invokedCommands = mutableListOf<Pair<List<String>, Long>>()
+
+        val failingHiddenClient = object : HiddenApiAppOpsClient {
+            override fun getService(): Any? = null
+            override fun resolveSensitiveOpCodes(): Map<Int, Pair<String, String>> = emptyMap()
+            override fun resolveOpFlagsAll(): Int = 31
+            override fun resolveUidStateBackground(): Int = 600
+            override fun resolveUidStateCached(): Int = 700
+            override fun resolvePackageUid(packageName: String): Int = -1
+            override fun getPackagesForOps(service: Any, ops: IntArray?): List<Any> = emptyList()
+            override fun getOpsForPackage(service: Any, uid: Int, packageName: String, ops: IntArray?): List<Any>? = null
+            override fun readPackageOpsName(pkgOps: Any): String? = null
+            override fun readPackageOpsUid(pkgOps: Any): Int = -1
+            override fun readPackageOpsEntries(pkgOps: Any): List<Any> = emptyList()
+            override fun parseOpEntry(
+                pkgName: String,
+                uid: Int,
+                entry: Any,
+                opCodeMap: Map<Int, Pair<String, String>>,
+                opFlagsAll: Int,
+                uidStateBackground: Int,
+                uidStateCached: Int,
+            ): RawAppOpRecord? = null
+        }
+
+        assertEquals(20_000L, AndroidAppOpsReader.FALLBACK_TOTAL_DEADLINE_MS)
+
+        // 1. dumpsys 消耗 15s 失败，cmd appops query-op 共享剩余 5s 预算并在 20s 到达时立即中止，绝不跑完 12+60 个命令
+        val reader = AndroidAppOpsReader(
+            nowMsProvider = { nowMs },
+            hiddenApiClient = failingHiddenClient,
+            monotonicNowMsProvider = { monoMs },
+            shellCommandRunner = { cmd, timeoutMs ->
+                invokedCommands.add(cmd to timeoutMs)
+                when {
+                    cmd == listOf("dumpsys", "appops") -> {
+                        monoMs += 15_000L
+                        ShellCommandOutput(exitCode = -1, stdout = "", timedOut = true)
+                    }
+                    cmd.take(3) == listOf("cmd", "appops", "query-op") -> {
+                        monoMs += 3_000L
+                        ShellCommandOutput(exitCode = 0, stdout = "com.example.tracker\n", timedOut = false)
+                    }
+                    else -> {
+                        monoMs += 3_000L
+                        ShellCommandOutput(exitCode = 0, stdout = "", timedOut = false)
+                    }
+                }
+            },
+        )
+
+        var thrown: Throwable? = null
+        try {
+            reader.queryAppOps(packageName = null, hours = 24)
+        } catch (t: Throwable) {
+            thrown = t
+        }
+        assertNotNull("Expected fallback timeout exception after 20s total deadline", thrown)
+        assertTrue(
+            "Expected ERR_RELAY_TIMEOUT in message, actual=${thrown?.message}",
+            thrown?.message?.startsWith("${ErrorCodes.ERR_RELAY_TIMEOUT}:") == true,
+        )
+        // 验证：1) dumpsys 拿到 10s 单次上限；2) 第 1 次 query-op 被裁剪到剩余 5s；3) 第 2 次 query-op 被裁剪到剩余 2s；4) 第 3 次不再执行
+        assertEquals(3, invokedCommands.size)
+        assertEquals(listOf("dumpsys", "appops"), invokedCommands[0].first)
+        assertEquals(10_000L, invokedCommands[0].second)
+        assertEquals(5_000L, invokedCommands[1].second)
+        assertEquals(2_000L, invokedCommands[2].second)
+
+        // 2. ShizukuStatusResolver 将该超时异常映射为 ERR_RELAY_TIMEOUT
+        val (mappedFailure, isInactive) = ShizukuStatusResolver.mapServiceThrowable(
+            err = thrown!!,
+            actionName = "queryAppOps",
+            statusBeforeCall = ShizukuStatus.READY,
+            statusAfterCall = ShizukuStatus.READY,
+        )
+        assertEquals(ErrorCodes.ERR_RELAY_TIMEOUT, mappedFailure.code)
+        assertFalse(isInactive)
+
+        // 3. dumpsys 单独耗尽全部 20s 预算时，绝不进入 cmd appops 回退阶段
+        invokedCommands.clear()
+        val dumpsysOnlyTimeoutReader = AndroidAppOpsReader(
+            nowMsProvider = { nowMs },
+            hiddenApiClient = failingHiddenClient,
+            monotonicNowMsProvider = { monoMs },
+            shellCommandRunner = { cmd, timeoutMs ->
+                invokedCommands.add(cmd to timeoutMs)
+                monoMs += 20_000L
+                ShellCommandOutput(exitCode = -1, stdout = "", timedOut = true)
+            },
+        )
+        var thrownDumpsys: Throwable? = null
+        try {
+            dumpsysOnlyTimeoutReader.queryAppOps(packageName = null, hours = 24)
+        } catch (t: Throwable) {
+            thrownDumpsys = t
+        }
+        assertNotNull(thrownDumpsys)
+        assertTrue(thrownDumpsys?.message?.startsWith("${ErrorCodes.ERR_RELAY_TIMEOUT}:") == true)
+        assertEquals(1, invokedCommands.size)
+    }
+
+    @Test
+    fun `AndroidAppOpsReader single-package with zero in-window records does not fall back to full scan and enforces hidden API deadline`() {
+        val nowMs = 1_800_000_000_000L
+        var monoMs = 50_000L
+        var getPackagesForOpsCalls = 0
+
+        data class StubPkgOps(val pkg: String, val uid: Int, val lastAccessMs: Long)
+
+        // Case 1: Single package found by getOpsForPackage, but its only record is older than 24h -> must return 0 apps without calling getPackagesForOps!
+        val staleClient = object : HiddenApiAppOpsClient {
+            override fun getService(): Any = Any()
+            override fun resolveSensitiveOpCodes(): Map<Int, Pair<String, String>> =
+                mapOf(0 to ("COARSE_LOCATION" to SensitiveAppOpsCatalog.CATEGORY_LOCATION))
+            override fun resolveOpFlagsAll(): Int = 31
+            override fun resolveUidStateBackground(): Int = 600
+            override fun resolveUidStateCached(): Int = 700
+            override fun resolvePackageUid(packageName: String): Int = 10307
+            override fun getPackagesForOps(service: Any, ops: IntArray?): List<Any> {
+                getPackagesForOpsCalls++
+                return emptyList()
+            }
+            override fun getOpsForPackage(service: Any, uid: Int, packageName: String, ops: IntArray?): List<Any> =
+                listOf(StubPkgOps(packageName, uid, nowMs - 72L * 3_600_000L))
+            override fun readPackageOpsName(pkgOps: Any): String = (pkgOps as StubPkgOps).pkg
+            override fun readPackageOpsUid(pkgOps: Any): Int = (pkgOps as StubPkgOps).uid
+            override fun readPackageOpsEntries(pkgOps: Any): List<Any> = listOf(pkgOps)
+            override fun parseOpEntry(
+                pkgName: String,
+                uid: Int,
+                entry: Any,
+                opCodeMap: Map<Int, Pair<String, String>>,
+                opFlagsAll: Int,
+                uidStateBackground: Int,
+                uidStateCached: Int,
+            ): RawAppOpRecord {
+                val s = entry as StubPkgOps
+                return RawAppOpRecord(pkgName, uid, "COARSE_LOCATION", SensitiveAppOpsCatalog.CATEGORY_LOCATION, "allow", s.lastAccessMs, s.lastAccessMs, 0L)
+            }
+        }
+
+        val reader1 = AndroidAppOpsReader(
+            nowMsProvider = { nowMs },
+            hiddenApiClient = staleClient,
+            monotonicNowMsProvider = { monoMs },
+        )
+        val outJson = reader1.queryAppOps("com.tencent.mobileqq", 24)
+        val outRoot = Json.parseToJsonElement(outJson) as JsonObject
+        assertEquals(0, (outRoot["app_count"] as JsonPrimitive).intOrNull)
+        assertEquals("hidden_api", (outRoot["source"] as JsonPrimitive).content)
+        assertEquals(0, getPackagesForOpsCalls)
+
+        // Case 2: Slow hidden API exceeding unified 20s deadline aborts immediately with ERR_RELAY_TIMEOUT without falling back to dumpsys
+        var shellCalls = 0
+        val slowHiddenClient = object : HiddenApiAppOpsClient by staleClient {
+            override fun getPackagesForOps(service: Any, ops: IntArray?): List<Any> {
+                monoMs += 25_000L
+                return listOf(StubPkgOps("com.a", 10001, nowMs - 1_000L))
+            }
+        }
+        val reader2 = AndroidAppOpsReader(
+            nowMsProvider = { nowMs },
+            hiddenApiClient = slowHiddenClient,
+            monotonicNowMsProvider = { monoMs },
+            shellCommandRunner = { _, _ ->
+                shellCalls++
+                ShellCommandOutput(0, "")
+            },
+        )
+        var deadlineErr: Throwable? = null
+        try {
+            reader2.queryAppOps(null, 24)
+        } catch (t: Throwable) {
+            deadlineErr = t
+        }
+        assertNotNull(deadlineErr)
+        assertTrue(deadlineErr?.message?.startsWith("${ErrorCodes.ERR_RELAY_TIMEOUT}:") == true)
+        assertEquals(0, shellCalls)
+    }
 }

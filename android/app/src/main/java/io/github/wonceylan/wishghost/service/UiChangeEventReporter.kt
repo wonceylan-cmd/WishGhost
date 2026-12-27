@@ -49,6 +49,7 @@ class UiChangeEventReporter(
     private val nowSecProvider: () -> Long = { nowMsProvider() / 1000L },
     private val taskIdFactory: () -> String = { "evt-ui-${UUID.randomUUID()}" },
     private val sendLock: Any = eventSeqStore.sendLock,
+    private val monotonicNowMsProvider: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : UiEventReporterHook {
 
     private data class PendingDisplayEvent(
@@ -58,11 +59,12 @@ class UiChangeEventReporter(
         var mergedCount: Int,
         val firstEventMs: Long,
         var lastEventMs: Long,
+        var deadlineMs: Long,
     )
 
     private val lock = Any()
     private val pendingByDisplay = HashMap<Int, PendingDisplayEvent>()
-    private val pendingJobs = HashMap<Int, Job>()
+    private var flushJob: Job? = null
 
     private var stopped: Boolean = false
     private var totalReportedCount: Long = 0L
@@ -71,6 +73,7 @@ class UiChangeEventReporter(
     private var totalDroppedDisconnectedCount: Long = 0L
     private var totalSendFailedCount: Long = 0L
     private var pendingAuditDroppedBlacklistCount: Long = 0L
+    private var totalTimerLaunchCount: Long = 0L
 
     private val json = Json {
         encodeDefaults = true
@@ -102,9 +105,11 @@ class UiChangeEventReporter(
         }
 
         val eventTypeLabel = mapEventTypeLabel(eventType)
+        val effectiveDebounceMs = debounceMs.coerceAtLeast(0L)
         synchronized(lock) {
             if (stopped || isPausedProvider()) return
 
+            val nextDeadlineMs = monotonicNowMsProvider() + effectiveDebounceMs
             val existing = pendingByDisplay[displayId]
             if (existing != null) {
                 existing.packageName = pkg
@@ -112,6 +117,9 @@ class UiChangeEventReporter(
                 existing.mergedCount += 1
                 if (timestampMs > existing.lastEventMs) {
                     existing.lastEventMs = timestampMs
+                }
+                if (nextDeadlineMs > existing.deadlineMs) {
+                    existing.deadlineMs = nextDeadlineMs
                 }
             } else {
                 pendingByDisplay[displayId] = PendingDisplayEvent(
@@ -121,16 +129,14 @@ class UiChangeEventReporter(
                     mergedCount = 1,
                     firstEventMs = timestampMs,
                     lastEventMs = timestampMs,
+                    deadlineMs = nextDeadlineMs,
                 )
             }
 
-            pendingJobs.remove(displayId)?.cancel()
-            val job = scope.launch {
-                delay(debounceMs.coerceAtLeast(0L))
-                val selfJob = coroutineContext[Job]
-                flushDisplay(displayId, selfJob)
+            if (flushJob?.isActive != true) {
+                totalTimerLaunchCount++
+                flushJob = launchFlushLoop()
             }
-            pendingJobs[displayId] = job
         }
     }
 
@@ -142,8 +148,8 @@ class UiChangeEventReporter(
     fun shutdown() {
         synchronized(lock) {
             stopped = true
-            pendingJobs.values.forEach { it.cancel() }
-            pendingJobs.clear()
+            flushJob?.cancel()
+            flushJob = null
             pendingByDisplay.clear()
         }
         flushDroppedCountAuditIfNeeded()
@@ -180,28 +186,72 @@ class UiChangeEventReporter(
         )
     }
 
+    internal fun debugTimerLaunchCount(): Long = synchronized(lock) { totalTimerLaunchCount }
+
     private fun cancelAllPending() {
         synchronized(lock) {
-            pendingJobs.values.forEach { it.cancel() }
-            pendingJobs.clear()
+            flushJob?.cancel()
+            flushJob = null
             pendingByDisplay.clear()
         }
     }
 
-    private fun flushDisplay(displayId: Int, selfJob: Job?) {
-        val pending = synchronized(lock) {
-            if (stopped || isPausedProvider()) {
-                if (selfJob == null || pendingJobs[displayId] === selfJob) {
-                    pendingJobs.remove(displayId)
-                    pendingByDisplay.remove(displayId)
+    private fun launchFlushLoop(): Job = scope.launch {
+        val selfJob = coroutineContext[Job]
+        while (true) {
+            val dueEntries: List<PendingDisplayEvent>
+            val nextWaitMs: Long
+            synchronized(lock) {
+                if (stopped || isPausedProvider()) {
+                    pendingByDisplay.clear()
+                    if (flushJob === selfJob) {
+                        flushJob = null
+                    }
+                    return@launch
                 }
-                return
+                if (pendingByDisplay.isEmpty()) {
+                    if (flushJob === selfJob) {
+                        flushJob = null
+                    }
+                    return@launch
+                }
+                val nowMono = monotonicNowMsProvider()
+                var minDeadline = Long.MAX_VALUE
+                val ready = ArrayList<PendingDisplayEvent>()
+                val iterator = pendingByDisplay.entries.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next().value
+                    if (entry.deadlineMs <= nowMono) {
+                        ready.add(entry)
+                        iterator.remove()
+                    } else if (entry.deadlineMs < minDeadline) {
+                        minDeadline = entry.deadlineMs
+                    }
+                }
+                if (ready.size > 1) {
+                    ready.sortWith(compareBy<PendingDisplayEvent> { it.deadlineMs }.thenBy { it.displayId })
+                }
+                dueEntries = ready
+                nextWaitMs = if (dueEntries.isEmpty()) {
+                    (minDeadline - nowMono).coerceAtLeast(1L)
+                } else {
+                    0L
+                }
             }
-            if (selfJob != null && pendingJobs[displayId] !== selfJob) {
-                return
+
+            if (dueEntries.isNotEmpty()) {
+                for (pending in dueEntries) {
+                    flushPending(pending)
+                }
+            } else {
+                delay(nextWaitMs)
             }
-            pendingJobs.remove(displayId)
-            pendingByDisplay.remove(displayId) ?: return
+        }
+    }
+
+    private fun flushPending(pending: PendingDisplayEvent) {
+        if (stopped || isPausedProvider()) {
+            return
         }
 
         // 二次防御：出网前再次核验黑名单与停用状态

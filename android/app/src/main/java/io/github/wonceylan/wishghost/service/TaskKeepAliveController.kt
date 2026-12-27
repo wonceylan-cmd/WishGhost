@@ -61,9 +61,10 @@ data class KeepAliveSnapshot(
 
 /**
  * 统一任务与虚拟屏保活控制器：
- * 1. 任务或虚拟屏活跃期间持有 PARTIAL_WAKE_LOCK（单次租约上限 10 分钟），每 5 分钟心跳自动续期保活锁与防泄漏定时器；
- * 2. 活跃状态全部结束时立即释放，并在保活由无到有 / 由有到无时写入审计日志（keepalive.start / keepalive.end）；
- * 3. 仅当活跃标记已消失且保活锁仍未释放时，10 分钟防泄漏定时器才触发强制释放兜底。
+ * 1. 虚拟屏活跃期间持有 PARTIAL_WAKE_LOCK（单次租约上限 10 分钟），每 5 分钟心跳自动续期直到全部虚拟屏销毁（虚拟屏保活语义不变）；
+ * 2. 仅任务保活（无活跃虚拟屏）施加 10 分钟绝对上限，到期强制释放 PARTIAL_WAKE_LOCK 并写入超时审计，防止阻塞任务永久锁住保活；
+ * 3. 活跃状态全部结束时立即释放，并在保活由无到有 / 由有到无时写入审计日志（keepalive.start / keepalive.end）；
+ * 4. 活跃标记已消失但保活锁仍未释放时，防泄漏定时器兜底强制释放。
  */
 class TaskKeepAliveController(
     private val wakeLockBackend: WakeLockLeaseBackend,
@@ -73,13 +74,18 @@ class TaskKeepAliveController(
     private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
     private val scope: CoroutineScope? = null,
     private val renewIntervalMs: Long = DEFAULT_RENEW_INTERVAL_MS,
+    private val maxTaskOnlyKeepAliveMs: Long = maxWakeLockMs.coerceAtMost(TASK_ONLY_ABSOLUTE_MAX_MS),
 ) : TaskWakeLockManager {
 
     private val lock = Any()
+    private val effectiveMaxTaskOnlyKeepAliveMs: Long =
+        maxTaskOnlyKeepAliveMs.coerceIn(1L, TASK_ONLY_ABSOLUTE_MAX_MS)
     private var activeTaskCount: Int = 0
     private val activeVirtualDisplayIds = linkedSetOf<Int>()
     private var keepAliveActive: Boolean = false
     private var keepAliveStartedAtMs: Long = 0L
+    private var taskOnlyStartedAtMs: Long = 0L
+    private var leakGuardEnforcesTaskOnlyCap: Boolean = false
     private var currentLeaseTimeoutMs: Long = 0L
     private var renewalCount: Int = 0
     private var leaseGeneration: Long = 0L
@@ -115,23 +121,24 @@ class TaskKeepAliveController(
             activeTaskCount++
             val wasActive = keepAliveActive
             keepAliveActive = true
+            val nowMs = nowMsProvider()
             if (!wasActive) {
-                keepAliveStartedAtMs = nowMsProvider()
+                keepAliveStartedAtMs = nowMs
                 renewalCount = 0
                 currentLeaseTimeoutMs = safeTimeoutMs
             } else {
                 currentLeaseTimeoutMs = maxOf(currentLeaseTimeoutMs, safeTimeoutMs)
             }
-            val leaseTimeoutMs = currentLeaseTimeoutMs.coerceAtLeast(1L)
-            val generation = ++leaseGeneration
-            wakeLockBackend.acquire(leaseTimeoutMs)
-            scheduleLeaseTimersLocked(generation, leaseTimeoutMs)
+            if (activeVirtualDisplayIds.isEmpty() && taskOnlyStartedAtMs == 0L) {
+                taskOnlyStartedAtMs = nowMs
+            }
+            val effectiveLeaseMs = acquireAndScheduleLocked(currentLeaseTimeoutMs.coerceAtLeast(1L))
             transition = TransitionResult(
                 snapshot = currentSnapshotLocked(),
                 auditAction = if (!wasActive) ACTION_KEEPALIVE_START else null,
                 auditCode = ErrorCodes.OK,
                 auditSummary = if (!wasActive) {
-                    "开启任务保活：持有 PARTIAL_WAKE_LOCK（原因：任务执行，单次租约 ${leaseTimeoutMs / 1000L}s，心跳续期 ${effectiveRenewIntervalLocked(leaseTimeoutMs) / 1000L}s）"
+                    "开启任务保活：持有 PARTIAL_WAKE_LOCK（原因：任务执行，单次租约 ${effectiveLeaseMs / 1000L}s，仅任务绝对上限 ${effectiveMaxTaskOnlyKeepAliveMs / 1000L}s）"
                 } else {
                     null
                 },
@@ -146,6 +153,10 @@ class TaskKeepAliveController(
             if (activeTaskCount > 0) {
                 activeTaskCount--
             }
+            if (activeTaskCount == 0) {
+                taskOnlyStartedAtMs = 0L
+                leakGuardEnforcesTaskOnlyCap = false
+            }
             transition = evaluateReleaseWhenIdleLocked { durationSec ->
                 "结束任务保活：已释放 PARTIAL_WAKE_LOCK（原因：任务执行结束且无活跃虚拟屏，保活时长 ${durationSec}s）"
             }
@@ -159,6 +170,8 @@ class TaskKeepAliveController(
         val transition: TransitionResult
         synchronized(lock) {
             activeVirtualDisplayIds.add(displayId)
+            taskOnlyStartedAtMs = 0L
+            leakGuardEnforcesTaskOnlyCap = false
             val wasActive = keepAliveActive
             keepAliveActive = true
             if (!wasActive) {
@@ -168,10 +181,7 @@ class TaskKeepAliveController(
             } else {
                 currentLeaseTimeoutMs = maxOf(currentLeaseTimeoutMs, safeTimeoutMs)
             }
-            val leaseTimeoutMs = currentLeaseTimeoutMs.coerceAtLeast(1L)
-            val generation = ++leaseGeneration
-            wakeLockBackend.acquire(leaseTimeoutMs)
-            scheduleLeaseTimersLocked(generation, leaseTimeoutMs)
+            val leaseTimeoutMs = acquireAndScheduleLocked(currentLeaseTimeoutMs.coerceAtLeast(1L))
             transition = TransitionResult(
                 snapshot = currentSnapshotLocked(),
                 auditAction = if (!wasActive) ACTION_KEEPALIVE_START else null,
@@ -192,11 +202,23 @@ class TaskKeepAliveController(
         synchronized(lock) {
             val removed = activeVirtualDisplayIds.remove(displayId)
             val shouldAttemptRelease = keepAliveActive && !hasActiveMarkersLocked()
-            transition = if (!removed && !shouldAttemptRelease) {
-                null
+            if (removed && keepAliveActive && activeVirtualDisplayIds.isEmpty() && activeTaskCount > 0) {
+                // 虚拟屏全部销毁但仍有任务在执行：切换为仅任务保活模式，开始 10 分钟绝对上限倒计时
+                taskOnlyStartedAtMs = nowMsProvider()
+                acquireAndScheduleLocked(resolveLeaseTimeoutMsLocked())
+                transition = TransitionResult(
+                    snapshot = currentSnapshotLocked(),
+                    auditAction = null,
+                    auditCode = ErrorCodes.OK,
+                    auditSummary = null,
+                )
             } else {
-                evaluateReleaseWhenIdleLocked { durationSec ->
-                    "结束任务保活：已释放 PARTIAL_WAKE_LOCK（原因：虚拟屏销毁 display_id=$displayId 且无任务执行，保活时长 ${durationSec}s）"
+                transition = if (!removed && !shouldAttemptRelease) {
+                    null
+                } else {
+                    evaluateReleaseWhenIdleLocked { durationSec ->
+                        "结束任务保活：已释放 PARTIAL_WAKE_LOCK（原因：虚拟屏销毁 display_id=$displayId 且无任务执行，保活时长 ${durationSec}s）"
+                    }
                 }
             }
         }
@@ -213,8 +235,19 @@ class TaskKeepAliveController(
             } else {
                 val cleared = activeVirtualDisplayIds.toList()
                 activeVirtualDisplayIds.clear()
-                transition = evaluateReleaseWhenIdleLocked { durationSec ->
-                    "结束任务保活：已释放 PARTIAL_WAKE_LOCK（原因：$reason, displays=$cleared，保活时长 ${durationSec}s）"
+                if (keepAliveActive && activeTaskCount > 0) {
+                    taskOnlyStartedAtMs = nowMsProvider()
+                    acquireAndScheduleLocked(resolveLeaseTimeoutMsLocked())
+                    transition = TransitionResult(
+                        snapshot = currentSnapshotLocked(),
+                        auditAction = null,
+                        auditCode = ErrorCodes.OK,
+                        auditSummary = null,
+                    )
+                } else {
+                    transition = evaluateReleaseWhenIdleLocked { durationSec ->
+                        "结束任务保活：已释放 PARTIAL_WAKE_LOCK（原因：$reason, displays=$cleared，保活时长 ${durationSec}s）"
+                    }
                 }
             }
         }
@@ -255,15 +288,33 @@ class TaskKeepAliveController(
     }
 
     fun onHeartbeatTick(expectedGeneration: Long) {
+        val transition: TransitionResult?
         synchronized(lock) {
-            if (leaseGeneration != expectedGeneration) return
-            if (!keepAliveActive && !wakeLockBackend.isHeld()) return
-            if (hasActiveMarkersLocked()) {
+            if (leaseGeneration != expectedGeneration) {
+                transition = null
+            } else if (!keepAliveActive && !wakeLockBackend.isHeld()) {
+                transition = null
+            } else if (activeVirtualDisplayIds.isNotEmpty()) {
+                // 虚拟屏活跃：保持无限心跳续期语义不变
                 renewLeaseLocked()
+                transition = null
+            } else if (activeTaskCount > 0) {
+                // 仅任务保活：严守 10 分钟绝对上限，超时立即强制释放
+                val remainingBudget = remainingTaskOnlyBudgetMsLocked()
+                if (remainingBudget <= 0L) {
+                    transition = forceReleaseTaskOnlyCapLocked()
+                } else {
+                    renewTaskOnlyLeaseLocked(remainingBudget)
+                    transition = null
+                }
             } else {
                 // 活跃标记已消失但锁尚未释放：停止续期，交由防泄漏定时器兜底释放
                 heartbeatJob = null
+                transition = null
             }
+        }
+        if (transition != null) {
+            dispatchTransition(transition)
         }
     }
 
@@ -274,10 +325,19 @@ class TaskKeepAliveController(
                 transition = null
             } else if (!keepAliveActive && !wakeLockBackend.isHeld()) {
                 transition = null
-            } else if (hasActiveMarkersLocked()) {
-                // 任务或虚拟屏仍活跃，禁止误释放；续期保活锁与防泄漏定时器
+            } else if (activeVirtualDisplayIds.isNotEmpty()) {
+                // 虚拟屏仍活跃，禁止误释放；续期保活锁与防泄漏定时器（语义不变）
                 renewLeaseLocked()
                 transition = null
+            } else if (activeTaskCount > 0) {
+                // 仅任务保活达到 10 分钟绝对上限：强制释放，防止阻塞任务永久持有保活锁
+                val remainingBudget = remainingTaskOnlyBudgetMsLocked()
+                if (leakGuardEnforcesTaskOnlyCap || remainingBudget <= 0L) {
+                    transition = forceReleaseTaskOnlyCapLocked()
+                } else {
+                    renewTaskOnlyLeaseLocked(remainingBudget)
+                    transition = null
+                }
             } else {
                 val durationSec = if (keepAliveActive) computeDurationSecLocked() else 0L
                 val leaseSec = resolveLeaseTimeoutMsLocked() / 1000L
@@ -362,12 +422,79 @@ class TaskKeepAliveController(
         )
     }
 
+    private fun isTaskOnlyModeLocked(): Boolean =
+        activeTaskCount > 0 && activeVirtualDisplayIds.isEmpty()
+
+    private fun remainingTaskOnlyBudgetMsLocked(): Long {
+        val started = taskOnlyStartedAtMs
+        if (started <= 0L) return effectiveMaxTaskOnlyKeepAliveMs
+        val elapsed = (nowMsProvider() - started).coerceAtLeast(0L)
+        return (effectiveMaxTaskOnlyKeepAliveMs - elapsed).coerceAtLeast(0L)
+    }
+
+    private fun acquireAndScheduleLocked(requestedLeaseMs: Long): Long {
+        val generation = ++leaseGeneration
+        return if (isTaskOnlyModeLocked()) {
+            val remainingBudget = remainingTaskOnlyBudgetMsLocked().coerceAtLeast(1L)
+            val effectiveLease = minOf(requestedLeaseMs.coerceAtLeast(1L), remainingBudget)
+            val coversAbsoluteCap = effectiveLease >= remainingBudget
+            leakGuardEnforcesTaskOnlyCap = coversAbsoluteCap
+            wakeLockBackend.acquire(effectiveLease)
+            scheduleLeakGuardLocked(generation, effectiveLease)
+            if (coversAbsoluteCap) {
+                heartbeatJob?.cancel()
+                heartbeatJob = null
+            } else {
+                scheduleHeartbeatLocked(generation, effectiveRenewIntervalLocked(effectiveLease))
+            }
+            effectiveLease
+        } else {
+            leakGuardEnforcesTaskOnlyCap = false
+            val effectiveLease = requestedLeaseMs.coerceAtLeast(1L)
+            wakeLockBackend.acquire(effectiveLease)
+            scheduleLeaseTimersLocked(generation, effectiveLease)
+            effectiveLease
+        }
+    }
+
     private fun renewLeaseLocked() {
         val leaseTimeoutMs = resolveLeaseTimeoutMsLocked()
         val generation = ++leaseGeneration
         renewalCount++
+        leakGuardEnforcesTaskOnlyCap = false
         wakeLockBackend.acquire(leaseTimeoutMs)
         scheduleLeaseTimersLocked(generation, leaseTimeoutMs)
+    }
+
+    private fun renewTaskOnlyLeaseLocked(remainingBudgetMs: Long) {
+        val leaseTimeoutMs = minOf(resolveLeaseTimeoutMsLocked(), remainingBudgetMs.coerceAtLeast(1L))
+        val generation = ++leaseGeneration
+        renewalCount++
+        val coversAbsoluteCap = leaseTimeoutMs >= remainingBudgetMs
+        leakGuardEnforcesTaskOnlyCap = coversAbsoluteCap
+        wakeLockBackend.acquire(leaseTimeoutMs)
+        scheduleLeakGuardLocked(generation, leaseTimeoutMs)
+        if (coversAbsoluteCap) {
+            heartbeatJob?.cancel()
+            heartbeatJob = null
+        } else {
+            scheduleHeartbeatLocked(generation, effectiveRenewIntervalLocked(leaseTimeoutMs))
+        }
+    }
+
+    private fun forceReleaseTaskOnlyCapLocked(): TransitionResult {
+        val durationSec = if (keepAliveActive) computeDurationSecLocked() else 0L
+        val capSec = effectiveMaxTaskOnlyKeepAliveMs / 1000L
+        val prevTasks = activeTaskCount
+        activeTaskCount = 0
+        resetKeepAliveStateLocked()
+        wakeLockBackend.release()
+        return TransitionResult(
+            snapshot = currentSnapshotLocked(),
+            auditAction = ACTION_KEEPALIVE_END,
+            auditCode = ErrorCodes.ERR_RELAY_TIMEOUT,
+            auditSummary = "结束任务保活：仅任务保活达到 ${capSec}s 绝对上限，强制释放 PARTIAL_WAKE_LOCK（tasks=$prevTasks, 保活时长 ${durationSec}s）",
+        )
     }
 
     private fun currentSnapshotLocked(): KeepAliveSnapshot = KeepAliveSnapshot(
@@ -384,6 +511,8 @@ class TaskKeepAliveController(
     private fun resetKeepAliveStateLocked() {
         keepAliveActive = false
         keepAliveStartedAtMs = 0L
+        taskOnlyStartedAtMs = 0L
+        leakGuardEnforcesTaskOnlyCap = false
         currentLeaseTimeoutMs = 0L
         leaseGeneration++
         heartbeatJob?.cancel()
@@ -444,6 +573,7 @@ class TaskKeepAliveController(
     companion object {
         const val MIN_WAKELOCK_MS = 1_000L
         const val DEFAULT_RENEW_INTERVAL_MS = 5L * 60L * 1000L
+        const val TASK_ONLY_ABSOLUTE_MAX_MS = TaskWakeLockManager.MAX_WAKELOCK_MS
         const val ACTION_KEEPALIVE_START = "keepalive.start"
         const val ACTION_KEEPALIVE_END = "keepalive.end"
     }
